@@ -98,6 +98,15 @@ AND WHEN A COMMAND CAN DO THE WHOLE EDIT, LET THE TOOL HOLD THE LOCK:
 It acquires, runs, and releases EVEN IF THE COMMAND FAILS. Prefer it whenever it
 fits, because the correct thing should not depend on anyone remembering.
 
+**A NEW MODULE IS TWO FILES.** If your change adds `foo.rs`, the crate's `lib.rs`
+needs `pub mod foo;` - and that is a second file you are editing. Lock it too.
+This is the most common bypass there is: two different agents did it in one run,
+because a one-line registration does not feel like editing a file and it belongs
+to the same logical change as the module you did lock. It is still a write to a
+file someone else may be holding, and a whole-file rewrite of `lib.rs` takes
+their work with it and leaves no receipt. `lock.sh acquire` now warns you when
+you take a `src/*.rs` without its `lib.rs`.
+
 **After you acquire a lock, RE-READ the file.** Someone else may have changed it
 since you last looked. Editing from a stale read is how one agent's work vanishes.
 

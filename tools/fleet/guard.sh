@@ -81,6 +81,9 @@ case "${1:-check}" in
       cur=$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1)
       if [ -z "$was" ]; then
         echo "UNLOCKED EDIT  $p   (changed, and NOBODY has ever held its lock)"
+        # An unlocked edit is a RISK; whether it landed is a different question,
+        # and one nobody will run by hand at the moment it matters. Answer it here.
+        case "$p" in crates/*) "$0" lost "$p" 2>/dev/null | sed 's/^/                 /' ;; esac
         bad=1
       elif [ -z "$rel" ] || [ "$rel" = "none" ]; then
         echo "unattributable $p   (held by $was, but its window closed before hashes were recorded)"
@@ -116,6 +119,66 @@ case "${1:-check}" in
       || { echo "not in that snapshot"; exit 1; }
     ;;
 
+  lost)
+    # "Was anything LOST" is a different question from "was this locked", and until
+    # now only the second had an answer. An unlocked edit reports a RISK; this
+    # reports whether the risk landed. A whole-file rewrite that drops another
+    # agent's work leaves exactly the same one-line warning as a harmless one, so
+    # somebody had to diff it by hand against a snapshot - which means in practice
+    # nobody would.
+    #
+    # A line is only evidence of loss if it is gone from the TREE, not merely from
+    # this file: refactors move code, and rewrites extend a line rather than delete
+    # it. Both look like deletions to diff and neither is a loss.
+    p="${2:?a path}"
+    [ -f "$p" ] || { echo "no such file: $p"; exit 1; }
+    mt=$(stat -c%Y "$p")
+    ref=$(git for-each-ref --format='%(refname)' refs/fleet/snap 2>/dev/null \
+          | awk -F/ -v t="$mt" '{split($4,a,"-"); if (a[1]+0 <= t) print}' \
+          | sort -t- -k1 -n | tail -1)
+    # `<=`, not `<`: snapshots are taken on every acquire, so in a busy fleet one
+    # lands in the SAME SECOND as the edit constantly. Requiring strictly-older
+    # found no snapshot and reported "nothing to compare" - a clean bill of health
+    # on precisely the fast-moving case the check exists for. Caught by the test
+    # that was meant to prove the detector works, which is what tests are for.
+    if [ -z "$ref" ]; then
+      ref=$(git for-each-ref --format='%(refname)' refs/fleet/snap 2>/dev/null | sort -t- -k1 -n | tail -1)
+      [ -n "$ref" ] || { echo "no snapshots at all - nothing to compare"; exit 1; }
+      echo "(no snapshot predates $p; using the newest available)"
+    fi
+    tmp=$(mktemp)
+    git show "$ref:$p" > "$tmp" 2>/dev/null || { echo "$p not in $ref"; rm -f "$tmp"; exit 1; }
+    echo "comparing $p against $ref"
+    gone=0
+    while IFS= read -r line; do
+      t=${line#< }
+      # Braces, blanks and short fragments say nothing about loss either way.
+      [ ${#t} -lt 24 ] && continue
+      grep -rqF -- "$t" crates/ 2>/dev/null && continue
+      # STILL NOT ENOUGH. A line that was EXTENDED reads as deleted to diff
+      # ("...AnimPlayer};" -> "...AnimPlayer, JointMask};"), and so does one the
+      # file's own owner deliberately refactored away. Both are normal and neither
+      # is a loss - flagging them buries the real thing, which is the failure mode
+      # this whole file already had once.
+      #
+      # The clobber is specifically: another agent CREATED a line during this run,
+      # it was never committed, and a whole-file rewrite from a stale read dropped
+      # it. Such a line is absent from HEAD by definition. A line that IS in HEAD is
+      # committed history being edited, which is the owner's business.
+      git show "HEAD:$p" 2>/dev/null | grep -qF -- "$t" && continue
+      echo "  VANISHED (created during this run, now nowhere): $t"
+      gone=$((gone+1))
+    done < <(diff "$tmp" "$p" 2>/dev/null | grep '^< ')
+    rm -f "$tmp"
+    if [ "$gone" = 0 ]; then
+      echo "NOTHING LOST - every substantial line removed from $p still exists in crates/"
+    else
+      echo "$gone line(s) existed before this write and are now nowhere in crates/."
+      echo "recover with:  git show $ref:$p"
+      exit 2
+    fi
+    ;;
+
   list)
     git for-each-ref --sort=-refname --format='%(refname)  %(subject)' refs/fleet/snap 2>/dev/null \
       | head -40
@@ -148,5 +211,5 @@ case "${1:-check}" in
     fi
     ;;
 
-  *) echo "usage: guard.sh {snap|baseline|check|restore|list|health}"; exit 2 ;;
+  *) echo "usage: guard.sh {snap|baseline|check|lost|restore|list|health}"; exit 2 ;;
 esac

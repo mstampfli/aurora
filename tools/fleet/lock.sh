@@ -84,6 +84,26 @@ case "$cmd" in
     # makes ignoring it survivable rather than silent.
     "$(dirname "${BASH_SOURCE[0]}")/guard.sh" snap "acquire-$agent" >/dev/null 2>&1 || true
     echo "ACQUIRED ${paths[*]}"
+    # THE MOST COMMON BYPASS - twice in one run, by two different agents. An agent
+    # creates a new module, locks the new FILE, and then adds `pub mod x;` to the
+    # crate's lib.rs, which it never locked: a one-line registration does not feel
+    # like "editing a file", and it is part of the same logical change as the module
+    # that WAS locked. It is still an edit to a file others are writing, and a
+    # whole-file rewrite of lib.rs takes their work with it and leaves no receipt.
+    # Warn exactly where it is relevant - a src/ file that is not lib.rs, acquired
+    # without its crate's lib.rs - so it lands at the moment the mistake is made
+    # rather than in a rules file read an hour ago.
+    for p in "${paths[@]}"; do
+      case "$p" in
+        crates/*/src/*.rs)
+          [ "$(basename "$p")" = "lib.rs" ] && continue
+          libp="${p%%/src/*}/src/lib.rs"
+          printf '%s\n' "${paths[@]}" | grep -qxF "$libp" && continue
+          [ -f "$ROOT/$libp" ] || continue
+          echo "note: if this adds a NEW module, $libp is a second file you are editing - lock it too"
+          ;;
+      esac
+    done
     ;;
 
   with)
