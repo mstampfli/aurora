@@ -80,6 +80,58 @@ build on a duplicate, a gap, or a row outside the table.
 | 57 | the interpreter's query loop had no liveness concept and wrote `&mut` bindings back after the body | FIXED |
 | 58 | the query `where` filter is parsed, resolved and honoured by the interpreter, and codegen never reads it | FIXED |
 
+## One declared `Bool` prints in two vocabularies
+
+Found by the VERIFIER of backends. Reproduced here on the shipped binary, which
+prints `1true` for this:
+
+```
+let e = spawn(Pos { x: 1 })
+print(entity_alive(e))     // 1      <- a `special` row
+print(is_i64("12"))        // true   <- a `text` row
+```
+
+Both are declared `Bool` in the one builtin table - `aurora-abi/src/lib.rs:383`
+and `:408` - and typeck maps ABI `Bool` to `Ty::Bool`, so the LANGUAGE says both
+are booleans. Only the lowering kind differs.
+
+The generic host-import path derives the result type from the row:
+
+```rust
+Some(t) => Term::Val(b.inst_results(call)[0], abi_cty(t)),
+```
+
+while every hand-written `special` arm invents its own:
+
+```rust
+if name == "entity_alive" {
+    ...
+    return Ok(Term::Val(n, Cty::I64));    // the row says Bool
+}
+```
+
+That is a second source of truth standing beside the table, which is the thing
+rule 11 exists to forbid - just not in the shape the rule names. The table stops
+a second LIST of builtin NAMES; it did not stop a second opinion about a
+builtin's declared TYPE. `key_down` and `starts_with` print `0`/`1` for the same
+reason.
+
+Two things follow, and the second is why it survived:
+
+  * the comment at the print site says "One ABI row decides this for every
+    backend and every tool", which is untrue as written, and
+    `docs/04-stdlib-and-builtins.md:177` still says `entity_alive(e) -> i64`
+    while line 111 of the same file says a bool renders `true`/`false`.
+  * NOTHING IN THE TREE GOES RED ON IT. The backend-agreement `CASES` table has
+    no bool-returning-BUILTIN row, and `abi_tests.rs` was weakened to compare
+    machine types only. A table that covers exactly what its author fixed cannot
+    fail on what he missed.
+
+The fix is not to edit each `special` arm - the next one added would be free to
+be wrong again. The result type must be derived from the ABI row at the single
+point where a special's `Term` is finalised, and `CASES` must gain a
+bool-returning builtin so the harness can go red.
+
 ## A `where` clause is typechecked by NOTHING - introduced this run
 
 Found by the VERIFIER of ecs-semantics, not its author, and it is a rule 16
