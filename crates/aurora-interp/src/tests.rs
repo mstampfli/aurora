@@ -446,6 +446,73 @@ fn despawn_removes_entity() {
 }
 
 #[test]
+fn attach_gives_a_component_to_a_living_entity() {
+    // The entity is spawned WITHOUT `B` and gains it afterwards, so a query that
+    // selects on `B` finds it only because `attach` ran. Counting `A` as well,
+    // because "the query found one" would also be true of an attach that
+    // spawned a second entity instead of adding to the first.
+    let src = "component A { v: i32 }
+    component B { w: i32 }
+    fn main() {
+        let e = spawn(A { v: 1 })
+        spawn(A { v: 2 })
+        attach(e, B { w: 7 })
+        let mut n = 0
+        let mut sum = 0
+        for b in query<&B> {
+            n += 1
+            sum += b.w
+        }
+        let mut all = 0
+        for a in query<&A> { all += 1 }
+        println(str(n) + \" \" + str(sum) + \" \" + str(all) + \" \" + str(entity_count()))
+    }";
+    assert_eq!(out(src), "1 7 2 2\n");
+}
+
+#[test]
+fn detach_takes_a_component_and_leaves_the_entity() {
+    // The entity survives losing its component: `A` still finds it, `B` no
+    // longer does, and the count is unchanged. A `detach` that despawned would
+    // satisfy the `B` half and fail the other two.
+    let src = "component A { v: i32 }
+    component B { w: i32 }
+    fn main() {
+        let e = spawn(A { v: 1 }, B { w: 7 })
+        detach(e, B)
+        let mut bs = 0
+        for b in query<&B> { bs += 1 }
+        let mut as_ = 0
+        for a in query<&A> { as_ += 1 }
+        println(str(bs) + \" \" + str(as_) + \" \" + str(entity_count()))
+    }";
+    assert_eq!(out(src), "0 1 1\n");
+}
+
+#[test]
+fn attach_is_what_makes_a_filter_a_capability() {
+    // The reason this builtin exists. `+T` and `!T` already existed, so a query
+    // could always say "everyone who can fly" - and with no way to grant `Flight`
+    // after a spawn, that could only ever describe what an entity was born with.
+    let src = "component Body { v: i32 }
+    component Flight { }
+    fn main() {
+        let a = spawn(Body { v: 1 })
+        let b = spawn(Body { v: 2 })
+        attach(b, Flight { })
+        let mut fliers = 0
+        for x in query<&Body, +Flight> { fliers += 1 }
+        let mut walkers = 0
+        for x in query<&Body, !Flight> { walkers += 1 }
+        detach(b, Flight)
+        let mut after = 0
+        for x in query<&Body, +Flight> { after += 1 }
+        println(str(fliers) + \" \" + str(walkers) + \" \" + str(after))
+    }";
+    assert_eq!(out(src), "1 1 0\n");
+}
+
+#[test]
 fn match_on_literals_with_wildcard() {
     let src = "fn name(n: i32) -> str {
         match n {

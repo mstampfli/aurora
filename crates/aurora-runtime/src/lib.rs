@@ -1848,6 +1848,18 @@ pub unsafe extern "C" fn aurora_store_component(e: i64, tid: i64, ptr: *const u8
         w.comps.insert((e, tid), bytes.to_vec().into_boxed_slice());
     });
 }
+/// Take one component off an entity that goes on existing.
+///
+/// The counterpart of `store_component`, and both are a single map operation for
+/// the same reason: component storage is keyed by `(entity, component)`, so an
+/// entity IS whichever rows mention it. Nothing has to move, and an entity with
+/// no rows left is still an entity.
+#[no_mangle]
+pub extern "C" fn aurora_drop_component(e: i64, tid: i64) {
+    with_world(|w| {
+        w.comps.remove(&(e, tid));
+    });
+}
 #[no_mangle]
 pub extern "C" fn aurora_get_component(e: i64, tid: i64) -> *mut u8 {
     with_world(|w| match w.comps.get_mut(&(e, tid)) {
@@ -1858,13 +1870,27 @@ pub extern "C" fn aurora_get_component(e: i64, tid: i64) -> *mut u8 {
 /// # Safety
 /// `ids` must point to `n` initialized `i64`s.
 #[no_mangle]
-pub unsafe extern "C" fn aurora_query_begin(ids: *const i64, n: i64) -> i64 {
+pub unsafe extern "C" fn aurora_query_begin(
+    ids: *const i64,
+    n: i64,
+    excl: *const i64,
+    m: i64,
+) -> i64 {
     let ids = unsafe { std::slice::from_raw_parts(ids, n.max(0) as usize) };
+    // `!T` - the components an entity must NOT have.
+    //
+    // This parameter did not exist, and codegen dropped `QTerm::Without` on the
+    // floor: `query<&Body, !Flight>` compiled to "every entity with Body" and
+    // matched the fliers too. Silently, in every compiled program, for as long
+    // as the filter has existed - and the INTERPRETER implemented it correctly,
+    // so the two disagreed and only the interpreter was tested.
+    let excl = unsafe { std::slice::from_raw_parts(excl, m.max(0) as usize) };
     let matches: Vec<i64> = with_world(|w| {
         w.entities
             .iter()
             .copied()
             .filter(|&e| ids.iter().all(|&t| w.comps.contains_key(&(e, t))))
+            .filter(|&e| !excl.iter().any(|&t| w.comps.contains_key(&(e, t))))
             .collect()
     });
     let len = matches.len() as i64;

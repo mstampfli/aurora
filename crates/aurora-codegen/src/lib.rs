@@ -3346,6 +3346,7 @@ fn tr_query_loop(
             .join("::")
     };
     let mut required: Vec<String> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
     let mut data: Vec<Option<String>> = Vec::new(); // Some(comp) or None=Entity
     for term in &q.terms {
         match term {
@@ -3357,7 +3358,9 @@ fn tr_query_loop(
             QTerm::With(p) => required.push(comp_name_of(p)),
             QTerm::OptRead(p) | QTerm::OptWrite(p) => data.push(Some(comp_name_of(p))),
             QTerm::Entity => data.push(None),
-            QTerm::Without(_) => {}
+            // `!T` - collected, not discarded. This arm was empty, so every
+            // compiled `!T` matched as though it were not written.
+            QTerm::Without(p) => excluded.push(comp_name_of(p)),
         }
     }
     let bindings = pattern_names(pat);
@@ -3369,8 +3372,15 @@ fn tr_query_loop(
         store_at(b, ids_ptr, i, tid);
     }
     let n = b.ins().iconst(types::I64, required.len() as i64);
+    // And the ids an entity must NOT carry.
+    let excl_ptr = alloc(b, env, excluded.len().max(1));
+    for (i, c) in excluded.iter().enumerate() {
+        let tid = b.ins().iconst(types::I64, comp_id(c));
+        store_at(b, excl_ptr, i, tid);
+    }
+    let xn = b.ins().iconst(types::I64, excluded.len() as i64);
     let qb = m.declare_func_in_func(env.hosts["query_begin"], b.func);
-    let qbcall = b.ins().call(qb, &[ids_ptr, n]);
+    let qbcall = b.ins().call(qb, &[ids_ptr, n, excl_ptr, xn]);
     let count = b.inst_results(qbcall)[0];
 
     let idx = b.declare_var(types::I64);
@@ -4307,6 +4317,50 @@ fn tr_call(
             let size = b.ins().iconst(types::I64, nbytes as i64);
             let sf = m.declare_func_in_func(env.hosts["store_component"], b.func);
             b.ins().call(sf, &[e, tid, cptr, size]);
+        }
+        return Ok(Term::Val(e, Cty::I64));
+    }
+    // `attach(e, C { .. }, ..)` - `spawn`'s loop with the entity supplied rather
+    // than minted. The same host call, because giving a component to an entity
+    // that already exists and giving one to an entity being born are the same
+    // operation on storage keyed by `(entity, component)`.
+    if name == "attach" {
+        if args.is_empty() {
+            return Err("attach needs an entity: attach(e, C { .. }) (JIT)".into());
+        }
+        let (e, _) = val(m, b, l, env, &args[0].value)?;
+        for a in &args[1..] {
+            let (cptr, cty) = val(m, b, l, env, &a.value)?;
+            let Cty::Struct(cname) = &cty else {
+                return Err("attach takes components after the entity (JIT)".into());
+            };
+            let tid = b.ins().iconst(types::I64, comp_id(cname));
+            let nbytes = byte_size(env, &cty);
+            let size = b.ins().iconst(types::I64, nbytes as i64);
+            let sf = m.declare_func_in_func(env.hosts["store_component"], b.func);
+            b.ins().call(sf, &[e, tid, cptr, size]);
+        }
+        return Ok(Term::Val(e, Cty::I64));
+    }
+    // `detach(e, C, ..)` - the components are NAMED, not built. There is no value
+    // to take apart, so the argument is read as a path rather than evaluated:
+    // `detach(e, Shown)`, never `detach(e, Shown { .. })`.
+    if name == "detach" {
+        if args.is_empty() {
+            return Err("detach needs an entity: detach(e, C) (JIT)".into());
+        }
+        let (e, _) = val(m, b, l, env, &args[0].value)?;
+        for a in &args[1..] {
+            let ExprKind::Path(p) = &a.value.kind else {
+                return Err("detach names a component type, not a value (JIT)".into());
+            };
+            let Some(seg) = p.segments.last() else {
+                return Err("detach was given an empty path (JIT)".into());
+            };
+            let cname = seg.ident.name.to_string();
+            let tid = b.ins().iconst(types::I64, comp_id(&cname));
+            let df = m.declare_func_in_func(env.hosts["drop_component"], b.func);
+            b.ins().call(df, &[e, tid]);
         }
         return Ok(Term::Val(e, Cty::I64));
     }

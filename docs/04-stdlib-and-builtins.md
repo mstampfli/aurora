@@ -124,6 +124,27 @@ defines behaviour. `run_systems()` runs them - **independent systems in a stage
 run in parallel** (the Â§6.2 checker proves they can't race). `despawn(e)`,
 `entity_count()`, `world_clear()`.
 
+`attach(e, C { .. }, ..)` gives a component to an entity that already exists, and
+`detach(e, C, ..)` takes one off and leaves the entity. Storage is keyed by
+`(entity, component)`, so both are one map operation and an entity is simply
+whichever rows mention it.
+
+They are what makes a component a **capability** rather than a birthright. A query
+already speaks the whole archetype vocabulary - `&T`, `&mut T`, `?T`, `+T`, `!T` -
+so "everyone who can fly" is `query<&mut Body, +Flight>`; without a way to grant
+`Flight` after a spawn, that filter can only ever describe what an entity was born
+with, and every later difference has to become a branch on what the entity IS.
+
+`detach` names its components rather than building them - `detach(e, Shown)`, not
+`detach(e, Shown { .. })` - because there is no value to take apart. It is the one
+builtin whose arguments are types.
+
+Both count as component WRITES in the Â§6.2 scheduling analysis: `attach`
+overwrites a row a concurrent system may be iterating and `detach` removes one out
+from under it. Two systems that attach the same component are ordered exactly as
+two that take `&mut` of it. (`spawn` is not a write - it mints an id no other
+system can be holding.)
+
 `world_clear()` despawns every entity and drops all component storage - what a
 level transition needs, and what a test suite needs between cases. Entity ids
 keep counting up rather than restarting, so an id held from before the clear

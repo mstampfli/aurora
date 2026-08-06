@@ -46,6 +46,20 @@ impl World {
         id
     }
 
+    /// Give a component to an entity that already exists.
+    fn give(&mut self, id: u64, c: Value) {
+        if let Value::Struct(name, _) = &c {
+            self.comps.entry(name.clone()).or_default().insert(id, c);
+        }
+    }
+
+    /// And take one off, leaving the entity.
+    fn take(&mut self, id: u64, name: &str) {
+        if let Some(rows) = self.comps.get_mut(name) {
+            rows.remove(&id);
+        }
+    }
+
     fn despawn(&mut self, id: u64) {
         self.entities.retain(|&e| e != id);
         for table in self.comps.values_mut() {
@@ -675,6 +689,35 @@ impl<'a> Interp<'a> {
     }
 
     fn eval_call(&mut self, callee: &Expr, args: &[aurora_ast::Arg]) -> EvalResult {
+        // `detach(e, C, ..)` NAMES its components, so they must not be evaluated.
+        //
+        // Handled here rather than in `dispatch_call`, which receives an
+        // already-evaluated argument list: `Shown` as a value is nothing, and
+        // evaluating it would fail before the builtin was ever reached. This is
+        // the one builtin whose arguments are types.
+        if let ExprKind::Path(p) = &callee.kind {
+            if p.segments.len() == 1 && p.segments[0].ident.name == "detach" {
+                let Some(first) = args.first() else {
+                    return Err(Signal::Error("detach needs an entity".into()));
+                };
+                let Value::Entity(id) = self.eval(&first.value)? else {
+                    return Err(Signal::Error("detach expects an entity first".into()));
+                };
+                for a in &args[1..] {
+                    let ExprKind::Path(cp) = &a.value.kind else {
+                        return Err(Signal::Error(
+                            "detach names a component type, not a value".into(),
+                        ));
+                    };
+                    let Some(seg) = cp.segments.last() else {
+                        return Err(Signal::Error("detach was given an empty path".into()));
+                    };
+                    let name = seg.ident.name.clone();
+                    self.world.take(id, &name);
+                }
+                return Ok(Value::Entity(id));
+            }
+        }
         let mut argv = Vec::with_capacity(args.len());
         for a in args {
             argv.push(self.eval(&a.value)?);
@@ -744,6 +787,18 @@ impl<'a> Interp<'a> {
             // ECS builtins. `spawn`/`despawn` are ordinary call syntax in the
             // surface language (not keywords), so they're dispatched here.
             "spawn" => Ok(Value::Entity(self.world.spawn(argv))),
+            "attach" => {
+                let mut it = argv.into_iter();
+                match it.next() {
+                    Some(Value::Entity(id)) => {
+                        for c in it {
+                            self.world.give(id, c);
+                        }
+                        Ok(Value::Entity(id))
+                    }
+                    _ => Err(Signal::Error("attach expects an entity first".into())),
+                }
+            }
             "despawn" => match argv.into_iter().next() {
                 Some(Value::Entity(id)) => {
                     self.world.despawn(id);

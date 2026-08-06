@@ -37,13 +37,27 @@ pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagno
         // just as surely as an inline query would, and attributing it only to the
         // body would let two systems that both reach `Player` through helpers be
         // declared independent - and then run concurrently over it.
-        let queries = aurora_ast::reachable_queries(module, &sys.body);
+        let (queries, attaches) = aurora_ast::reachable_access(module, &sys.body);
 
         // Intra-query aliasing + access-set union.
         let mut access = Access::default();
         for q in &queries {
             check_query_aliasing(q, diags);
             accumulate(q, &mut access);
+        }
+        // AND STRUCTURAL ACCESS, which no query declares.
+        //
+        // `attach` overwrites a component row that a system running beside this
+        // one may be iterating, and `detach` removes one out from under it.
+        // Neither appears in a query, so without this the Â§6.2 theorem would be
+        // proved over an access set that omits real writes - a compiler claiming
+        // a race is impossible while emitting it.
+        //
+        // A WRITE rather than a read, and for both: creating a row and destroying
+        // one are each a change to what a concurrent reader sees. `spawn` is not
+        // here on purpose - it mints an id no other system can be holding.
+        for c in attaches {
+            access.writes.insert(c);
         }
 
         // A system may not reach the frontend.

@@ -48,6 +48,94 @@ fn unordered_conflicting_systems_error() {
 }
 
 #[test]
+fn unordered_attach_conflicts_with_a_reader() {
+    // THE PART OF `attach` THAT IS NOT BOOKKEEPING.
+    //
+    // Access sets are derived from QUERIES, and the Â§6.2 data-race-freedom proof
+    // rests on them. `attach` writes a component row without naming it in any
+    // query, so a system that attaches `Tag` beside one that reads it would be
+    // proved safe while racing - a compiler asserting the race is impossible
+    // while emitting it.
+    let errs = check_src(
+        "component Transform { x: f32 }
+         component Tag { v: i32 }
+         system giver(dt: Time) stage(Update) {
+             for (e, t) in query<Entity, &Transform> { attach(e, Tag { v: 1 }) }
+         }
+         system reader(dt: Time) stage(Update) {
+             for t in query<&Tag> { let v = t.v }
+         }",
+    );
+    assert_eq!(errs.len(), 1, "got {errs:?}");
+    assert!(
+        errs[0].contains("conflict on component `Tag`"),
+        "got {errs:?}"
+    );
+}
+
+#[test]
+fn unordered_detach_conflicts_with_a_reader() {
+    // The same, the other way round: `detach` removes a row out from under a
+    // concurrent reader, which is a write however it is spelled.
+    let errs = check_src(
+        "component Transform { x: f32 }
+         component Tag { v: i32 }
+         system taker(dt: Time) stage(Update) {
+             for (e, t) in query<Entity, &Transform> { detach(e, Tag) }
+         }
+         system reader(dt: Time) stage(Update) {
+             for t in query<&Tag> { let v = t.v }
+         }",
+    );
+    assert_eq!(errs.len(), 1, "got {errs:?}");
+    assert!(
+        errs[0].contains("conflict on component `Tag`"),
+        "got {errs:?}"
+    );
+}
+
+#[test]
+fn attach_through_a_helper_still_conflicts() {
+    // Attributed through the CALL GRAPH, exactly as a query is. A helper that
+    // attaches gives its caller that access just as surely as an inline attach,
+    // and attributing it only to the body would let two systems that both reach
+    // `Tag` through helpers be declared independent - and then run concurrently
+    // over it.
+    let errs = check_src(
+        "component Transform { x: f32 }
+         component Tag { v: i32 }
+         fn mark(e: Entity) { attach(e, Tag { v: 1 }) }
+         system giver(dt: Time) stage(Update) {
+             for (e, t) in query<Entity, &Transform> { mark(e) }
+         }
+         system reader(dt: Time) stage(Update) {
+             for t in query<&Tag> { let v = t.v }
+         }",
+    );
+    assert_eq!(errs.len(), 1, "got {errs:?}");
+    assert!(
+        errs[0].contains("conflict on component `Tag`"),
+        "got {errs:?}"
+    );
+}
+
+#[test]
+fn ordered_attach_is_fine() {
+    // And the ordering resolves it, the same way it does for `&mut`.
+    let errs = check_src(
+        "component Transform { x: f32 }
+         component Tag { v: i32 }
+         system giver(dt: Time) stage(Update) {
+             for (e, t) in query<Entity, &Transform> { attach(e, Tag { v: 1 }) }
+         }
+         system reader(dt: Time) stage(Update) after(giver) {
+             for t in query<&Tag> { let v = t.v }
+         }",
+    );
+    assert!(errs.is_empty(), "expected clean, got {errs:?}");
+}
+
+#[test]
 fn ordering_resolves_conflict() {
     // The same two systems, but `b after(a)` makes the schedule deterministic.
     let errs = check_src(

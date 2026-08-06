@@ -45,6 +45,19 @@ struct SysInfo {
 
 /// The name a call expression names, joined so a module-qualified path matches
 /// the mangled item name flattening produced.
+/// The component named by an `attach` / `detach` argument.
+///
+/// `attach` is given a value - `attach(e, Shown { .. })` - and `detach` is given
+/// the TYPE, `detach(e, Shown)`, because there is nothing to take apart. Both
+/// forms end in a path whose last segment is the component's name.
+fn structural_component(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Struct { path, .. } => path.segments.last().map(|s| s.ident.name.to_string()),
+        ExprKind::Path(p) => p.segments.last().map(|s| s.ident.name.to_string()),
+        _ => None,
+    }
+}
+
 fn callee_name(e: &Expr) -> Option<String> {
     match &e.kind {
         ExprKind::Path(p) => Some(
@@ -294,14 +307,22 @@ fn layers_matching(module: &Module, keep: impl Fn(&SystemDecl) -> bool) -> Vec<V
 pub struct Collected<'a> {
     pub queries: Vec<&'a QueryExpr>,
     pub calls: Vec<String>,
+    /// Components given to or taken off an entity by `attach` / `detach`.
+    ///
+    /// Component access that no query declares. `attach` overwrites a row a
+    /// concurrent system may be reading and `detach` removes one out from under
+    /// it, so both are writes as far as Â§6.2 is concerned - unlike `spawn`,
+    /// which mints an id no other system can be holding.
+    pub attaches: Vec<String>,
 }
 
 /// Every query a system can reach, including through the functions it calls.
 ///
 /// Follows calls transitively, so component access is attributed to the system
 /// that ultimately performs it. Recursion terminates on the visited set; an
-/// unresolved callee (a builtin, or an `@extern`) contributes nothing, which is
-/// correct - neither runs a query.
+/// unresolved callee (an `@extern`) contributes nothing, which is correct - it
+/// cannot run a query. `attach` and `detach` ARE builtins that touch component
+/// storage, and they are collected explicitly for that reason; see `Collected`.
 /// Every function name a body can reach, including through the helpers it calls.
 ///
 /// The same walk `reachable_queries` does, for the same reason: a system that
@@ -339,6 +360,18 @@ pub fn reachable_calls(module: &Module, body: &Block) -> Vec<String> {
 }
 
 pub fn reachable_queries<'a>(module: &'a Module, body: &'a Block) -> Vec<&'a QueryExpr> {
+    reachable_access(module, body).0
+}
+
+/// Every query AND every structural component access a system can reach.
+///
+/// One traversal answering both, because they are found by the same walk over
+/// the same call graph and two walks would be two chances to disagree about
+/// which functions a system reaches.
+pub fn reachable_access<'a>(
+    module: &'a Module,
+    body: &'a Block,
+) -> (Vec<&'a QueryExpr>, Vec<String>) {
     let mut bodies: std::collections::HashMap<&str, &Block> = std::collections::HashMap::new();
     for item in &module.items {
         // A bodiless `@extern fn` has nothing to walk, and cannot run a query.
@@ -350,12 +383,14 @@ pub fn reachable_queries<'a>(module: &'a Module, body: &'a Block) -> Vec<&'a Que
     }
 
     let mut out = Vec::new();
+    let mut structural: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut queue = vec![body];
     while let Some(b) = queue.pop() {
         let mut found = Collected::default();
         walk_block(b, &mut found);
         out.append(&mut found.queries);
+        structural.append(&mut found.attaches);
         for name in found.calls {
             if !seen.insert(name.clone()) {
                 continue;
@@ -365,7 +400,7 @@ pub fn reachable_queries<'a>(module: &'a Module, body: &'a Block) -> Vec<&'a Que
             }
         }
     }
-    out
+    (out, structural)
 }
 
 fn walk_block<'a>(block: &'a Block, out: &mut Collected<'a>) {
@@ -403,6 +438,15 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Collected<'a>) {
         }
         ExprKind::Call { callee, args, .. } => {
             if let Some(name) = callee_name(callee) {
+                // Structural component access, which is not a query and so is
+                // invisible to everything else in this file.
+                if name == "attach" || name == "detach" {
+                    for arg in args.iter().skip(1) {
+                        if let Some(c) = structural_component(&arg.value) {
+                            out.attaches.push(c);
+                        }
+                    }
+                }
                 out.calls.push(name);
             }
             walk_expr(callee, out);
