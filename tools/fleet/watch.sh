@@ -84,7 +84,13 @@ for d in "$F"/locks/*/; do
 done
 # An edit nobody held the lock for: the one case the fleet cannot otherwise see.
 if [ -f "$F/baseline.sha" ]; then
-  "$ROOT/tools/fleet/guard.sh" check 2>/dev/null | grep '^UNLOCKED EDIT' | sed 's/^/  /' && bad=1
+  # `guard.sh check` EXITS 2 when it finds violations, and `set -o pipefail` makes the
+  # whole pipeline inherit that 2 - so `... && bad=1` never ran and the monitor printed
+  # UNLOCKED EDIT lines and then "none" in the same breath, which is worse than either
+  # alone: a contradiction reads as noise and gets skimmed past. The flag must depend on
+  # the OUTPUT, not on the exit status of the very command whose failure is the finding.
+  unlocked=$("$ROOT/tools/fleet/guard.sh" check 2>/dev/null | grep '^UNLOCKED EDIT')
+  if [ -n "$unlocked" ]; then printf '%s\n' "$unlocked" | sed 's/^/  /'; bad=1; fi
 fi
 # The tree must still parse. Cheap, and does NOT take the cargo lock.
 broken=$(cd "$ROOT" && git diff --name-only 2>/dev/null | grep '\.rs$' | head -40 \
