@@ -170,8 +170,10 @@ const existing = await agent(`List the surveys already on disk. Run:
 
   ls -1 ${ROOT}/.fleet/plans/*.json 2>/dev/null
 
-For each file, report its PATH, its "area" field, and how many entries its
-"findings" array has. Use jq or python - do NOT print the file contents.
+For each file, report its PATH, its "area" field, and as "findingCount" how
+many entries its "findings" array has. Use jq or python - do NOT print the file
+contents. The count is deliberately NOT called "findings": that key means the
+ARRAY everywhere else, and a number wearing its name crashed the run summary.
 
 Return a MANIFEST only. The files stay on disk and the assigner reads them
 itself: copying 200KB of survey text through an agent's output costs minutes of
@@ -187,14 +189,14 @@ If the directory is empty or missing, return an empty list.`,
         properties: {
           path: { type: 'string' },
           area: { type: 'string' },
-          findings: { type: 'number' },
+          findingCount: { type: 'number' },
         },
       } } },
   } })
 
 const recovered = existing?.surveys ?? []
 if (recovered.length) {
-  log(`${recovered.length} surveys on disk (${recovered.reduce((n, s) => n + (s.findings || 0), 0)} findings) - skipping the survey phase`)
+  log(`${recovered.length} surveys on disk (${recovered.reduce((n, s) => n + (s.findingCount || 0), 0)} findings) - skipping the survey phase`)
 }
 
 const plans = recovered.length ? recovered : await parallel(AREAS.map(([name, brief]) => () =>
@@ -565,7 +567,12 @@ log(`${done.length} implemented; ${held.length} stand, ${v.length - held.length}
 
 return {
   surveyed: good.length,
-  findings: good.flatMap(p => (p.findings ?? []).map(f => `[${f.severity}] ${p.area}: ${f.what}`)),
+  // Array.isArray, not `?? []`: a RECOVERED survey carries only a manifest entry,
+  // and an earlier version of it put a COUNT under this same key - so this line
+  // called .map on a number and killed the whole run in its final phase, after
+  // every agent had already finished. The findings themselves are on disk.
+  findings: good.flatMap(p =>
+    (Array.isArray(p.findings) ? p.findings : []).map(f => `[${f.severity}] ${p.area}: ${f.what}`)),
   assignment,
   implemented: done,
   verdicts: v,
