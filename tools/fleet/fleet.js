@@ -565,6 +565,28 @@ const v = settled.map(p => p.verdict).filter(Boolean)
 const held = v.filter(x => x.stands)
 log(`${done.length} implemented; ${held.length} stand, ${v.length - held.length} refuted`)
 
+// WHO IS MISSING, SAID OUT LOUD. `pairs.filter(Boolean)` drops any owner whose agent
+// DIED - agent() returns null on a terminal API error after retries - and the counts
+// above then describe only the survivors. That is a silent gap wearing the shape of a
+// result. Two owners were lost exactly this way on the first real run, when a
+// suspended machine closed their connections mid-response, and the loss was found
+// only by reconstructing the roster by hand afterwards.
+//
+// Matching is LOOSE because a verdict's `agent` field is filled by the verifier and
+// one of them wrote its own name ("verify-backends") rather than the claim owner's.
+const returned = new Set(done.map(d => d.agent))
+const lost = workers.map(w => w.name).filter(n => !returned.has(n))
+const unverified = done
+  .map(d => d.agent)
+  .filter(n => !v.some(x => String(x.agent || '').includes(String(n))))
+if (lost.length) {
+  log(`!! ${lost.length} OWNER(S) RETURNED NOTHING: ${lost.join(', ')}`)
+  log(`!! their work is unstarted, half-done or unproven, and it is now the coordinator's`)
+}
+if (unverified.length) {
+  log(`!! ${unverified.length} IMPLEMENTED BUT NEVER VERIFIED: ${unverified.join(', ')}`)
+}
+
 return {
   surveyed: good.length,
   // Array.isArray, not `?? []`: a RECOVERED survey carries only a manifest entry,
@@ -577,5 +599,9 @@ return {
   implemented: done,
   verdicts: v,
   refuted: v.filter(x => !x.stands),
+  // Both are usually empty. When they are not, they are the most important thing
+  // the run produced: work nobody did, and claims nobody attacked.
+  lost,
+  unverified,
   collisions,
 }
