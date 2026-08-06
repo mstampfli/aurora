@@ -95,12 +95,24 @@ case "${1:-check}" in
     # "Is the tree broken, and is it my fault?" Nineteen agents seeing a build
     # error somebody else caused will start fixing it, which is worse than the
     # error. One command answers it.
+    #
+    # CACHED FOR 60s, because this runs `cargo check`, which takes the very
+    # target-directory lock agents are told not to contend on. Twenty agents
+    # asking the same question would serialise twenty workspace checks - the
+    # monitor becoming the congestion. A 60s-old answer to "is the tree broken"
+    # is still the right answer almost always, and the cost of being wrong is one
+    # extra look.
+    if [ -f "$F/health.cache" ] && [ $(( $(date +%s) - $(stat -c%Y "$F/health.cache") )) -lt 60 ]; then
+      cat "$F/health.cache"; exit "$(cat "$F/health.rc" 2>/dev/null || echo 0)"
+    fi
     if cargo check --workspace --quiet 2>"$F/health.err"; then
-      echo "TREE OK - if your build fails, it is your change"
+      echo "TREE OK - if your build fails, it is your change" | tee "$F/health.cache"
+      echo 0 > "$F/health.rc"
     else
-      echo "TREE BROKEN - somebody's edit does not compile. It may not be yours:"
-      grep -m5 -E "^error" "$F/health.err" || true
-      echo "(full output: .fleet/health.err)"
+      { echo "TREE BROKEN - somebody's edit does not compile. It may not be yours:"
+        grep -m5 -E "^error" "$F/health.err" || true
+        echo "(full output: .fleet/health.err)"; } | tee "$F/health.cache"
+      echo 1 > "$F/health.rc"
       exit 1
     fi
     ;;
