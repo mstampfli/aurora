@@ -375,14 +375,33 @@ const DONE_SCHEMA = {
 
 const MAX_WORKERS = 10
 const assigned = (assignment?.assignments ?? []).map(a => a.agent)
+const names = assigned.length ? assigned : AREAS.map(([n]) => n)
+
 // A cap in code as well as in the prompt: an assigner that ignored the
 // instruction would otherwise put twenty agents back into one checkout, which is
 // the thing this run exists to stop.
-const workers = (assigned.length ? assigned : AREAS.map(([n]) => n)).slice(0, MAX_WORKERS)
-if (assigned.length > MAX_WORKERS) {
-  log(`assigner returned ${assigned.length} owners; capped at ${MAX_WORKERS}`)
+//
+// BUT THE CAP MUST NOT BE ENFORCED BY TRUNCATION. slice() alone would leave
+// owners 11..N named in assignments.md, with real findings under them, and no
+// agent ever spawned to do the work - findings that LOOK owned and are silently
+// never implemented. That is exactly the failure the assigner itself is
+// forbidden from committing, arriving through the back door in the runner. So
+// the surplus is REDISTRIBUTED: every owner past the cap is folded into a kept
+// owner, which then reads both assignment blocks. The cap holds AND nothing is
+// dropped, which truncation cannot give you.
+const workers = names.slice(0, MAX_WORKERS).map(name => ({ name, alsoOwns: [] }))
+names.slice(MAX_WORKERS).forEach((extra, i) => workers[i % workers.length].alsoOwns.push(extra))
+if (names.length > MAX_WORKERS) {
+  log(`assigner returned ${names.length} owners; folded ${names.length - MAX_WORKERS} into the first ${MAX_WORKERS} - none dropped`)
 }
-log(`implementing with ${workers.length} agents: ${workers.join(', ')}`)
+// There is no floor. A genuinely coherent three-owner split is a valid answer,
+// and inventing owners to hit a number would split coherent work across agents
+// for the sake of a count. But too few owners also means no parallelism and one
+// agent carrying twenty areas, so it is surfaced rather than passed over.
+if (workers.length < 5) {
+  log(`WARNING: only ${workers.length} owners for ${AREAS.length} surveyed areas - check .fleet/assignments.md for work consolidated past the point of usefulness`)
+}
+log(`implementing with ${workers.length} agents: ${workers.map(w => w.name + (w.alsoOwns.length ? ` (+${w.alsoOwns.join(', ')})` : '')).join(', ')}`)
 
 const DONE_FIELDS = `Return the structured result. 'complete: false' with an honest 'remaining' is
 worth far more than a confident 'true' - the verify phase will find out either
@@ -416,16 +435,23 @@ const pairs = await pipeline(
   workers,
 
   // --- implement
-  name => agent(`${COMMON}
+  w => agent(`${COMMON}
 
-You are agent "${name}". This is the IMPLEMENT phase.
+You are agent "${w.name}". This is the IMPLEMENT phase.
 
 START by reading your assignment - it is authoritative, and it may differ from
 what you proposed:
 
-  cd ${ROOT} && tools/fleet/board.sh mytask ${name}
+  cd ${ROOT} && tools/fleet/board.sh mytask ${w.name}
   cd ${ROOT} && tools/fleet/board.sh show
+${w.alsoOwns.length ? `
+YOU ALSO OWN THE WORK ASSIGNED TO ${w.alsoOwns.map(n => `"${n}"`).join(' and ')}.
+The assigner named more owners than this run spawns, so those blocks were folded
+into yours instead of being dropped. They are yours now and nobody else is coming
+for them - read them and do them to the same standard as your own:
 
+${w.alsoOwns.map(n => `  cd ${ROOT} && tools/fleet/board.sh mytask ${n}`).join('\n')}
+` : ''}
 Then do the work, to the standard in the rules file:
 - lock each file before its first edit, RE-READ it, edit, release when done
 - if BLOCKED, do something else and come back - never wait
@@ -436,13 +462,13 @@ Then do the work, to the standard in the rules file:
   say so in your journal and coordinate - do not build a second one
 
 When you are done, release every lock you still hold:
-  cd ${ROOT} && tools/fleet/lock.sh release-all ${name}
+  cd ${ROOT} && tools/fleet/lock.sh release-all ${w.name}
 
 ${DONE_FIELDS}`,
-    { label: `fix:${name}`, phase: 'Implement', schema: DONE_SCHEMA }),
+    { label: `fix:${w.name}`, phase: 'Implement', schema: DONE_SCHEMA }),
 
   // --- verify, as soon as THAT agent is done
-  (d, name) => {
+  (d, w) => {
     if (!d) return null
     return agent(`${COMMON}
 
@@ -450,7 +476,7 @@ You are a VERIFIER. You did not write this change and you are not here to agree
 with it. Your job is to REFUTE the claim below, and to default to "does not
 stand" when you cannot confirm it.
 
-CLAIM by agent "${name}":
+CLAIM by agent "${w.name}":
   changed:   ${JSON.stringify(d.changed)}
   evidence:  ${d.evidence}
   complete:  ${d.complete}
@@ -469,7 +495,7 @@ Do this:
 
 Return 'stands: false' if the claim is overstated in ANY part, and say exactly
 which part. Being wrong in the agent's favour is the expensive mistake here.`,
-      { label: `verify:${name}`, phase: 'Verify', schema: VERDICT_SCHEMA })
+      { label: `verify:${w.name}`, phase: 'Verify', schema: VERDICT_SCHEMA })
       .then(v => ({ done: d, verdict: v }))
   },
 )
