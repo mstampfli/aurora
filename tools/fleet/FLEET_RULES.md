@@ -105,6 +105,22 @@ since you last looked. Editing from a stale read is how one agent's work vanishe
 Different functions in one file do not conflict. The lock exists so two WRITES do
 not land on top of each other - not to reserve a module. Take it, edit, release.
 
+### Probes go in YOUR OWN scratchpad subdirectory, never in crates/*/tests/
+A file in `crates/<x>/tests/` is a cargo TEST TARGET: every other agent's
+`cargo test -p <x>` builds it. A probe that does not compile therefore fails
+nineteen other agents' builds for a reason that is not theirs.
+
+The scratchpad is SHARED between all agents, so make your own directory in it -
+`<scratchpad>/<your-agent-name>/` - and keep everything there. Two agents both
+writing `probe.aur` clobber each other with no receipt, which is the same failure
+the file lock exists to prevent.
+
+A probe is THROWAWAY. It exists to prove a defect is real, and it never gets
+"promoted" later. When the fix is written, the implementer writes the PERMANENT
+test in `crates/<x>/tests/` as part of the fix - that is the moment it becomes the
+RED-then-GREEN evidence, and it must live forever from then on. Record your
+probe's path in your plan so the implementer can reuse it instead of rewriting it.
+
 ### Before you build anything, ask whether it exists
     tools/fleet/board.sh will <words>     is anyone planning/doing/has done this?
     tools/fleet/board.sh show             everyone's state, live locks, what exists

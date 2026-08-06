@@ -206,6 +206,17 @@ ${JSON.stringify(good, null, 1)}
 
 Also run 'cd ${ROOT} && tools/fleet/board.sh show' to see the posted plans.
 
+CONSOLIDATE HARD. Twenty surveyors found the work; FIVE TO TEN agents will do it,
+and no more than ten. That is deliberate: an owner who holds a coherent area
+carries its context, sees how its pieces interact, and reuses its own fixes -
+where twenty owners each holding one finding spend most of their effort
+coordinating, contend for the same files, and duplicate the shared parts.
+
+So group related findings under ONE owner. Several findings in one crate, or one
+subsystem, or one class of defect, belong to a single agent. An area with two
+findings and an area with eight can be the same owner if they touch the same
+code.
+
 Decide, and be decisive:
 1. ONE owner per piece of work. Where two agents proposed the same thing, pick
    one and tell the other what to do instead - do not split it.
@@ -218,6 +229,10 @@ Decide, and be decisive:
 4. Anything you deliberately do NOT assign goes in 'dropped' WITH THE REASON.
    Silently dropping work is the one thing you must not do.
 5. Order matters: put work that unblocks others first.
+6. NOTHING IS DROPPED FOR BEING TOO SMALL. Fewer owners means each owner does
+   more, not that findings are discarded. A finding that no owner takes must
+   appear in 'dropped' with a reason that is about the FINDING - "not real",
+   "already fixed", "wrong" - never about capacity.
 
 Then write it to the board, using EXACTLY this shape, one block per agent, with
 the agent's name in the heading so 'board.sh mytask' can find it:
@@ -254,8 +269,16 @@ const DONE_SCHEMA = {
   },
 }
 
+const MAX_WORKERS = 10
 const assigned = (assignment?.assignments ?? []).map(a => a.agent)
-const workers = assigned.length ? assigned : AREAS.map(([n]) => n)
+// A cap in code as well as in the prompt: an assigner that ignored the
+// instruction would otherwise put twenty agents back into one checkout, which is
+// the thing this run exists to stop.
+const workers = (assigned.length ? assigned : AREAS.map(([n]) => n)).slice(0, MAX_WORKERS)
+if (assigned.length > MAX_WORKERS) {
+  log(`assigner returned ${assigned.length} owners; capped at ${MAX_WORKERS}`)
+}
+log(`implementing with ${workers.length} agents: ${workers.join(', ')}`)
 
 const DONE_FIELDS = `Return the structured result. 'complete: false' with an honest 'remaining' is
 worth far more than a confident 'true' - the verify phase will find out either
