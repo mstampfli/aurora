@@ -127,6 +127,33 @@ impl Walk<'_> {
                     None
                 }
             }
+            // LOOK THROUGH ANYTHING THAT JUST FORWARDS A VALUE.
+            //
+            // Without this, one pair of parentheses defeated the whole pass.
+            // Measured on `fn make(s: i64) -> fn() -> i64`:
+            //
+            //     || s              CAUGHT      (|| s)            MISSED
+            //     return || s       CAUGHT      { || s }          MISSED
+            //                                   unsafe { || s }   MISSED
+            //                                   return (|| s)     MISSED
+            //
+            // The closure is the same closure and the frame it captures dies at
+            // the same moment; only the syntax around it differed. A safety pass
+            // that a wrapper can turn off is not a safety pass.
+            ExprKind::Paren(inner) => self.captures_of(inner),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                b.tail.as_ref().and_then(|t| self.captures_of(t))
+            }
+            ExprKind::Arena { body, .. } => body.tail.as_ref().and_then(|t| self.captures_of(t)),
+            // Either arm can be the value that escapes, so either one reporting
+            // is enough to refuse the program.
+            ExprKind::If(ifx) => ifx
+                .then_branch
+                .tail
+                .as_ref()
+                .and_then(|t| self.captures_of(t))
+                .or_else(|| ifx.else_branch.as_ref().and_then(|e| self.captures_of(e))),
+            ExprKind::Match { arms, .. } => arms.iter().find_map(|a| self.captures_of(&a.body)),
             _ => None,
         }
     }
@@ -231,6 +258,12 @@ impl Walk<'_> {
                 }
             }
             ExprKind::Block(b) | ExprKind::Loop(b) | ExprKind::Unsafe(b) => self.block(b, false),
+            // AN ARENA BLOCK IS A BLOCK, and its tail escapes exactly as any
+            // other block's does. Without this arm the body was invisible:
+            // measured, `fn make(s: i64) -> fn() -> i64 { arena tmp { || s } }`
+            // was accepted, so wrapping the use-after-free this pass exists to
+            // stop in `arena tmp { }` reopened it.
+            ExprKind::Arena { body, .. } => self.block(body, false),
             ExprKind::If(ife) => {
                 self.expr(&ife.cond);
                 self.block(&ife.then_branch, false);

@@ -37,6 +37,7 @@ where it stands. When the two disagree, this table is right.
 | 24 | `?&T` dereferences null | FIXED |
 | 25 | `#frame e` did not compile; regions did not allocate | FIXED - real arenas, real allocation, lexical + named |
 | 26 | query checks ran only inside systems | FIXED |
+| 27 | no dynamic array, so no `Vec<T>` | OPEN - the last region item |
 
 Per-frame ECS cost for 5000 entities carrying two components, which is the one
 number this whole performance thread moves:
@@ -77,6 +78,32 @@ later, every tick of a match and on another thread.
 
 Now `E0320` at compile time. Non-capturing closures escape freely - no
 environment to dangle. Five tests, three RED first.
+
+**AND IT WAS DEFEATED BY ONE PAIR OF PARENTHESES.** Found while auditing the
+arena syntax for the same class of hole. `captures_of` matched the closure
+SYNTACTICALLY and ended in `_ => None`, so anything that merely forwards the
+value turned the check off:
+
+```
+|| s              CAUGHT      (|| s)            MISSED
+return || s       CAUGHT      { || s }          MISSED
+                              unsafe { || s }   MISSED
+                              arena tmp { || s} MISSED
+                              return (|| s)     MISSED
+```
+
+It is the same closure, and the frame it captures dies at the same moment; only
+the syntax around it differed. A safety pass a wrapper can switch off is not a
+safety pass - and this one was written for a defect that had already reached
+`net_sim` and shown up as a segfault on game entry.
+
+`captures_of` looks through every value-forwarding form now: parentheses, block
+and `unsafe` tails, arena tails, both branches of an `if`, and every arm of a
+`match`. Two tests, one for each direction: eight shapes that must be refused
+(with the bare and `return` forms as the control, so the test cannot pass by not
+looking), and six that must still be ALLOWED for a closure capturing nothing -
+the fix must not have turned the wrappers into a blanket refusal. Proven by
+mutation.
 
 ### 2. `f32_blob` had no deallocator
 `3acea88`. The only resource in the builtin table with no release, beside
@@ -604,7 +631,71 @@ poison. The test caught it as `-2387225703656530210`, which is exactly
 `0xDEDEDEDEDEDEDEDE` - the poison earning its keep. It is a transitive
 reachability walk now.
 
-Still to build, from the same directive: `Vec<T>` allocatable in a region. That
+**And the arena syntax opened a hole in the checker that the arena tests could
+not see.** `RegionChk::expr` had no arm for `ExprKind::Arena`, so the entire body
+of an `arena tmp { .. }` was invisible to region checking:
+
+```
+outside an arena block:  E0410 #frame value stored inside a longer-lived #perm allocation
+inside  an arena block:  []
+```
+
+That is worse than having no arena syntax at all, because the block is precisely
+where region code lives - a program would have written its regions inside arenas
+and been checked by nothing. Two arms (`RegionChk::expr` and `cons_expr`) fix it,
+and the probe that found it is a permanent test with BOTH halves: if the
+violation stopped being an error for an unrelated reason, an "inside" test alone
+would pass by not looking. Proven by mutation: removing the arms fails exactly
+those two tests.
+
+The lesson is the one worth keeping. Every test written for arenas was about
+whether the ARENA worked - allocation, release, nesting, early exit - and all of
+them passed while the checker was silent inside one. A new syntax needs a test
+that the EXISTING rules still apply inside it.
+
+So every other `ExprKind` walker was audited for the same shape, by asking which
+ones have a block-carrying arm and no `Arena` one:
+
+```
+regions.rs   RegionChk::expr, cons_expr   BLIND  -> fixed
+escape.rs    E0320 escaping closures      BLIND  -> fixed, and much worse (see 1)
+moves.rs     move checking                BLIND  -> fixed
+walk.rs      query collection             already had one
+typeck       already had one
+interp       loud: "unsupported expression", which is honest - it does not
+             implement regions at all, and says so rather than guessing
+```
+
+### 27. No dynamic array, so no `Vec<T>` - OPEN
+The last item of the region directive is "`Vec<T>` allocatable in a region", and
+it is two features with the region half being the easy one. Measured, not
+assumed:
+
+```
+let n = 4; let a = [7; n]     ->  "array-repeat count must be a compile-time integer"
+fn total(xs: [i64]) ; total([1,2,3])
+                              ->  E0300 expected `[i64]`, found `[{integer}; 3]`
+```
+
+So: array lengths are compile-time only, and the SLICE type `[T]` parses and
+typechecks as a distinct type that nothing can be converted INTO - which makes it
+unusable rather than merely limited. `List<T>` in the stdlib is the workaround
+standing in for both: a generic struct with a fixed `[T; 32]` and a length, so
+monomorphisation works and growth does not.
+
+The order is forced by that: a dynamic array needs a runtime-length allocation
+and a fat `[ptr, len]` value with array-to-slice coercion, and `Vec<T>` is that
+plus capacity and a growth policy. Region backing then falls out - the buffer
+comes from `region_alloc`, so `#frame Vec<T>` dies with the frame reset, and
+growth in a bump arena is allocate-new-and-copy, which is amortised O(1) in time
+and wasteful in space in exactly the region that gets reset wholesale anyway.
+
+One thing to decide BEFORE writing it rather than after: an aggregate is a VALUE
+(repo rule 15), so `let b = a` copies a `Vec`'s three slots and both then
+describe the same buffer. That is either an aliasing footgun or a deliberate
+`~T`-style ownership decision, and it is not something to discover from a test.
+
+ That
 is two features and the second is the easy half - Aurora has fixed arrays and NO
 dynamic array type at all, so `Vec<T>` has to exist first.
 
@@ -624,6 +715,18 @@ walked once per system, so its one error was reported twice.
 
 Proven by mutation: without the module-wide walk, 5 of the 6 tests fail; with the
 old per-system call restored alongside it, only the duplicate-report one does.
+
+## A note on how this file nearly lost three of its own entries
+
+Items 1's laundering hole, the walker audit and 27 were written, and then
+destroyed by `git checkout -- AUDIT.md` run to clean up a one-line test edit in
+the same file. No receipt, no error, 92 lines gone - while building the tool
+whose entire purpose is that class of accident.
+
+They came back from a `refs/fleet/snap` snapshot that `tools/fleet/guard.sh` had
+taken minutes earlier, recovered out of `git fsck --lost-found` after the ref
+itself was deleted. Both halves of the rule earned their place: back it up BEFORE
+you revert, and never trust a command that prints nothing.
 
 ## The gate rule this class needs
 

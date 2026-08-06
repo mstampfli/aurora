@@ -50,6 +50,25 @@ an agent remembering:
   and takes it. The agent that is actually blocked does the reaping, at the one
   moment it matters - no watchdog, no polling. A busy agent is never robbed.
 
+### It has already paid for itself once, against its own author
+
+While smoke-testing `guard.sh`, I appended a newline to `AUDIT.md` to simulate an
+unlocked edit and then cleaned up with `git checkout -- README.md AUDIT.md`. That
+reverted the test newline AND 92 lines of real work in the same file - three
+findings written up minutes earlier. `git checkout --` prints nothing, so there
+was no receipt and no error; the loss was only noticed because `git status` had
+one fewer file in it than expected.
+
+The snapshot taken by `guard.sh snap` during that same smoke test still had them:
+
+    git fsck --lost-found | awk '/dangling commit/{print $3}' \
+      | xargs -I{} sh -c 'git show {}:AUDIT.md | grep -q "<something I wrote>" && echo {}'
+    git show <commit>:AUDIT.md > recovered.md
+
+All 92 lines came back. The mechanism is worth its 36ms because the failure it
+covers leaves no trace at all - and because the person most sure they will not
+need it is exactly the person who just did.
+
 **One assigner.** Two agents deciding who owns what is how both decide they own
 it. The assigner reads every plan, gives each piece exactly one owner, records
 what each agent must WAIT FOR and must USE rather than rebuild, and must list

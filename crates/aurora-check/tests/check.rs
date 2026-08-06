@@ -974,3 +974,63 @@ fn a_capturing_closure_may_be_called_where_it_is_made() {
     );
     assert!(errs.is_empty(), "expected clean, got {errs:?}");
 }
+
+/// A WRAPPER MUST NOT LAUNDER AN ESCAPING CLOSURE.
+///
+/// `captures_of` matched the closure syntactically and ended in `_ => None`, so
+/// anything that merely forwards the value turned the check off. Measured on
+/// `fn make(s: i64) -> fn() -> i64`:
+///
+/// ```text
+///     || s              CAUGHT      (|| s)            MISSED
+///     return || s       CAUGHT      { || s }          MISSED
+///                                   unsafe { || s }   MISSED
+///                                   return (|| s)     MISSED
+/// ```
+///
+/// One pair of parentheses defeated the whole pass. It is the same closure and
+/// the frame it captures dies at the same moment; only the syntax around it
+/// differed - and a safety pass a wrapper can switch off is not a safety pass.
+///
+/// The bare and `return` forms are here as the control: if E0320 stopped firing
+/// for an unrelated reason, testing only the wrapped shapes would pass by not
+/// looking.
+#[test]
+fn no_wrapper_lets_a_capturing_closure_escape() {
+    for form in [
+        "|| s",
+        "(|| s)",
+        "{ || s }",
+        "unsafe { || s }",
+        "arena tmp { || s }",
+        "return || s",
+        "return (|| s)",
+        "if true { || s } else { || s }",
+    ] {
+        let errs = check_src(&format!("fn make(s: i64) -> fn() -> i64 {{ {form} }}"));
+        assert!(
+            errs.iter().any(|e| e.contains("cannot be returned")),
+            "`{form}` let a capturing closure escape: {errs:?}"
+        );
+    }
+}
+
+/// And a closure that captures nothing still escapes freely through every one of
+/// them - the fix must not have turned the wrappers into a blanket refusal.
+#[test]
+fn wrappers_do_not_refuse_a_non_capturing_closure() {
+    for form in [
+        "|| 7",
+        "(|| 7)",
+        "{ || 7 }",
+        "unsafe { || 7 }",
+        "arena tmp { || 7 }",
+        "return || 7",
+    ] {
+        let errs = check_src(&format!("fn make() -> fn() -> i64 {{ {form} }}"));
+        assert!(
+            !errs.iter().any(|e| e.contains("cannot be returned")),
+            "`{form}` refused a closure that captures nothing: {errs:?}"
+        );
+    }
+}

@@ -1465,6 +1465,7 @@ fn describe(kind: &ExprKind) -> &'static str {
     match kind {
         ExprKind::Query(_) => "a bare query (use it as `for .. in query<..>`)",
         ExprKind::Region { .. } => "region allocation (needs the region runtime)",
+        ExprKind::Arena { .. } => "an arena block (needs the region runtime)",
         ExprKind::Closure { .. } => "closure",
         ExprKind::Pipe { .. } => "pipe",
         ExprKind::Cast(..) => "cast",

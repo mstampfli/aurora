@@ -260,6 +260,8 @@ impl<'d> MoveChk<'d> {
                 self.loop_depth -= 1;
             }
             ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b),
+            // Same reason: a move inside an arena block is a move.
+            ExprKind::Arena { body, .. } => self.block(body),
             ExprKind::Closure { body, .. } => self.expr(body, Ctx::Move),
             ExprKind::Spawn(args) => {
                 for a in args {

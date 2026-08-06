@@ -254,6 +254,8 @@ fn fixed_region_of(e: &Expr) -> Option<RegionKind> {
         ExprKind::Block(b) | ExprKind::Unsafe(b) => {
             b.tail.as_ref().and_then(|t| fixed_region_of(t))
         }
+        // An arena block forwards its tail like any other block.
+        ExprKind::Arena { body, .. } => body.tail.as_ref().and_then(|t| fixed_region_of(t)),
         _ => None,
     }
 }
@@ -377,6 +379,9 @@ fn cons_expr(
         ExprKind::Block(b) | ExprKind::Unsafe(b) => {
             cons_block(b, enclosing.clone(), params, cons, arenas)
         }
+        // Same reason as in `RegionChk::expr`: an arena block is a block, and a
+        // parameter stored into a region from inside one is stored just as much.
+        ExprKind::Arena { body, .. } => cons_block(body, enclosing.clone(), params, cons, arenas),
         ExprKind::If(ifx) => {
             cons_expr(&ifx.cond, None, params, cons, arenas);
             cons_block(&ifx.then_branch, enclosing.clone(), params, cons, arenas);
@@ -504,6 +509,7 @@ impl RegionChk<'_> {
         match &e.kind {
             ExprKind::Region { region, .. } => Some((region.clone(), e.span)),
             ExprKind::Paren(inner) => self.region_of(inner),
+            ExprKind::Arena { body, .. } => body.tail.as_ref().and_then(|t| self.region_of(t)),
             ExprKind::Block(b) | ExprKind::Unsafe(b) => {
                 b.tail.as_ref().and_then(|t| self.region_of(t))
             }
@@ -641,6 +647,11 @@ impl RegionChk<'_> {
             }
             ExprKind::Paren(inner) => self.expr(inner, enclosing.clone()),
             ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b, enclosing.clone()),
+            // AN ARENA BLOCK IS A BLOCK. Without this arm the whole body was
+            // invisible to region checking - measured: `#perm O { inner: #frame 5 }`
+            // is E0410 at top level and was accepted verbatim inside
+            // `arena tmp { .. }`, which is precisely where region code lives.
+            ExprKind::Arena { body, .. } => self.block(body, enclosing.clone()),
             ExprKind::If(ifx) => {
                 self.expr(&ifx.cond, None);
                 self.block(&ifx.then_branch, enclosing.clone());
