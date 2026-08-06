@@ -150,19 +150,35 @@ const PLAN_SCHEMA = {
 // `resumeFromRunId` matches the run but finds no cache, so twenty finished
 // surveys silently re-run. Measured, the hard way. Plans on disk do not care
 // which session wrote them, so that is where resumability actually lives.
-const existing = await agent(`Read every file in ${ROOT}/.fleet/plans/ (if any) and return
-their contents VERBATIM as a JSON array. Each file is one survey, already
-completed. If the directory is empty or missing, return exactly [].
-Do not summarise, do not edit, do not add anything: return what is there.`,
-  { label: 'load-existing-surveys', phase: 'Survey', schema: {
+const existing = await agent(`List the surveys already on disk. Run:
+
+  ls -1 ${ROOT}/.fleet/plans/*.json 2>/dev/null
+
+For each file, report its PATH, its "area" field, and how many entries its
+"findings" array has. Use jq or python - do NOT print the file contents.
+
+Return a MANIFEST only. The files stay on disk and the assigner reads them
+itself: copying 200KB of survey text through an agent's output costs minutes of
+generation and buys nothing, which is exactly what the first version of this did.
+
+If the directory is empty or missing, return an empty list.`,
+  { label: 'list-existing-surveys', phase: 'Survey', schema: {
       type: 'object',
       required: ['surveys'],
-      properties: { surveys: { type: 'array', items: { type: 'object' } } },
+      properties: { surveys: { type: 'array', items: {
+        type: 'object',
+        required: ['path', 'area'],
+        properties: {
+          path: { type: 'string' },
+          area: { type: 'string' },
+          findings: { type: 'number' },
+        },
+      } } },
   } })
 
 const recovered = existing?.surveys ?? []
 if (recovered.length) {
-  log(`${recovered.length} surveys already on disk - skipping the survey phase entirely`)
+  log(`${recovered.length} surveys on disk (${recovered.reduce((n, s) => n + (s.findings || 0), 0)} findings) - skipping the survey phase`)
 }
 
 const plans = recovered.length ? recovered : await parallel(AREAS.map(([name, brief]) => () =>
@@ -196,6 +212,19 @@ an hour.`,
 const good = plans.filter(Boolean)
 log(`${good.length}/${AREAS.length} surveys returned; ${good.reduce((n, p) => n + (p.findings?.length || 0), 0)} findings`)
 
+// Areas with no survey behind them: the ones whose surveys were lost when a run
+// was interrupted, plus any that never ran. Named explicitly, because an
+// assigner that only sees plans will silently omit whatever has none - and
+// "nobody looked at it" is not the same as "there is nothing there".
+const SURVEYED_KEYS = recovered.map(s => (s.area || '').toLowerCase())
+const UNSURVEYED = AREAS.filter(([name, brief]) => {
+  const probe = [name, ...brief.toLowerCase().match(/audit \d+/g) || []]
+  return !SURVEYED_KEYS.some(a => probe.some(k => a.includes(k.toLowerCase())))
+})
+if (UNSURVEYED.length) {
+  log(`${UNSURVEYED.length} areas have NO survey: ${UNSURVEYED.map(a => a[0]).join(', ')}`)
+}
+
 // ---------------------------------------------------------------- phase 2
 phase('Assign')
 
@@ -228,11 +257,23 @@ You are the ASSIGNER, and you are the only one. Every other agent has surveyed a
 area and posted a plan. Your job is to decide WHO DOES WHAT so that nothing is
 duplicated, nothing is dropped silently, and agents do not fight.
 
-Here is every plan:
+Here is the MANIFEST of completed surveys. READ EACH FILE YOURSELF - they are on
+disk, and they hold the findings you are assigning:
 
 ${JSON.stringify(good, null, 1)}
 
-Also run 'cd ${ROOT} && tools/fleet/board.sh show' to see the posted plans.
+  cd ${ROOT} && cat .fleet/plans/<file>     for each one
+
+AND THESE AREAS WERE NEVER SURVEYED AT ALL. A run was interrupted, and their
+surveys are gone or were never written:
+
+${UNSURVEYED.map(([n, b]) => `  ${n}: ${b}`).join('\n')}
+
+They are NOT less important for having no plan attached - nobody has looked at
+them, which is the opposite of "nothing to find". Give each of them an owner too,
+whose job is to INVESTIGATE and then fix, and say so in that owner's block. If
+you genuinely believe one should not be worked on, it goes in 'dropped' with a
+reason about the AREA, never "no survey".
 
 CONSOLIDATE HARD. Twenty surveyors found the work; FIVE TO TEN agents will do it,
 and no more than ten. That is deliberate: an owner who holds a coherent area
