@@ -99,7 +99,14 @@ const AREAS = [
 // read as somebody's live intent.
 await agent(`Run exactly these, in ${ROOT}, and report what they printed:
 
-  rm -rf ${ROOT}/.fleet
+  # NEVER blindly wipe .fleet: a resumed or re-launched run would destroy the
+  # surveys of the run it is continuing. Refuse if plans already exist and say so.
+  if [ -n "$(ls ${ROOT}/.fleet/plans 2>/dev/null)" ]; then
+    echo "REFUSING to reset: $(ls ${ROOT}/.fleet/plans | wc -l) plans already exist."
+    echo "This is a CONTINUATION, not a fresh run. Leave them alone."
+  else
+    rm -rf ${ROOT}/.fleet
+  fi
   cd ${ROOT} && tools/fleet/guard.sh baseline
   cd ${ROOT} && git status --short | head -20
 
@@ -137,7 +144,28 @@ const PLAN_SCHEMA = {
   },
 }
 
-const plans = await parallel(AREAS.map(([name, brief]) => () =>
+// A RUN THAT ALREADY HAS SURVEYS DOES NOT SURVEY AGAIN.
+//
+// The workflow engine's own result cache is SESSION-scoped: fork the session and
+// `resumeFromRunId` matches the run but finds no cache, so twenty finished
+// surveys silently re-run. Measured, the hard way. Plans on disk do not care
+// which session wrote them, so that is where resumability actually lives.
+const existing = await agent(`Read every file in ${ROOT}/.fleet/plans/ (if any) and return
+their contents VERBATIM as a JSON array. Each file is one survey, already
+completed. If the directory is empty or missing, return exactly [].
+Do not summarise, do not edit, do not add anything: return what is there.`,
+  { label: 'load-existing-surveys', phase: 'Survey', schema: {
+      type: 'object',
+      required: ['surveys'],
+      properties: { surveys: { type: 'array', items: { type: 'object' } } },
+  } })
+
+const recovered = existing?.surveys ?? []
+if (recovered.length) {
+  log(`${recovered.length} surveys already on disk - skipping the survey phase entirely`)
+}
+
+const plans = recovered.length ? recovered : await parallel(AREAS.map(([name, brief]) => () =>
   agent(`${COMMON}
 
 You are agent "${name}". This is the SURVEY phase: you find out what is broken
