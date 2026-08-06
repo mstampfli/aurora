@@ -328,8 +328,18 @@ having arrived late:
 
 ${JSON.stringify(filled, null, 1)}
 
-CONSOLIDATE HARD. Twenty surveyors found the work; FIVE TO TEN agents will do it,
-and no more than ten. That is deliberate: an owner who holds a coherent area
+AND SPLIT ANYTHING THAT WOULD HOLD THE CRITICAL PATH. Measured on the first real
+run: 17.2 agent-hours finished in 3.0 wall-clock hours, but ONE owner
+(netgame.rs, a 2400-line rewrite) ran 113 of those 181 minutes alone. Nothing
+else mattered to the wall clock - the other twenty-odd agents were done and
+waiting. So an area big enough to dominate must be divided into parts that can
+run at the same time, even where one owner would have been tidier: two owners at
+40 minutes beat one at 113, and the coordination cost is paid in tokens rather
+than in time. Look for the biggest single body of work FIRST and ask whether it
+splits; if it genuinely cannot, say so in 'dropped' so the next run knows why.
+
+CONSOLIDATE HARD OTHERWISE. Twenty surveyors found the work; FIVE TO TEN agents
+will do it, and no more than ten. That is deliberate: an owner who holds a coherent area
 carries its context, sees how its pieces interact, and reuses its own fixes -
 where twenty owners each holding one finding spend most of their effort
 coordinating, contend for the same files, and duplicate the shared parts.
