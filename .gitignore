@@ -19,3 +19,6 @@ Thumbs.db
 *.ppm
 
 qa_tmp/
+
+# Fleet coordination state: locks, plans, journals - runtime, not source.
+.fleet/
