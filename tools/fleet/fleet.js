@@ -72,26 +72,26 @@ HARD CONSTRAINTS, no exceptions:
 `
 
 const AREAS = [
-  ['handles-typed',    'AUDIT 6: handles are untyped i64 in the SURFACE language. The Rust side has typed keys (Body2, Body3, ItemId, Key<JNode>) but everything flattens to i64 across the ABI, so image_width(a physics body) compiles and answers -1. Design and build distinct handle types with no arithmetic and no int cast.'],
-  ['handles-lifecycle','AUDIT 5: image and sound handles are raw Vec indices. A freed image answers -1 silently where an entity ABORTS with a diagnostic; sounds have no deallocator at all so they leak. Make a stale image handle loud, give sounds a release, using the aurora_slot::SlotMap that already exists.'],
-  ['exhaustive-match', 'AUDIT 13: EnumDecl exists, typeck infers arm types, and NOTHING errors on a missing variant. "A match that forgets Ready does not compile" is false today and the poly-souls phase model depends on it. Build exhaustiveness checking.'],
-  ['slices',           'AUDIT 27 step 1: [T] parses and typechecks as a distinct type that nothing can be converted INTO, so it is unusable. Make an array coerce to a slice at parameters, lets and returns; a slice is a two-slot [ptr,len] value like str already is. Bounds-check indexing against the runtime length.'],
-  ['batch-image',      'AUDIT 16: image_pixel(img,x,y) is one host call per pixel; a 1280x720 scan is 921,600 calls, ~19ms. Design named batch reductions (see how image_mean_luma and image_diff already do it) and keep the sampling set IDENTICAL so existing thresholds stay valid.'],
-  ['batch-joints',     'AUDIT 17: r3d_clip_joint_world / r3d_joint_world are one call per joint per axis; pose.aur sweeps 80 joints x 3 axes x 2 clips. 13 and 7 call sites. Build the batch form.'],
-  ['batch-f32',        'AUDIT 18: f32_load/f32_store are one call per float and the netcode blobs are read and written one at a time. Build a bulk form on top of the blob handles that already exist.'],
-  ['unsafe-audit',     'AUDIT 11: the unsafe extern "C" surface is unaudited. Host functions take raw pointers from codegen and nothing systematically checks them. Go through every one, and for each say what it assumes and whether anything enforces it. Fix what you can prove wrong.'],
-  ['sanitizer',        'AUDIT 12: nothing has ever run under a sanitiser. A nightly toolchain IS installed. Run the runtime and codegen tests under -Zsanitizer=address (use --target x86_64-unknown-linux-gnu, and ASAN_OPTIONS=detect_leaks=0 for the first pass). Report and fix what it finds. Do not run the whole workspace.'],
-  ['backend-agreement','The interpreter and codegen have disagreed three times, and only the interpreter was right (!T filtering, attach, ?&T). Build a systematic comparison: for every language construct, does the interpreter agree with the JIT? Every disagreement is a defect in one of them.'],
-  ['walker-completeness','A new AST form silently skips every walker that ends in a catch-all: arena blocks were invisible to region checking, escape checking and move checking at once. Enumerate every ExprKind and every walker in check/typeck/ast/codegen, and find which variants each one drops. That table is the deliverable; fix what it exposes.'],
-  ['refs-to-locals',   'AUDIT 9: three attempts to break a returned &T to a local failed, using the method that reliably corrupts a closure. That is absence of evidence, not evidence of absence. Settle it: either produce the repro or produce the argument for why it cannot happen, and encode whichever in a test.'],
-  ['debug-release',    'AUDIT 21: there is no debug/release distinction, so "checked continuously in debug builds" has nothing to hang on and co-requirement checks must happen at spawn. Build the distinction.'],
-  ['typeck-holes',     'Audit aurora-typeck for what it accepts that it should not. Numeric inference, generic instantiation, method resolution, field access on the wrong type. Write programs that SHOULD be errors, find which are silently accepted, fix them.'],
-  ['parser-recovery',  'Audit aurora-parser: malformed input that produces a wrong tree rather than a diagnostic, error recovery that swallows the next item, spans that point at the wrong place. A parser that mis-parses silently is worse than one that refuses.'],
-  ['netcode',          'Audit crates/aurora-runtime/src/netgame.rs for correctness: what a hostile or lossy peer can do, what happens on reconnect, whether the reconcile can be made to disagree. Its tests are strong on the happy path - attack the rest.'],
-  ['render3d',         'Audit aurora-render3d and aurora-window for silent-wrong-answer defects: handles that answer -1, state that leaks between frames, anything that returns a plausible number when it should refuse.'],
-  ['ecs-semantics',    'Attack the ECS from the language side: nested queries, queries in systems vs plain functions, attach/detach during iteration, world_clear in odd places, the parallel scheduler. The query cache and liveness bytes are NEW - try hard to break them.'],
-  ['docs-vs-reality',  'Every claim in README.md and docs/*.md is either true of the code or a defect. Check them mechanically. A doc that lies is worse than no doc because it is trusted. Report each falsehood and fix the doc or the code, whichever is wrong.'],
-  ['stdlib',           'Audit crates/aurora-std: every function for edge cases (0, empty, negative, max, NaN), and whether any of it duplicates something the runtime already does better. modp exists because two poly-souls modules had each written it.'],
+  ['handles-typed',    'AUDIT 6: handles are untyped i64 in the SURFACE language. The Rust side has typed keys (Body2, Body3, ItemId, Key<JNode>) but everything flattens to i64 across the ABI, so image_width(a physics body) compiles and answers -1. Design and build distinct handle types with no arithmetic and no int cast.', 'audit 6\\b'],
+  ['handles-lifecycle','AUDIT 5: image and sound handles are raw Vec indices. A freed image answers -1 silently where an entity ABORTS with a diagnostic; sounds have no deallocator at all so they leak. Make a stale image handle loud, give sounds a release, using the aurora_slot::SlotMap that already exists.', 'audit 5\\b'],
+  ['exhaustive-match', 'AUDIT 13: EnumDecl exists, typeck infers arm types, and NOTHING errors on a missing variant. "A match that forgets Ready does not compile" is false today and the poly-souls phase model depends on it. Build exhaustiveness checking.', 'audit 13\\b'],
+  ['slices',           'AUDIT 27 step 1: [T] parses and typechecks as a distinct type that nothing can be converted INTO, so it is unusable. Make an array coerce to a slice at parameters, lets and returns; a slice is a two-slot [ptr,len] value like str already is. Bounds-check indexing against the runtime length.', 'audit 27\\b'],
+  ['batch-image',      'AUDIT 16: image_pixel(img,x,y) is one host call per pixel; a 1280x720 scan is 921,600 calls, ~19ms. Design named batch reductions (see how image_mean_luma and image_diff already do it) and keep the sampling set IDENTICAL so existing thresholds stay valid.', 'audit 16\\b'],
+  ['batch-joints',     'AUDIT 17: r3d_clip_joint_world / r3d_joint_world are one call per joint per axis; pose.aur sweeps 80 joints x 3 axes x 2 clips. 13 and 7 call sites. Build the batch form.', 'audit 17\\b'],
+  ['batch-f32',        'AUDIT 18: f32_load/f32_store are one call per float and the netcode blobs are read and written one at a time. Build a bulk form on top of the blob handles that already exist.', 'audit 18\\b'],
+  ['unsafe-audit',     'AUDIT 11: the unsafe extern "C" surface is unaudited. Host functions take raw pointers from codegen and nothing systematically checks them. Go through every one, and for each say what it assumes and whether anything enforces it. Fix what you can prove wrong.', 'audit 11\\b'],
+  ['sanitizer',        'AUDIT 12: nothing has ever run under a sanitiser. A nightly toolchain IS installed. Run the runtime and codegen tests under -Zsanitizer=address (use --target x86_64-unknown-linux-gnu, and ASAN_OPTIONS=detect_leaks=0 for the first pass). Report and fix what it finds. Do not run the whole workspace.', 'audit 12\\b'],
+  ['backend-agreement','The interpreter and codegen have disagreed three times, and only the interpreter was right (!T filtering, attach, ?&T). Build a systematic comparison: for every language construct, does the interpreter agree with the JIT? Every disagreement is a defect in one of them.', '^backend agreement'],
+  ['walker-completeness','A new AST form silently skips every walker that ends in a catch-all: arena blocks were invisible to region checking, escape checking and move checking at once. Enumerate every ExprKind and every walker in check/typeck/ast/codegen, and find which variants each one drops. That table is the deliverable; fix what it exposes.', '^walker completeness'],
+  ['refs-to-locals',   'AUDIT 9: three attempts to break a returned &T to a local failed, using the method that reliably corrupts a closure. That is absence of evidence, not evidence of absence. Settle it: either produce the repro or produce the argument for why it cannot happen, and encode whichever in a test.', 'audit 9\\b'],
+  ['debug-release',    'AUDIT 21: there is no debug/release distinction, so "checked continuously in debug builds" has nothing to hang on and co-requirement checks must happen at spawn. Build the distinction.', 'audit 21\\b'],
+  ['typeck-holes',     'Audit aurora-typeck for what it accepts that it should not. Numeric inference, generic instantiation, method resolution, field access on the wrong type. Write programs that SHOULD be errors, find which are silently accepted, fix them.', '^aurora-typeck'],
+  ['parser-recovery',  'Audit aurora-parser: malformed input that produces a wrong tree rather than a diagnostic, error recovery that swallows the next item, spans that point at the wrong place. A parser that mis-parses silently is worse than one that refuses.', '^aurora-parser'],
+  ['netcode',          'Audit crates/aurora-runtime/src/netgame.rs for correctness: what a hostile or lossy peer can do, what happens on reconnect, whether the reconcile can be made to disagree. Its tests are strong on the happy path - attack the rest.', '^netcode'],
+  ['render3d',         'Audit aurora-render3d and aurora-window for silent-wrong-answer defects: handles that answer -1, state that leaks between frames, anything that returns a plausible number when it should refuse.', '^(aurora-)?render3d'],
+  ['ecs-semantics',    'Attack the ECS from the language side: nested queries, queries in systems vs plain functions, attach/detach during iteration, world_clear in odd places, the parallel scheduler. The query cache and liveness bytes are NEW - try hard to break them.', '^ecs\\b|^attack the ecs'],
+  ['docs-vs-reality',  'Every claim in README.md and docs/*.md is either true of the code or a defect. Check them mechanically. A doc that lies is worse than no doc because it is trusted. Report each falsehood and fix the doc or the code, whichever is wrong.', '^docs\\b|^every claim'],
+  ['stdlib',           'Audit crates/aurora-std: every function for edge cases (0, empty, negative, max, NaN), and whether any of it duplicates something the runtime already does better. modp exists because two poly-souls modules had each written it.', '^stdlib\\b|^aurora-std'],
 ]
 
 // A FRESH RUN STARTS CLEAN. A lock left over from a previous run would block an
@@ -209,20 +209,60 @@ an hour.`,
     { label: `survey:${name}`, phase: 'Survey', schema: PLAN_SCHEMA })
 ))
 
-const good = plans.filter(Boolean)
+const good = plans.filter(Boolean)   // late surveys are appended after UNSURVEYED runs
 log(`${good.length}/${AREAS.length} surveys returned; ${good.reduce((n, p) => n + (p.findings?.length || 0), 0)} findings`)
 
 // Areas with no survey behind them: the ones whose surveys were lost when a run
 // was interrupted, plus any that never ran. Named explicitly, because an
 // assigner that only sees plans will silently omit whatever has none - and
 // "nobody looked at it" is not the same as "there is nothing there".
-const SURVEYED_KEYS = recovered.map(s => (s.area || '').toLowerCase())
-const UNSURVEYED = AREAS.filter(([name, brief]) => {
-  const probe = [name, ...brief.toLowerCase().match(/audit \d+/g) || []]
-  return !SURVEYED_KEYS.some(a => probe.some(k => a.includes(k.toLowerCase())))
-})
+const SURVEYED_KEYS = recovered.map(s => (s.area || '').toLowerCase().trim())
+// Matched by an EXPLICIT per-area pattern, never by guessing from the name.
+// Guessing failed in both directions: 'typeck-holes' never matched the survey
+// titled 'aurora-typeck: ...', and 'sanitizer' appears inside audit 11's text,
+// so a substring test called an unsurveyed area surveyed.
+const UNSURVEYED = AREAS.filter(([, , pat]) =>
+  !SURVEYED_KEYS.some(a => new RegExp(pat, 'i').test(a)))
+// SURVEY THE MISSING ONES. Handing an unsurveyed area to the assigner as
+// "investigate it yourself" makes it strictly worse input than the fifteen that
+// DO have a survey - the assigner would be choosing between concrete findings
+// and a vague brief, and the vague one loses every time. So they get the same
+// treatment the others got, and the assigner sees twenty comparable surveys.
+let filled = []
 if (UNSURVEYED.length) {
-  log(`${UNSURVEYED.length} areas have NO survey: ${UNSURVEYED.map(a => a[0]).join(', ')}`)
+  log(`${UNSURVEYED.length} areas have NO survey - surveying them now: ${UNSURVEYED.map(a => a[0]).join(', ')}`)
+  filled = (await parallel(UNSURVEYED.map(([name, brief]) => () =>
+    agent(`${COMMON}
+
+You are agent "${name}". This is the SURVEY phase: you find out what is broken
+and propose what to do. You do NOT fix anything and you edit NO source file.
+
+YOUR AREA:
+${brief}
+
+Do this:
+1. Read the rules file and AUDIT.md.
+2. Run 'tools/fleet/board.sh will <a few words about your area>' to see whether
+   anyone else is already on it.
+3. INVESTIGATE by measuring, not by reading alone. Write probe programs, run
+   narrow tests, compile small examples - in YOUR OWN scratchpad subdirectory,
+   never in crates/*/tests/. A defect you can demonstrate is worth ten you
+   suspect.
+4. Post your plan:
+   cd ${ROOT} && tools/fleet/board.sh plan ${name} <<'EOF'
+   <one line of intent, then the files you need, then the detail>
+   EOF
+5. ALSO write it where the assigner reads from, so it survives anything:
+   cd ${ROOT} && cat > .fleet/plans/${name}.json <<'EOF'
+   <the same structured result, as JSON>
+   EOF
+6. Return the structured result.
+
+Be specific about FILES - the assigner uses them to keep agents apart. A finding
+with no evidence is noise that will cost another agent an hour.`,
+      { label: `survey:${name}`, phase: 'Survey', schema: PLAN_SCHEMA })
+  ))).filter(Boolean)
+  log(`${filled.length}/${UNSURVEYED.length} late surveys returned`)
 }
 
 // ---------------------------------------------------------------- phase 2
@@ -264,16 +304,11 @@ ${JSON.stringify(good, null, 1)}
 
   cd ${ROOT} && cat .fleet/plans/<file>     for each one
 
-AND THESE AREAS WERE NEVER SURVEYED AT ALL. A run was interrupted, and their
-surveys are gone or were never written:
+AND HERE ARE THE SURVEYS THAT RAN JUST NOW, for the areas whose earlier surveys
+were lost. Treat them exactly like the rest - they are not second-class for
+having arrived late:
 
-${UNSURVEYED.map(([n, b]) => `  ${n}: ${b}`).join('\n')}
-
-They are NOT less important for having no plan attached - nobody has looked at
-them, which is the opposite of "nothing to find". Give each of them an owner too,
-whose job is to INVESTIGATE and then fix, and say so in that owner's block. If
-you genuinely believe one should not be worked on, it goes in 'dropped' with a
-reason about the AREA, never "no survey".
+${JSON.stringify(filled, null, 1)}
 
 CONSOLIDATE HARD. Twenty surveyors found the work; FIVE TO TEN agents will do it,
 and no more than ten. That is deliberate: an owner who holds a coherent area
