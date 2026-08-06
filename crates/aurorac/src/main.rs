@@ -127,6 +127,13 @@ fn run_cli() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("lower") => match args.get(1) {
+            Some(path) => cmd_lower(path),
+            None => {
+                eprintln!("usage: aurorac lower <file>");
+                ExitCode::from(2)
+            }
+        },
         Some("new") => match args.get(1) {
             Some(name) => cmd_new(name),
             None => {
@@ -258,6 +265,9 @@ fn run_cli() -> ExitCode {
             println!("  aurorac lex <file>      tokenize a source file");
             println!("  aurorac parse <file>    parse a source file to an AST");
             println!("  aurorac check <file>    parse and run static checks");
+            println!(
+                "  aurorac lower <file>    check, then LOWER it - fails on a stubbed function"
+            );
             println!(
                 "  aurorac run [--debug|--release] <file> [args...]  check, compile `main` & run"
             );
@@ -1677,6 +1687,60 @@ fn cmd_run(path: &str, args: &[String], opts: &aurora_codegen::BuildOpts) -> Exi
         }
         Err(e) => {
             eprintln!("native error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `aurorac lower <file>` - everything `check` does, and then the LOWERING.
+///
+/// `check` stops after parse, `aurora-check` and typeck. It never reaches
+/// codegen, and codegen is where a name that resolves to nothing is discovered:
+/// `aurora_codegen::build` does not fail on one, it STUBS the function, returns
+/// `Ok`, and records why in `Jit::failures()`. Only `run`, `build` and `profile`
+/// call `report_stub_failures`, so a green `check` says nothing about whether
+/// the program can be compiled at all.
+///
+/// That gap is not hypothetical. Declaring six predicates `Bool` made
+/// `file_exists` and `r3d_capture` unfindable, and `aurorac check` passed the
+/// whole of poly-souls - 1279 items, no errors - while codegen could not lower
+/// two of the builtins it calls.
+///
+/// A gate that wants to assert a file COMPILES has had to choose between
+/// `check`, which is instant and does not lower, and `build`, which lowers and
+/// then spends ten seconds linking a native executable it immediately throws
+/// away. This is the missing middle: the full front end plus codegen, no
+/// artefact.
+fn cmd_lower(path: &str) -> ExitCode {
+    let Some(src) = read_program(path) else {
+        return ExitCode::FAILURE;
+    };
+    let (dep_src, declared) = collect_deps();
+    let user_src = format!("{src}{dep_src}");
+    let file = SourceFile::new(path, aurora_std::with_std(&user_src));
+    let (module, mut diags) = aurora_parser::parse_str(&file.src);
+    diags.extend(aurora_check::check(&module));
+    diags.extend(aurora_typeck::check_types(&module));
+    diags.extend(undeclared_module_uses(&module, &declared));
+
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    for d in &diags {
+        eprintln!("{}", d.render(&file));
+    }
+    if errors > 0 {
+        eprintln!("{errors} error(s)");
+        return ExitCode::FAILURE;
+    }
+    match aurora_codegen::build(&module) {
+        Ok(jit) => {
+            if report_stub_failures(jit.failures(), "lower") {
+                return ExitCode::FAILURE;
+            }
+            println!("ok: lowered, no stubbed functions");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: codegen failed: {e}");
             ExitCode::FAILURE
         }
     }
