@@ -22,10 +22,11 @@ Aurora is opinionated about a small set of things:
 - **One language for CPU and GPU.** A shader is an Aurora function with `@vertex` /
   `@fragment` / `@compute`. The same `Vec3`/`Mat4`/`Color` types work on both
   sides; the shader crate lowers them to valid WGSL and the GPU crate runs it.
-- **Memory is regions, not a GC.** Values live in `#frame`, `#level`, or `#perm`
-  arenas. `#frame` data is reclaimed in O(1) by `frame_reset()` at the end of a
-  tick instead of leaking, and the checker rejects storing a short-lived value
-  where a longer-lived one is required.
+- **Memory is regions, not a GC.** `#frame e`, `#level e` and `#perm e` allocate
+  in a chunked bump arena and yield a pointer that never moves; `region_reset(r)`
+  gives a whole region back in O(1), explicitly, and poisons what it reclaims.
+  The compiler rejects storing a short-lived value inside a longer-lived one,
+  which is what makes the bulk reset safe.
 - **Safe where it is free.** Data-race freedom, move/ownership checking, region
   escape, and bounds-checked array indexing are all compile-time or cheap-runtime,
   with no borrow-checker ceremony for the common case.

@@ -67,8 +67,9 @@ impl Parser {
                     TokenKind::Ident(s) if s == "frame" => RegionKind::Frame,
                     TokenKind::Ident(s) if s == "level" => RegionKind::Level,
                     TokenKind::Ident(s) if s == "perm" => RegionKind::Perm,
+                    TokenKind::Ident(s) => RegionKind::Named(s.clone()),
                     _ => {
-                        self.err_expected("a region: `frame`, `level`, or `perm`");
+                        self.err_expected("a region: `frame`, `level`, `perm`, or an arena name");
                         RegionKind::Frame
                     }
                 };

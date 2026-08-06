@@ -7,18 +7,27 @@
 //! `blendwalk` broke, because `locomotion_clip` returns `stem + LOCO_STEM[i]`
 //! and the check holds that name across forty frames before looking the clip up.
 //!
-//! Measured on the reverted build, with the poison the reset writes:
+//! Measured on the reverted build, with the poison the reset wrote:
 //!
 //! ```text
 //! fresh:              A_Walk_F_Masc
 //! after 40 resets:    <0xDE repeated>
 //! ```
 //!
-//! Strings are interned now, so the bytes outlive every frame and a repeat costs
-//! nothing. This test is the property: it fails if they ever go back to having a
-//! frame's lifetime.
+//! **These tests used to call `frame_reset()` between building a string and
+//! reading it, and that builtin no longer exists** - the arena went with it
+//! (audit 25), because interning left it with no producer and a `frame_reset()`
+//! that reclaimed nothing was a builtin telling a program a lie.
 //!
-//! Exercised through the compiled path, because that is the one games run.
+//! That also removed what made a BEHAVIOURAL test here discriminating: an arena
+//! that is never reset never reuses memory, which is precisely why the dangling
+//! string lay dormant for so long. Churning strings in place of the reset would
+//! pass on both implementations and prove nothing.
+//!
+//! So these are the behavioural half - a string is still the right text after
+//! being returned, copied and held - and the check that can actually FAIL for a
+//! non-interning implementation lives on the pointers, in
+//! `aurora-runtime`'s `identical_bytes_intern_to_one_allocation`.
 
 use aurora_parser::parse_str;
 
@@ -38,30 +47,10 @@ fn run(src: &str) -> i64 {
     .expect("worker panicked")
 }
 
+/// The shape `locomotion_clip` actually has: built inside a function, handed
+/// back, then used long after - with plenty of other string building in between.
 #[test]
-fn a_built_string_survives_a_frame_reset() {
-    // Built by concatenation, held across forty resets, then compared. Returns
-    // 1 only if the bytes are still the ones that were written.
-    let n = run("fn run() -> i64 {
-             let stem = \"A_Walk_\"
-             let built = stem + \"F_Masc\"
-             let mut i = 0
-             while i < 40 {
-                 frame_reset()
-                 i = i + 1
-             }
-             if built == \"A_Walk_F_Masc\" {
-                 return 1
-             }
-             0
-         }");
-    assert_eq!(n, 1, "a built string did not survive frame_reset");
-}
-
-#[test]
-fn a_built_string_survives_being_returned_through_a_reset() {
-    // The shape `locomotion_clip` actually has: built inside a function, handed
-    // back, then used after frames have passed.
+fn a_built_string_survives_being_returned_and_held() {
     let n = run("fn name(which: i64) -> str {
              let stem = \"A_Walk_\"
              if which == 0 {
@@ -73,8 +62,8 @@ fn a_built_string_survives_being_returned_through_a_reset() {
              let a = name(0)
              let b = name(1)
              let mut i = 0
-             while i < 40 {
-                 frame_reset()
+             while i < 500 {
+                 let _churn = \"clip-\" + str(i)
                  i = i + 1
              }
              let mut ok = 0
@@ -86,10 +75,24 @@ fn a_built_string_survives_being_returned_through_a_reset() {
              }
              ok
          }");
-    assert_eq!(
-        n, 2,
-        "built strings did not survive being held across resets"
-    );
+    assert_eq!(n, 2, "built strings did not survive being held");
+}
+
+/// Copying a string is copying a value, so the copy is the same text - and
+/// neither end is disturbed by the other going out of scope.
+#[test]
+fn copying_a_built_string_copies_the_text() {
+    let n = run("fn run() -> i64 {
+             let built = \"A_Walk_\" + \"F_Masc\"
+             let copy = built
+             if copy == \"A_Walk_F_Masc\" {
+                 if built == copy {
+                     return 1
+                 }
+             }
+             0
+         }");
+    assert_eq!(n, 1, "a copied string was not the same text");
 }
 
 #[test]

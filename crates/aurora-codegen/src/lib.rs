@@ -376,6 +376,14 @@ struct Env {
     closure_sigs: std::cell::RefCell<HashMap<String, ClosureSig>>,
     /// Systems in declaration order (compiled fn keys), for `run_systems()`.
     system_order: Vec<String>,
+    /// The `run_if(..)` condition for each entry of `system_order`, or `None`
+    /// for a system that always runs. Parallel to `system_order`.
+    system_conds: Vec<Option<String>>,
+    /// `arena Physics : #level` declarations: name -> (site index, parent id).
+    ///
+    /// Module-wide, unlike a lexical arena, and each gets a REGION of its own
+    /// whose reset follows its parent's - it has to outlive any one block.
+    module_arenas: HashMap<String, (i64, i64)>,
     /// `run_systems()` schedule: ordered layers of indices into `system_order`.
     /// A layer with one system runs sequentially; a multi-system layer runs its
     /// systems concurrently (they are provably non-conflicting and unordered).
@@ -1205,12 +1213,14 @@ fn lower(
 
     // Systems compile to zero-arg functions; `run_systems()` calls them in order.
     let mut system_order = Vec::new();
+    let mut system_conds: Vec<Option<String>> = Vec::new();
     let mut system_list: Vec<(&aurora_ast::SystemDecl, String)> = Vec::new();
     for item in &module.items {
         if let ItemKind::System(s) = &item.kind {
             let key = format!("system#{}", s.name.name);
             declare(jmod, &mut fns, &key, vec![], Cty::I64)?;
             system_order.push(key.clone());
+            system_conds.push(aurora_ast::run_condition(s));
             system_list.push((s, key));
         }
     }
@@ -1220,6 +1230,22 @@ fn lower(
     // Split by stage, because the two run on different clocks: the frame
     // schedule once per `run_systems()`, the fixed schedule once per whole
     // simulation step owed. Indices address `system_order` either way.
+    // Named arenas get the FIRST site indices, so a lexical arena's site never
+    // collides with one.
+    let mut module_arenas: HashMap<String, (i64, i64)> = HashMap::new();
+    for item in &module.items {
+        if let ItemKind::Arena(a) = &item.kind {
+            let parent = match a.parent {
+                aurora_ast::RegionKind::Frame => 0,
+                aurora_ast::RegionKind::Level => 1,
+                aurora_ast::RegionKind::Perm => 2,
+                aurora_ast::RegionKind::Named(_) => 0,
+            };
+            let site = module_arenas.len() as i64;
+            module_arenas.insert(a.name.name.clone(), (site, parent));
+        }
+    }
+
     let system_layers = aurora_ast::parallel_layers_in(module, aurora_ast::DEFAULT_STAGE);
     let fixed_layers = aurora_ast::parallel_layers_in(module, aurora_ast::FIXED_STAGE);
 
@@ -1236,6 +1262,8 @@ fn lower(
         closure_sigs: std::cell::RefCell::new(HashMap::new()),
         extern_fns,
         system_order,
+        system_conds,
+        module_arenas,
         system_layers,
         fixed_layers,
         ptr_ty,
@@ -1355,6 +1383,7 @@ fn compile_body(
 
     let mut locals = Locals {
         scope: HashMap::new(),
+        arenas: Vec::new(),
         sret: None,
         epilogue: None,
         epilogue_used: false,
@@ -1541,6 +1570,7 @@ fn compile_lambda(
     b.switch_to_block(entry);
     let mut locals = Locals {
         scope: HashMap::new(),
+        arenas: Vec::new(),
         sret: None,
         epilogue: None,
         epilogue_used: false,
@@ -1633,6 +1663,7 @@ fn compile_system(
     b.seal_block(entry);
     let mut locals = Locals {
         scope: HashMap::new(),
+        arenas: Vec::new(),
         sret: None,
         epilogue: None,
         epilogue_used: false,
@@ -1805,6 +1836,17 @@ impl Jit {
 
 struct Locals {
     scope: HashMap<String, (Variable, Cty)>,
+    /// Named arenas in scope, innermost last: the name, the SSA value holding
+    /// its runtime region id, and the mark taken on entry.
+    ///
+    /// `#tmp e` resolves against this, so a named region is a name looked up in
+    /// a scope exactly like a local is - and an unresolved one is a compile
+    /// error rather than an allocation in some arbitrary region.
+    ///
+    /// The mark is what a `return` or a `break` out of the block has to release,
+    /// exactly as an open query loop has to be closed: a scope that gives its
+    /// memory back only on the happy path is a leak with extra steps.
+    arenas: Vec<(String, Value, Value)>,
     /// For an sret (aggregate-returning) function: the caller's result pointer
     /// and the return type, so an early `return <aggregate>` can copy into it.
     sret: Option<(Value, Cty)>,
@@ -1842,6 +1884,10 @@ struct LoopFrame {
     /// query loop's exit block, so the difference between this and the current
     /// depth is how many sets the jump has to close on its way.
     query_depth: usize,
+    /// Lexical arenas open when this loop was entered, so a `break`/`continue`
+    /// releases exactly those opened inside it - the same reasoning as
+    /// `query_depth`, for the same class of leak.
+    arena_depth: usize,
     /// Is this loop itself a query loop?
     ///
     /// If it is, its own exit block closes its set - so a `break` TO it must
@@ -1864,6 +1910,24 @@ fn end_queries(m: &mut dyn Module, b: &mut FunctionBuilder, env: &Env, n: usize)
     let qend = m.declare_func_in_func(env.hosts["query_end"], b.func);
     for _ in 0..n {
         b.ins().call(qend, &[]);
+    }
+}
+
+/// Release every lexical arena opened since `from`, innermost first.
+///
+/// Called on the way out of a block AND on every early exit through it, for the
+/// same reason `end_queries` is: a `return` from inside `arena tmp { .. }` still
+/// has to give the arena back.
+fn release_arenas(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    env: &Env,
+    open: &[(String, Value, Value)],
+    from: usize,
+) {
+    let rel = m.declare_func_in_func(env.hosts["region_release"], b.func);
+    for (_, id, mark) in open[from..].iter().rev() {
+        b.ins().call(rel, &[*id, *mark]);
     }
 }
 
@@ -2378,6 +2442,114 @@ fn tr_expr(
             (ptr, Cty::Str)
         }
         ExprKind::Paren(inner) => return tr_expr(m, b, l, env, inner),
+        // `#frame e` / `#level e` / `#perm e` - a REAL allocation.
+        //
+        // The value is built as usual and then copied into the named region's
+        // bump arena, and what comes back points there. For an aggregate that is
+        // the whole story, because an aggregate is already held by pointer here:
+        // the annotation changes WHERE it lives, from a stack slot that dies
+        // with the call to storage that lives until the region is reset. A
+        // scalar is copied in too and read straight back, since a scalar is a
+        // value and has nothing to observe about its address.
+        //
+        // Which region a pointer belongs to is a fact about its TYPE, and
+        // `aurora-check/src/regions.rs` is what enforces the outlives lattice on
+        // it - so the backend's job is only to put the bytes in the right arena.
+        //
+        // This arm did not exist at all: the expression form typechecked, passed
+        // region checking, and then failed with "unsupported expression in JIT",
+        // while the type form compiled and ran.
+        // `arena tmp { .. }` - a lexical arena.
+        //
+        // A MARK ON THE PARENT REGION, not a region of its own. `#tmp e`
+        // allocates from the parent and the brace rewinds to the mark, so the
+        // block costs two integers per entry, nests by construction, and the
+        // space really is the parent's - `region_used(#frame)` sees it come and
+        // go, which a private region would hide.
+        //
+        // A region of its own is what the ITEM form is for: `arena Physics :
+        // #level` has to outlive any one block, so it gets a region whose reset
+        // follows its parent's.
+        ExprKind::Arena { name, parent, body } => {
+            let rid = b.ins().iconst(
+                types::I64,
+                match parent {
+                    aurora_ast::RegionKind::Frame => 0,
+                    aurora_ast::RegionKind::Level => 1,
+                    aurora_ast::RegionKind::Perm => 2,
+                    // An arena carved out of another named arena is not
+                    // expressible yet; the parser only accepts a built-in one.
+                    aurora_ast::RegionKind::Named(_) => 0,
+                },
+            );
+            let rm = m.declare_func_in_func(env.hosts["region_mark"], b.func);
+            let call = b.ins().call(rm, &[rid]);
+            let mark = b.inst_results(call)[0];
+
+            let depth = l.arenas.len();
+            l.arenas.push((name.name.clone(), rid, mark));
+            let term = tr_block(m, b, l, env, body);
+            // Truncated before `?`: a body that failed to lower must not leave
+            // the arena on the stack for whatever lowers next.
+            let open: Vec<_> = l.arenas.split_off(depth);
+            let term = term?;
+            match term {
+                Term::Val(v, t) => {
+                    release_arenas(m, b, env, &open, 0);
+                    (v, t)
+                }
+                // Every path out of the body left through a `return` or a
+                // `break`, which released on the way.
+                Term::Diverged => return Ok(Term::Diverged),
+            }
+        }
+        ExprKind::Region { region, value } => {
+            let (v, cty) = val(m, b, l, env, value)?;
+            let slots = if cty.is_scalar() {
+                1
+            } else {
+                agg_slots(env, &cty)
+            };
+            let rid = match region {
+                aurora_ast::RegionKind::Frame => b.ins().iconst(types::I64, 0),
+                aurora_ast::RegionKind::Level => b.ins().iconst(types::I64, 1),
+                aurora_ast::RegionKind::Perm => b.ins().iconst(types::I64, 2),
+                // A named arena: resolved against the arenas in scope, innermost
+                // first, exactly as a local is.
+                aurora_ast::RegionKind::Named(n) => {
+                    match l.arenas.iter().rev().find(|(name, _, _)| name == n) {
+                        Some((_, id, _)) => *id,
+                        // Not a lexical arena: a module-level `arena N : #R`,
+                        // whose region is created on first use and reused.
+                        None => match env.module_arenas.get(n) {
+                            Some(&(site, parent)) => {
+                                let site_v = b.ins().iconst(types::I64, site);
+                                let parent_v = b.ins().iconst(types::I64, parent);
+                                let rn = m.declare_func_in_func(env.hosts["region_named"], b.func);
+                                let call = b.ins().call(rn, &[site_v, parent_v]);
+                                b.inst_results(call)[0]
+                            }
+                            None => return Err(format!("no arena named `{n}` is in scope")),
+                        },
+                    }
+                }
+            };
+            let bytes = b.ins().iconst(types::I64, (slots as i64) * SLOT as i64);
+            let ra = m.declare_func_in_func(env.hosts["region_alloc"], b.func);
+            let call = b.ins().call(ra, &[rid, bytes]);
+            let dst = b.inst_results(call)[0];
+            if cty.is_scalar() {
+                b.ins().store(MemFlags::new(), v, dst, 0);
+                let loaded = b.ins().load(cty.clif(env.ptr_ty), MemFlags::new(), dst, 0);
+                (loaded, cty)
+            } else {
+                for i in 0..slots {
+                    let w = load_at(b, v, i, types::I64);
+                    store_at(b, dst, i, w);
+                }
+                (dst, cty)
+            }
+        }
         ExprKind::SelfExpr => {
             let (var, cty) = l
                 .scope
@@ -2577,6 +2749,7 @@ fn tr_expr(
                 break_to: exit,
                 cont_used: std::rc::Rc::new(std::cell::Cell::new(false)),
                 query_depth: l.query_depth,
+                arena_depth: l.arenas.len(),
                 is_query: false,
             });
             let term = tr_block(m, b, l, env, body)?;
@@ -2601,6 +2774,7 @@ fn tr_expr(
                 break_to: exit,
                 cont_used: std::rc::Rc::new(std::cell::Cell::new(false)),
                 query_depth: l.query_depth,
+                arena_depth: l.arenas.len(),
                 is_query: false,
             });
             let term = tr_block(m, b, l, env, body)?;
@@ -2626,7 +2800,11 @@ fn tr_expr(
             // not this jump's to close.
             let base = frame.query_depth + usize::from(frame.is_query);
             let close = l.query_depth.saturating_sub(base);
+            let adepth = frame.arena_depth;
             end_queries(m, b, env, close);
+            // And every lexical arena opened inside the loop being left.
+            let open = l.arenas.clone();
+            release_arenas(m, b, env, &open, adepth);
             b.ins().jump(target, &[]);
             return Ok(Term::Diverged);
         }
@@ -2634,6 +2812,9 @@ fn tr_expr(
             let frame = l.loops.last().ok_or("`continue` used outside of a loop")?;
             frame.cont_used.set(true);
             let target = frame.continue_to;
+            let adepth = frame.arena_depth;
+            let open = l.arenas.clone();
+            release_arenas(m, b, env, &open, adepth);
             b.ins().jump(target, &[]);
             return Ok(Term::Diverged);
         }
@@ -2657,6 +2838,10 @@ fn tr_expr(
             // Every query loop this return is leaving. A callee's own loops are
             // balanced within it, so only THIS function's are open here.
             end_queries(m, b, env, l.query_depth);
+            // And every lexical arena this return is leaving: a scope that gives
+            // its memory back only on the happy path is a leak with extra steps.
+            let open = l.arenas.clone();
+            release_arenas(m, b, env, &open, 0);
             // Jump to the single exit carrying the value. The sret copy, the
             // debug/profile hooks and the value-stack pop all live there, so
             // they cannot be forgotten on one return path out of several.
@@ -3061,6 +3246,7 @@ fn tr_for(
         break_to: exit,
         cont_used: cont_used.clone(),
         query_depth: l.query_depth,
+        arena_depth: l.arenas.len(),
         is_query: false,
     });
     let term = tr_block(m, b, l, env, body)?;
@@ -3486,6 +3672,7 @@ fn tr_query_loop(
         break_to: exit,
         cont_used: cont_used.clone(),
         query_depth: l.query_depth,
+        arena_depth: l.arenas.len(),
         // This one IS a query loop: its exit block closes its own set, so a
         // `break` to it must not close that set as well.
         is_query: true,
@@ -3558,6 +3745,7 @@ fn loop_count(
         break_to: exit,
         cont_used: cont_used.clone(),
         query_depth: l.query_depth,
+        arena_depth: l.arenas.len(),
         is_query: false,
     });
     let term = tr_block(m, b, l, env, body)?;
@@ -3665,6 +3853,22 @@ fn tr_dyn_call(
     b.switch_to_block(cont);
     b.seal_block(cont);
     Ok(Term::Val(b.use_var(result), ret))
+}
+
+/// The address of system `si`'s run condition, or zero when it has none.
+///
+/// Zero rather than a sentinel function, because the runtime's check is
+/// `c == 0 || cond() != 0` - an unconditional system costs one compare, not a
+/// call.
+fn cond_addr(m: &mut dyn Module, b: &mut FunctionBuilder, env: &Env, si: usize) -> Value {
+    match &env.system_conds[si] {
+        Some(cond) => {
+            let cid = env.fns[cond].id;
+            let cref = m.declare_func_in_func(cid, b.func);
+            b.ins().func_addr(env.ptr_ty, cref)
+        }
+        None => b.ins().iconst(env.ptr_ty, 0),
+    }
 }
 
 fn tr_call(
@@ -4440,6 +4644,9 @@ fn tr_call(
         if !env.fixed_layers.is_empty() {
             let total: usize = env.fixed_layers.iter().map(|l| l.len()).sum();
             let fns = alloc(b, env, total);
+            // One condition address per system, or zero for "always runs". The
+            // runtime re-reads them on every STEP, not once per frame.
+            let conds = alloc(b, env, total);
             let lens = alloc(b, env, env.fixed_layers.len());
             let mut at = 0usize;
             for (li, layer) in env.fixed_layers.iter().enumerate() {
@@ -4450,6 +4657,8 @@ fn tr_call(
                     let fref = m.declare_func_in_func(id, b.func);
                     let faddr = b.ins().func_addr(env.ptr_ty, fref);
                     store_at(b, fns, at, faddr);
+                    let caddr = cond_addr(m, b, env, si);
+                    store_at(b, conds, at, caddr);
                     at += 1;
                 }
             }
@@ -4458,7 +4667,7 @@ fn tr_call(
             let dt = b.inst_results(dt_call)[0];
             let n_layers = b.ins().iconst(types::I64, env.fixed_layers.len() as i64);
             let run_fixed = m.declare_func_in_func(env.hosts["run_fixed"], b.func);
-            b.ins().call(run_fixed, &[fns, lens, n_layers, dt]);
+            b.ins().call(run_fixed, &[fns, conds, lens, n_layers, dt]);
         }
 
         // Then the frame schedule, layer by layer. A single-system layer is a
@@ -4468,20 +4677,45 @@ fn tr_call(
         // order for every conflicting or explicitly-ordered pair.
         for layer in &env.system_layers {
             if layer.len() == 1 {
-                let id = env.fns[&env.system_order[layer[0]]].id;
+                let si = layer[0];
+                let id = env.fns[&env.system_order[si]].id;
                 let fref = m.declare_func_in_func(id, b.func);
-                b.ins().call(fref, &[]);
+                match &env.system_conds[si] {
+                    // A lone conditional system is a branch here rather than a
+                    // one-element array handed to the runtime.
+                    Some(cond) => {
+                        let cid = env.fns[cond].id;
+                        let cref = m.declare_func_in_func(cid, b.func);
+                        let call = b.ins().call(cref, &[]);
+                        let ok = b.inst_results(call)[0];
+                        let run_b = b.create_block();
+                        let skip_b = b.create_block();
+                        b.ins().brif(ok, run_b, &[], skip_b, &[]);
+                        b.switch_to_block(run_b);
+                        b.seal_block(run_b);
+                        b.ins().call(fref, &[]);
+                        b.ins().jump(skip_b, &[]);
+                        b.switch_to_block(skip_b);
+                        b.seal_block(skip_b);
+                    }
+                    None => {
+                        b.ins().call(fref, &[]);
+                    }
+                }
             } else {
                 let arr = alloc(b, env, layer.len());
+                let conds = alloc(b, env, layer.len());
                 for (k, &si) in layer.iter().enumerate() {
                     let id = env.fns[&env.system_order[si]].id;
                     let fref = m.declare_func_in_func(id, b.func);
                     let faddr = b.ins().func_addr(env.ptr_ty, fref);
                     store_at(b, arr, k, faddr);
+                    let caddr = cond_addr(m, b, env, si);
+                    store_at(b, conds, k, caddr);
                 }
                 let n = b.ins().iconst(types::I64, layer.len() as i64);
                 let run_par = m.declare_func_in_func(env.hosts["run_parallel"], b.func);
-                b.ins().call(run_par, &[arr, n]);
+                b.ins().call(run_par, &[arr, conds, n]);
             }
         }
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));

@@ -630,6 +630,9 @@ impl Typeck {
                 Ty::Unit
             }
             ExprKind::Loop(b) | ExprKind::Unsafe(b) | ExprKind::Block(b) => self.check_block(b),
+            // A lexical arena is a block that also names a region; its type is
+            // the block's.
+            ExprKind::Arena { body, .. } => self.check_block(body),
             ExprKind::Closure { params, body } => {
                 self.push();
                 let mut param_tys = Vec::new();

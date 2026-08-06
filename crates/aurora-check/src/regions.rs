@@ -24,20 +24,88 @@ use aurora_diag::Diagnostic;
 use aurora_span::Span;
 
 /// Outlives rank: higher outlives lower.
-fn rank(r: RegionKind) -> u8 {
+///
+/// A NAMED arena ranks where its parent does: `arena tmp : #frame` dies when the
+/// frame does, so a value in it may not be stored anywhere a `#frame` value
+/// could not be. `arenas` maps each declared name to the built-in region it
+/// hangs off; a name that is not there has no known lifetime, and is treated as
+/// the shortest-lived so the checker errs towards refusing rather than allowing.
+fn rank(r: &RegionKind, arenas: &Arenas) -> u8 {
     match r {
         RegionKind::Frame => 0,
         RegionKind::Level => 1,
         RegionKind::Perm => 2,
+        RegionKind::Named(n) => arenas.get(n).map_or(0, |p| rank(p, arenas)),
     }
 }
 
-fn region_name(r: RegionKind) -> &'static str {
-    match r {
-        RegionKind::Frame => "#frame",
-        RegionKind::Level => "#level",
-        RegionKind::Perm => "#perm",
+/// Declared named arenas: each maps to the built-in region it is reset with.
+type Arenas = std::collections::HashMap<String, RegionKind>;
+
+/// Record every LEXICAL `arena name { .. }` too, so a value in one is ranked
+/// where its parent sits rather than defaulting to the shortest-lived region.
+///
+/// Flat rather than scoped: two blocks in one module that use the same arena
+/// name and different parents would collide here, and the conservative reading
+/// (the first one wins) can only make the checker refuse more, never less.
+fn collect_lexical_arenas(items: &[aurora_ast::Item], out: &mut Arenas) {
+    fn expr(e: &Expr, out: &mut Arenas) {
+        match &e.kind {
+            ExprKind::Arena { name, parent, body } => {
+                out.entry(name.name.clone()).or_insert(parent.clone());
+                block(body, out);
+            }
+            // Every form that can CONTAIN a block, which is the only place an
+            // arena block can be.
+            ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => block(b, out),
+            ExprKind::If(ifx) => {
+                block(&ifx.then_branch, out);
+                if let Some(el) = &ifx.else_branch {
+                    expr(el, out);
+                }
+            }
+            ExprKind::While { body, .. } => block(body, out),
+            ExprKind::For { body, .. } => block(body, out),
+            ExprKind::Match { arms, .. } => {
+                for a in arms {
+                    expr(&a.body, out);
+                }
+            }
+            ExprKind::Paren(inner) => expr(inner, out),
+            _ => {}
+        }
     }
+    fn block(b: &Block, out: &mut Arenas) {
+        for st in &b.stmts {
+            match st {
+                Stmt::Let(l) => {
+                    if let Some(e) = &l.init {
+                        expr(e, out);
+                    }
+                }
+                Stmt::Defer(e) | Stmt::Expr(e) => expr(e, out),
+            }
+        }
+        if let Some(t) = &b.tail {
+            expr(t, out);
+        }
+    }
+    for it in items {
+        match &it.kind {
+            ItemKind::Fn(f) => {
+                if let Some(b) = &f.body {
+                    block(b, out)
+                }
+            }
+            ItemKind::System(s) => block(&s.body, out),
+            ItemKind::Mod(_, Some(inner)) => collect_lexical_arenas(inner, out),
+            _ => {}
+        }
+    }
+}
+
+fn region_name(r: &RegionKind) -> String {
+    r.label()
 }
 
 pub(crate) fn check_regions(module: &Module, diags: &mut Vec<Diagnostic>) {
@@ -45,6 +113,16 @@ pub(crate) fn check_regions(module: &Module, diags: &mut Vec<Diagnostic>) {
     // region allocation, or "the region of parameter N" (a region-polymorphic
     // signature like `fn id(x: T) -> T`). This lets calls carry a region across
     // function boundaries, including through region-generic passthroughs.
+    // Named arenas first: everything below needs to know what each is reset
+    // with, because that is where it sits in the outlives lattice.
+    let mut arenas = Arenas::new();
+    for item in &module.items {
+        if let ItemKind::Arena(a) = &item.kind {
+            arenas.insert(a.name.name.clone(), a.parent.clone());
+        }
+    }
+    collect_lexical_arenas(&module.items, &mut arenas);
+
     let mut fn_regions: std::collections::HashMap<String, RetRegion> =
         std::collections::HashMap::new();
     let mut fn_param_cons: std::collections::HashMap<String, Vec<Option<RegionKind>>> =
@@ -55,7 +133,7 @@ pub(crate) fn check_regions(module: &Module, diags: &mut Vec<Diagnostic>) {
                 if let Some(r) = fn_return_spec(f) {
                     fn_regions.insert(f.name.name.clone(), r);
                 }
-                let cons = compute_param_constraints(f);
+                let cons = compute_param_constraints(f, &arenas);
                 if cons.iter().any(Option::is_some) {
                     fn_param_cons.insert(f.name.name.clone(), cons);
                 }
@@ -79,6 +157,7 @@ pub(crate) fn check_regions(module: &Module, diags: &mut Vec<Diagnostic>) {
         scopes: Vec::new(),
         fn_regions,
         fn_param_cons,
+        arenas,
     };
     for item in &module.items {
         match &item.kind {
@@ -111,10 +190,14 @@ struct RegionChk<'d> {
     /// parameter is stored into), so call sites can reject arguments that don't
     /// outlive what the callee stores them in.
     fn_param_cons: std::collections::HashMap<String, Vec<Option<RegionKind>>>,
+    /// Declared named arenas and the built-in region each is reset with. Empty
+    /// until a program declares one; a named region with no entry is treated as
+    /// the shortest-lived, so the checker refuses rather than allows.
+    arenas: Arenas,
 }
 
 /// How a function's return region is determined.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RetRegion {
     /// Always a fixed region (the body allocates in `#region { .. }`).
     Fixed(RegionKind),
@@ -157,7 +240,7 @@ fn fn_return_spec(f: &FnDecl) -> Option<RetRegion> {
 /// An explicit region annotation on a type (`#perm T`), if any.
 fn type_region(t: &Type) -> Option<RegionKind> {
     match &t.kind {
-        TypeKind::Region(r, _) => Some(*r),
+        TypeKind::Region(r, _) => Some(r.clone()),
         _ => None,
     }
 }
@@ -166,7 +249,7 @@ fn type_region(t: &Type) -> Option<RegionKind> {
 /// looking through parentheses and block tails. Does not consult bindings.
 fn fixed_region_of(e: &Expr) -> Option<RegionKind> {
     match &e.kind {
-        ExprKind::Region { region, .. } => Some(*region),
+        ExprKind::Region { region, .. } => Some(region.clone()),
         ExprKind::Paren(inner) => fixed_region_of(inner),
         ExprKind::Block(b) | ExprKind::Unsafe(b) => {
             b.tail.as_ref().and_then(|t| fixed_region_of(t))
@@ -180,7 +263,7 @@ fn fixed_region_of(e: &Expr) -> Option<RegionKind> {
 /// never escapes into a region). A call must then pass an argument that outlives
 /// that region — e.g. `fn keep(x) { let c = #perm Box { v: x } }` constrains its
 /// parameter to `#perm`, so `keep(#frame ..)` is rejected at the call site.
-fn compute_param_constraints(f: &FnDecl) -> Vec<Option<RegionKind>> {
+fn compute_param_constraints(f: &FnDecl, arenas: &Arenas) -> Vec<Option<RegionKind>> {
     let params: Vec<String> = f
         .params
         .iter()
@@ -203,7 +286,7 @@ fn compute_param_constraints(f: &FnDecl) -> Vec<Option<RegionKind>> {
     }
     // A visible body can only raise the requirement (`note_store` takes the max).
     if let Some(body) = &f.body {
-        cons_block(body, None, &params, &mut cons);
+        cons_block(body, None, &params, &mut cons, arenas);
     }
     cons
 }
@@ -224,9 +307,10 @@ fn note_store(
     enclosing: Option<RegionKind>,
     params: &[String],
     cons: &mut [Option<RegionKind>],
+    arenas: &Arenas,
 ) {
     if let (Some(idx), Some(r)) = (param_index(value, params), enclosing) {
-        let keep = matches!(cons[idx], Some(p) if rank(p) >= rank(r));
+        let keep = matches!(&cons[idx], Some(p) if rank(p, arenas) >= rank(&r, arenas));
         if !keep {
             cons[idx] = Some(r);
         }
@@ -238,19 +322,20 @@ fn cons_block(
     enclosing: Option<RegionKind>,
     params: &[String],
     cons: &mut [Option<RegionKind>],
+    arenas: &Arenas,
 ) {
     for stmt in &b.stmts {
         match stmt {
             Stmt::Let(l) => {
                 if let Some(e) = &l.init {
-                    cons_expr(e, None, params, cons);
+                    cons_expr(e, None, params, cons, arenas);
                 }
             }
-            Stmt::Defer(e) | Stmt::Expr(e) => cons_expr(e, None, params, cons),
+            Stmt::Defer(e) | Stmt::Expr(e) => cons_expr(e, None, params, cons, arenas),
         }
     }
     if let Some(t) = &b.tail {
-        cons_expr(t, enclosing, params, cons);
+        cons_expr(t, enclosing, params, cons, arenas);
     }
 }
 
@@ -259,87 +344,94 @@ fn cons_expr(
     enclosing: Option<RegionKind>,
     params: &[String],
     cons: &mut [Option<RegionKind>],
+    arenas: &Arenas,
 ) {
     match &e.kind {
-        ExprKind::Region { region, value } => cons_expr(value, Some(*region), params, cons),
+        ExprKind::Region { region, value } => {
+            cons_expr(value, Some(region.clone()), params, cons, arenas)
+        }
         ExprKind::Struct { fields, base, .. } => {
             for f in fields {
                 if let Some(v) = &f.value {
-                    note_store(v, enclosing, params, cons);
-                    cons_expr(v, enclosing, params, cons);
+                    note_store(v, enclosing.clone(), params, cons, arenas);
+                    cons_expr(v, enclosing.clone(), params, cons, arenas);
                 }
             }
             if let Some(b) = base {
-                note_store(b, enclosing, params, cons);
-                cons_expr(b, enclosing, params, cons);
+                note_store(b, enclosing.clone(), params, cons, arenas);
+                cons_expr(b, enclosing.clone(), params, cons, arenas);
             }
         }
         ExprKind::Array(items) | ExprKind::Tuple(items) => {
             for it in items {
-                note_store(it, enclosing, params, cons);
-                cons_expr(it, enclosing, params, cons);
+                note_store(it, enclosing.clone(), params, cons, arenas);
+                cons_expr(it, enclosing.clone(), params, cons, arenas);
             }
         }
         ExprKind::ArrayRepeat { value, count } => {
-            note_store(value, enclosing, params, cons);
-            cons_expr(value, enclosing, params, cons);
-            cons_expr(count, None, params, cons);
+            note_store(value, enclosing.clone(), params, cons, arenas);
+            cons_expr(value, enclosing.clone(), params, cons, arenas);
+            cons_expr(count, None, params, cons, arenas);
         }
-        ExprKind::Paren(inner) => cons_expr(inner, enclosing, params, cons),
-        ExprKind::Block(b) | ExprKind::Unsafe(b) => cons_block(b, enclosing, params, cons),
+        ExprKind::Paren(inner) => cons_expr(inner, enclosing, params, cons, arenas),
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+            cons_block(b, enclosing.clone(), params, cons, arenas)
+        }
         ExprKind::If(ifx) => {
-            cons_expr(&ifx.cond, None, params, cons);
-            cons_block(&ifx.then_branch, enclosing, params, cons);
+            cons_expr(&ifx.cond, None, params, cons, arenas);
+            cons_block(&ifx.then_branch, enclosing.clone(), params, cons, arenas);
             if let Some(el) = &ifx.else_branch {
-                cons_expr(el, enclosing, params, cons);
+                cons_expr(el, enclosing.clone(), params, cons, arenas);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            cons_expr(scrutinee, None, params, cons);
+            cons_expr(scrutinee, None, params, cons, arenas);
             for arm in arms {
-                cons_expr(&arm.body, enclosing, params, cons);
+                cons_expr(&arm.body, enclosing.clone(), params, cons, arenas);
             }
         }
         ExprKind::Unary(_, x)
         | ExprKind::Cast(x, _)
         | ExprKind::Try(x)
         | ExprKind::Field { base: x, .. }
-        | ExprKind::Despawn(x) => cons_expr(x, None, params, cons),
+        | ExprKind::Despawn(x) => cons_expr(x, None, params, cons, arenas),
         ExprKind::Assign(_, a, c)
         | ExprKind::Binary(_, a, c)
         | ExprKind::Index { base: a, index: c }
         | ExprKind::Pipe { value: a, func: c } => {
-            cons_expr(a, None, params, cons);
-            cons_expr(c, None, params, cons);
+            cons_expr(a, None, params, cons, arenas);
+            cons_expr(c, None, params, cons, arenas);
         }
         ExprKind::Call { callee, args, .. } => {
-            cons_expr(callee, None, params, cons);
+            cons_expr(callee, None, params, cons, arenas);
             for a in args {
-                cons_expr(&a.value, None, params, cons);
+                cons_expr(&a.value, None, params, cons, arenas);
             }
         }
         ExprKind::For { iter, body, .. } => {
-            cons_expr(iter, None, params, cons);
-            cons_block(body, None, params, cons);
+            cons_expr(iter, None, params, cons, arenas);
+            cons_block(body, None, params, cons, arenas);
         }
         ExprKind::While { cond, body } => {
-            cons_expr(cond, None, params, cons);
-            cons_block(body, None, params, cons);
+            cons_expr(cond, None, params, cons, arenas);
+            cons_block(body, None, params, cons, arenas);
         }
-        ExprKind::Loop(b) => cons_block(b, None, params, cons),
-        ExprKind::Closure { body, .. } => cons_expr(body, None, params, cons),
+        ExprKind::Loop(b) => cons_block(b, None, params, cons, arenas),
+        ExprKind::Closure { body, .. } => cons_expr(body, None, params, cons, arenas),
         ExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
-                cons_expr(s, None, params, cons);
+                cons_expr(s, None, params, cons, arenas);
             }
             if let Some(en) = end {
-                cons_expr(en, None, params, cons);
+                cons_expr(en, None, params, cons, arenas);
             }
         }
-        ExprKind::Return(Some(x)) | ExprKind::Break(Some(x)) => cons_expr(x, None, params, cons),
+        ExprKind::Return(Some(x)) | ExprKind::Break(Some(x)) => {
+            cons_expr(x, None, params, cons, arenas)
+        }
         ExprKind::Spawn(args) => {
             for a in args {
-                cons_expr(&a.value, None, params, cons);
+                cons_expr(&a.value, None, params, cons, arenas);
             }
         }
         _ => {}
@@ -389,7 +481,7 @@ impl RegionChk<'_> {
 
     /// The region a binding currently in scope was allocated in, if known.
     fn binding_region(&self, name: &str) -> Option<(RegionKind, Span)> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
 
     /// The region of an assignable location (`x`, `x.field`, `x[i]`): the region
@@ -410,7 +502,7 @@ impl RegionChk<'_> {
     /// previously bound to such an allocation. `None` if not statically known.
     fn region_of(&self, e: &Expr) -> Option<(RegionKind, Span)> {
         match &e.kind {
-            ExprKind::Region { region, .. } => Some((*region, e.span)),
+            ExprKind::Region { region, .. } => Some((region.clone(), e.span)),
             ExprKind::Paren(inner) => self.region_of(inner),
             ExprKind::Block(b) | ExprKind::Unsafe(b) => {
                 b.tail.as_ref().and_then(|t| self.region_of(t))
@@ -427,7 +519,7 @@ impl RegionChk<'_> {
                 if p.segments.len() != 1 {
                     return None;
                 }
-                match self.fn_regions.get(&p.segments[0].ident.name).copied() {
+                match self.fn_regions.get(&p.segments[0].ident.name).cloned() {
                     Some(RetRegion::Fixed(r)) => Some((r, e.span)),
                     Some(RetRegion::Param(i)) => {
                         // Inherit the i-th argument's region (recursively).
@@ -453,16 +545,16 @@ impl RegionChk<'_> {
             return;
         };
         for (i, a) in args.iter().enumerate() {
-            let Some(Some(need)) = cons.get(i).copied() else {
+            let Some(Some(need)) = cons.get(i).cloned() else {
                 continue;
             };
             if let Some((arg_reg, arg_span)) = self.region_of(&a.value) {
-                if rank(arg_reg) < rank(need) {
+                if rank(&arg_reg, &self.arenas) < rank(&need, &self.arenas) {
                     self.diags.push(
                         Diagnostic::error(format!(
                             "{} argument passed where the callee stores it in a longer-lived {} region",
-                            region_name(arg_reg),
-                            region_name(need)
+                            region_name(&arg_reg),
+                            region_name(&need)
                         ))
                         .with_code("E0410")
                         .primary(a.value.span, "this value does not live long enough")
@@ -482,12 +574,14 @@ impl RegionChk<'_> {
         {
             // Inline `#region { .. }` allocations are reported by `expr` directly;
             // here we catch *bindings* of a shorter-lived region being stored.
-            if rank(inner) < rank(outer) && !matches!(value.kind, ExprKind::Region { .. }) {
+            if rank(&inner, &self.arenas) < rank(&outer, &self.arenas)
+                && !matches!(value.kind, ExprKind::Region { .. })
+            {
                 self.diags.push(
                     Diagnostic::error(format!(
                         "{} value stored inside a longer-lived {} allocation",
-                        region_name(inner),
-                        region_name(outer)
+                        region_name(&inner),
+                        region_name(&outer)
                     ))
                     .with_code("E0410")
                     .primary(value.span, "this value does not live long enough")
@@ -505,12 +599,12 @@ impl RegionChk<'_> {
                 // If this allocation is being stored into a longer-lived region,
                 // it would dangle.
                 if let Some((outer, outer_span)) = enclosing {
-                    if rank(*region) < rank(outer) {
+                    if rank(region, &self.arenas) < rank(&outer, &self.arenas) {
                         self.diags.push(
                             Diagnostic::error(format!(
                                 "{} value stored inside a longer-lived {} allocation",
-                                region_name(*region),
-                                region_name(outer)
+                                region_name(region),
+                                region_name(&outer)
                             ))
                             .with_code("E0410")
                             .primary(e.span, "this allocation does not live long enough")
@@ -520,38 +614,38 @@ impl RegionChk<'_> {
                     }
                 }
                 // The region's own value is stored into the region.
-                self.expr(value, Some((*region, e.span)));
+                self.expr(value, Some((region.clone(), e.span)));
             }
             // Storage positions: propagate the enclosing region.
             ExprKind::Struct { fields, base, .. } => {
                 for f in fields {
                     if let Some(v) = &f.value {
-                        self.check_store(v, enclosing);
-                        self.expr(v, enclosing);
+                        self.check_store(v, enclosing.clone());
+                        self.expr(v, enclosing.clone());
                     }
                 }
                 if let Some(b) = base {
-                    self.check_store(b, enclosing);
-                    self.expr(b, enclosing);
+                    self.check_store(b, enclosing.clone());
+                    self.expr(b, enclosing.clone());
                 }
             }
             ExprKind::Array(items) | ExprKind::Tuple(items) => {
                 for it in items {
-                    self.check_store(it, enclosing);
-                    self.expr(it, enclosing);
+                    self.check_store(it, enclosing.clone());
+                    self.expr(it, enclosing.clone());
                 }
             }
             ExprKind::ArrayRepeat { value, count } => {
-                self.expr(value, enclosing);
+                self.expr(value, enclosing.clone());
                 self.expr(count, None);
             }
-            ExprKind::Paren(inner) => self.expr(inner, enclosing),
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b, enclosing),
+            ExprKind::Paren(inner) => self.expr(inner, enclosing.clone()),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b, enclosing.clone()),
             ExprKind::If(ifx) => {
                 self.expr(&ifx.cond, None);
-                self.block(&ifx.then_branch, enclosing);
+                self.block(&ifx.then_branch, enclosing.clone());
                 if let Some(else_e) = &ifx.else_branch {
-                    self.expr(else_e, enclosing);
+                    self.expr(else_e, enclosing.clone());
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -560,7 +654,7 @@ impl RegionChk<'_> {
                     if let Some(g) = &arm.guard {
                         self.expr(g, None);
                     }
-                    self.expr(&arm.body, enclosing);
+                    self.expr(&arm.body, enclosing.clone());
                 }
             }
             // Non-storage positions: recurse to find nested regions, but reset
@@ -574,12 +668,12 @@ impl RegionChk<'_> {
                 if let (Some((dst, dst_span)), Some((src, src_span))) =
                     (self.lvalue_region(lhs), self.region_of(rhs))
                 {
-                    if rank(src) < rank(dst) {
+                    if rank(&src, &self.arenas) < rank(&dst, &self.arenas) {
                         self.diags.push(
                             Diagnostic::error(format!(
                                 "{} value assigned into a longer-lived {} location",
-                                region_name(src),
-                                region_name(dst)
+                                region_name(&src),
+                                region_name(&dst)
                             ))
                             .with_code("E0410")
                             .primary(rhs.span, "this value does not live long enough")

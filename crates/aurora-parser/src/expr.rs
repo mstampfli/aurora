@@ -391,6 +391,43 @@ impl Parser {
                 self.bump();
                 ExprKind::Unsafe(self.parse_block())
             }
+            // `arena tmp { .. }` / `arena tmp : #level { .. }` - a lexical
+            // arena. Contextual, so `arena` stays usable as an identifier.
+            TokenKind::Ident(k)
+                if k == "arena" && matches!(self.nth_kind(1), TokenKind::Ident(_)) =>
+            {
+                self.bump();
+                let name = self.ident();
+                let parent = if matches!(self.kind(), TokenKind::Colon) {
+                    self.bump();
+                    self.expect(&TokenKind::Hash);
+                    match self.kind() {
+                        TokenKind::Ident(r) if r == "level" => {
+                            self.bump();
+                            RegionKind::Level
+                        }
+                        TokenKind::Ident(r) if r == "perm" => {
+                            self.bump();
+                            RegionKind::Perm
+                        }
+                        TokenKind::Ident(r) if r == "frame" => {
+                            self.bump();
+                            RegionKind::Frame
+                        }
+                        _ => {
+                            self.err_expected("a built-in region: `frame`, `level`, or `perm`");
+                            RegionKind::Frame
+                        }
+                    }
+                } else {
+                    RegionKind::Frame
+                };
+                ExprKind::Arena {
+                    name,
+                    parent,
+                    body: self.parse_block(),
+                }
+            }
             TokenKind::Kw(Keyword::Comptime) => {
                 // `comptime { .. }` as an expression: parse the block (the
                 // comptime marker is recovered during lowering).
@@ -544,8 +581,12 @@ impl Parser {
             TokenKind::Ident(s) if s == "frame" => RegionKind::Frame,
             TokenKind::Ident(s) if s == "level" => RegionKind::Level,
             TokenKind::Ident(s) if s == "perm" => RegionKind::Perm,
+            // Any other name is a NAMED arena, resolved against the arenas in
+            // scope. The parser cannot know which are declared, so it records
+            // the name and the checker and codegen resolve it.
+            TokenKind::Ident(s) => RegionKind::Named(s.clone()),
             _ => {
-                self.err_expected("a region: `frame`, `level`, or `perm`");
+                self.err_expected("a region: `frame`, `level`, `perm`, or an arena name");
                 RegionKind::Frame
             }
         };

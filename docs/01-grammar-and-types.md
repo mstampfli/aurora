@@ -251,11 +251,27 @@ SysParam   ::= ident ":" Type                  // resources: dt: Time, res: &mut
 SysSched   ::= "after" "(" Path ~ "," ")"
              | "before" "(" Path ~ "," ")"
              | "stage" "(" ident ")"            // e.g. stage(Update), stage(Render)
+             | "run_if" "(" Path ")"            // a predicate; see below
 ```
 The system body references components only through `query<...>` expressions (§5.4).
 The scheduler computes each system's **access set** (which components are read vs
 written, which resources are touched) from its query and param types, and runs
 systems with disjoint write-sets in parallel — statically, no locks (§6.2).
+
+**`run_if(cond)`** names a zero-argument function returning `bool`, re-evaluated
+every time the system would be dispatched — once per frame for a frame stage, once
+per simulation STEP for `stage(FixedUpdate)`. It is what makes a pause, a menu, or
+a boss phase that disables a stage a property of the schedule rather than an `if`
+at the top of a body, which is a branch on global state inside a system.
+
+Three rules, all `E0317`. The condition takes no arguments and returns `bool`,
+because it answers a question rather than computing one. And it may not WRITE:
+component writes, `attach` and `detach` are all refused, because a condition runs
+while the scheduler is deciding what to run, and one that mutated the world would
+change the answer for the systems after it. Its READS are folded into the
+system's access set, so the §6.2 proof still covers everything the system can
+reach — a system whose condition reads what another system writes is ordered
+against it exactly as if the body had read it.
 
 ### 4.5 Traits & impls (interfaces / behavior)
 ```
@@ -556,21 +572,61 @@ Three built-in region lifetimes, ordered by outlivedness:
 ```
 'perm  ⊐  'level  ⊐  'frame
 ```
-- `#frame e` allocates in the per-frame bump arena; reset to zero cost each frame.
-- `#level e` allocates in the level arena; freed on level unload.
-- `#perm e` allocates in a permanent arena (effectively static).
+- `#frame e` allocates a copy of `e` in the per-frame arena and yields a pointer
+  to it; the storage lives until `region_reset(#frame)`.
+- `#level e` allocates in the level arena, `#perm e` in the permanent one.
+- `#frame [T; n]` allocates an array there; `#frame S { .. }` a struct.
+- `#R T` is the TYPE of such a pointer: `fn take(s: #frame i64)` takes one.
 
-**Region rule (escape analysis):** a value allocated in region `R` may be stored
-into a location of region `R'` only if `R' ⊑ R` (the destination does not outlive
-the source). Violations are compile errors, e.g. storing a `#frame` pointer into a
-`#perm` field. Region tags are inferred and flow through assignments/returns; the
-programmer annotates only at function boundaries when a function is region-generic:
-```
-fn make_label<'r>(arena: #'r, text: str) -> &'r Label { ... }
-```
-Most code never writes `'r` — gameplay data is `#frame` or component storage, both
-of which the checker handles implicitly.
+Two more ways to get a region, both of which are just another `#R`:
 
+```
+arena tmp { .. }              // lexical: a mark on #frame, released at the brace
+arena tmp : #level { .. }     // ..or on #level
+arena Physics : #level        // an item: a region of its own, reset with #level
+```
+
+A LEXICAL arena is a mark on its parent region and a rewind at the closing brace,
+so it costs two integers per entry, nests by construction, and a block inside a
+loop does not accumulate. It is released on every path out, including a `return`
+or a `break` from inside it - a scope that gives its memory back only on the
+happy path is a leak with extra steps.
+
+A NAMED arena declared as an item gets a region of its OWN, because it has to
+outlive any single block; its reset follows its parent's, so `region_reset(#level)`
+takes `Physics` with it and a subsystem never has to remember to reclaim itself.
+
+`#tmp e` and `#Physics e` allocate from them. An arena name that is not in scope
+is a compile error, not an allocation in some arbitrary region.
+
+Each region is a chunked bump allocator, so an allocation is a pointer bump and
+an address handed out never moves. Reclamation is per-region and O(1):
+
+| Builtin | What |
+|---|---|
+| `region_alloc(r, bytes) -> i64` | raw bump allocation |
+| `region_reset(r)` | give the whole region back, and every arena under it |
+| `region_used(r) -> i64` | bytes currently allocated |
+| `region_new(parent) -> i64` | declare a named arena that resets with `parent` |
+| `region_named(site, parent) -> i64` | the region for a declared arena, made once |
+| `region_mark(r) -> i64` | the bump position, for a scoped rewind |
+| `region_release(r, mark)` | rewind to a mark |
+
+**Reset is EXPLICIT.** It used to fire invisibly at `r3d_begin`, so a program
+could neither say when its frame data died nor opt out - and a hidden reset is
+how a dangling read becomes a mystery instead of a diagnostic. Released storage
+is poisoned rather than merely rewound, so reading through a stale pointer is
+obvious rubbish every time instead of the right answer until something else
+allocates over it.
+
+**The escape rule** is what makes the bulk reset safe, and it is checked: a value
+in a shorter-lived region may not be stored inside a longer-lived one, because
+the longer-lived data would outlive it. `aurora-check/src/regions.rs` walks
+storage positions - struct fields, array and tuple elements, the value of a
+region expression - and rejects the nesting.
+
+Strings are interned rather than region-allocated, so a built string never
+dangles regardless of which region is reset.
 ### 8.3 Borrow rules (scoped to owned/region memory only)
 For `&T` / `&mut T` into `~T` or region memory, the classic discipline applies:
 - Any number of `&T`, **or** exactly one `&mut T`, never both, over an overlapping

@@ -22,7 +22,7 @@ pub use monomorphize::monomorphize;
 mod schedule;
 pub use schedule::{
     parallel_layers, parallel_layers_in, reachable_access, reachable_calls, reachable_queries,
-    stage_of, DEFAULT_STAGE, FIXED_STAGE,
+    run_condition, stage_of, DEFAULT_STAGE, FIXED_STAGE,
 };
 
 // ---------------------------------------------------------------------------
@@ -143,8 +143,22 @@ pub enum ItemKind {
     Pipeline(PipelineDecl),
     Const(ConstDecl),
     Comptime(Block),
+    /// `arena Physics : #level` - a named subsystem arena.
+    ///
+    /// Unlike the lexical form, this one has to outlive any single block, so it
+    /// gets a REGION of its own whose reset follows its parent's: resetting
+    /// `#level` takes Physics with it, and a subsystem gets its own bump space
+    /// without anyone having to remember to reclaim it.
+    Arena(ArenaDecl),
     /// Recovery placeholder for an item that failed to parse.
     Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArenaDecl {
+    pub name: Ident,
+    /// The built-in region it is reset with.
+    pub parent: RegionKind,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -260,6 +274,14 @@ pub enum SysSched {
     After(Vec<Path>),
     Before(Vec<Path>),
     Stage(Ident),
+    /// `run_if(cond)` - a zero-argument `bool` function, re-read every time the
+    /// system would be dispatched.
+    ///
+    /// Ordering used to depend on other systems and on nothing else, so a pause,
+    /// a menu or a boss phase that disables a stage had to be an `if` at the top
+    /// of every body - a branch on global state inside a system rather than a
+    /// property of the schedule.
+    RunIf(Path),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -474,6 +496,18 @@ pub enum ExprKind {
         region: RegionKind,
         value: Box<Expr>,
     },
+    /// `arena tmp { .. }` - a lexical arena.
+    ///
+    /// The name is in scope for `#tmp e` inside the body, and the arena's space
+    /// is given back at the closing brace. Built on a mark/release pair rather
+    /// than a region per entry, so a block inside a loop costs two integers per
+    /// iteration instead of a new region.
+    Arena {
+        name: Ident,
+        /// The built-in region it is carved out of; `#frame` when unwritten.
+        parent: RegionKind,
+        body: Block,
+    },
 
     Return(Option<Box<Expr>>),
     Break(Option<Box<Expr>>),
@@ -538,11 +572,31 @@ pub enum QTerm {
     With(Path),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionKind {
     Frame,
     Level,
     Perm,
+    /// A named arena: `arena tmp { .. }` inside a block, or
+    /// `arena Physics : #level` at item level.
+    ///
+    /// Deliberately not `Copy`. A named region is a NAME, resolved against the
+    /// arenas in scope, where the three built-in ones are constants - and its
+    /// place in the outlives lattice is its parent's, so nothing can rank it
+    /// without knowing what it hangs off.
+    Named(String),
+}
+
+impl RegionKind {
+    /// The name an error message should use.
+    pub fn label(&self) -> String {
+        match self {
+            RegionKind::Frame => "#frame".into(),
+            RegionKind::Level => "#level".into(),
+            RegionKind::Perm => "#perm".into(),
+            RegionKind::Named(n) => format!("#{n}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -37,6 +37,35 @@ impl Parser {
             TokenKind::Kw(Keyword::Impl) => ItemKind::Impl(self.parse_impl()),
             TokenKind::Kw(Keyword::Pipeline) => ItemKind::Pipeline(self.parse_pipeline()),
             TokenKind::Kw(Keyword::Const) => ItemKind::Const(self.parse_const()),
+            // `arena Physics : #level` - a named subsystem arena. Contextual, so
+            // `arena` stays usable as an identifier everywhere else.
+            TokenKind::Ident(k)
+                if k == "arena" && matches!(self.nth_kind(1), TokenKind::Ident(_)) =>
+            {
+                self.bump();
+                let name = self.ident();
+                self.expect(&TokenKind::Colon);
+                self.expect(&TokenKind::Hash);
+                let parent = match self.kind() {
+                    TokenKind::Ident(r) if r == "level" => {
+                        self.bump();
+                        aurora_ast::RegionKind::Level
+                    }
+                    TokenKind::Ident(r) if r == "perm" => {
+                        self.bump();
+                        aurora_ast::RegionKind::Perm
+                    }
+                    TokenKind::Ident(r) if r == "frame" => {
+                        self.bump();
+                        aurora_ast::RegionKind::Frame
+                    }
+                    _ => {
+                        self.err_expected("a built-in region: `frame`, `level`, or `perm`");
+                        aurora_ast::RegionKind::Frame
+                    }
+                };
+                ItemKind::Arena(aurora_ast::ArenaDecl { name, parent })
+            }
             TokenKind::Kw(Keyword::Comptime) => {
                 self.bump();
                 ItemKind::Comptime(self.parse_block())
@@ -425,6 +454,12 @@ impl Parser {
                 let id = self.ident();
                 self.expect(&TokenKind::RParen);
                 schedule.push(SysSched::Stage(id));
+            } else if self.at_ctx("run_if") {
+                self.bump();
+                self.expect(&TokenKind::LParen);
+                let p = self.parse_path();
+                self.expect(&TokenKind::RParen);
+                schedule.push(SysSched::RunIf(p));
             } else {
                 break;
             }

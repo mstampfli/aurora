@@ -8,7 +8,6 @@ use super::*;
 /// builtin is added without documentation and when an entry here becomes
 /// documented but is not removed.
 const UNDOCUMENTED: &[&str] = &[
-    "frame_reset",
     "json_set_str",
     "json_push_str",
     "sleep_ms",

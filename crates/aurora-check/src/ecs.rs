@@ -110,6 +110,106 @@ fn check_no_optional_terms(q: &QueryExpr, diags: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `run_if(cond)`: what the condition must be, and what it contributes.
+///
+/// Three rules, all `E0317`, and one fold:
+///
+/// - it takes NO arguments, because there is nothing to pass it
+/// - it returns `bool`, because it answers a question rather than computing one
+/// - it may not WRITE. A condition runs while the scheduler is deciding what to
+///   run, so one that mutated components would change the answer for the systems
+///   after it - and `attach`/`detach` count, since creating or destroying a row
+///   changes what every other query matches
+///
+/// and its READS fold into the system's access set, so the §6.2 proof still
+/// covers everything the system can reach.
+///
+/// A condition that names nothing is left to the resolver, which already reports
+/// an unresolvable path - and it must be reported, because a system that
+/// silently never runs is the worst possible way to find out about a typo.
+fn check_run_condition(
+    module: &Module,
+    sys: &SystemDecl,
+    access: &mut Access,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Some(name) = aurora_ast::run_condition(sys) else {
+        return;
+    };
+    let span = sys
+        .schedule
+        .iter()
+        .find_map(|s| match s {
+            aurora_ast::SysSched::RunIf(p) => Some(p.span),
+            _ => None,
+        })
+        .unwrap_or(sys.name.span);
+
+    fn find<'a>(items: &'a [aurora_ast::Item], name: &str) -> Option<&'a aurora_ast::FnDecl> {
+        items.iter().find_map(|it| match &it.kind {
+            ItemKind::Fn(f) if f.name.name == name => Some(f),
+            ItemKind::Mod(_, Some(inner)) => find(inner, name),
+            _ => None,
+        })
+    }
+    let Some(f) = find(&module.items, &name) else {
+        // NOT left to the resolver: it only resolves `after`/`before`, which
+        // name systems. A condition that names nothing would otherwise be a
+        // system that silently never runs, which is the worst possible way to
+        // find out about a typo.
+        diags.push(
+            Diagnostic::error(format!("`run_if({name})` names no function"))
+                .with_code("E0317")
+                .primary(span, "no function with this name")
+                .note("a system whose condition names nothing would never run, silently"),
+        );
+        return;
+    };
+
+    if !f.params.is_empty() {
+        diags.push(
+            Diagnostic::error(format!("`run_if({name})` takes arguments"))
+                .with_code("E0317")
+                .primary(span, "a run condition takes no arguments")
+                .note("there is nothing for the scheduler to pass it"),
+        );
+    }
+
+    let returns_bool = matches!(
+        f.ret.as_ref().map(|t| &t.kind),
+        Some(aurora_ast::TypeKind::Path(p)) if p.segments.len() == 1
+            && p.segments[0].ident.name == "bool"
+    );
+    if !returns_bool {
+        diags.push(
+            Diagnostic::error(format!("`run_if({name})` does not answer a question"))
+                .with_code("E0317")
+                .primary(span, "a run condition must return `bool`")
+                .note("it decides whether the system runs, so it has to be a predicate"),
+        );
+    }
+
+    let Some(body) = &f.body else { return };
+    let (queries, structural) = aurora_ast::reachable_access(module, body);
+    let mut cond_access = Access::default();
+    for q in &queries {
+        accumulate(q, &mut cond_access);
+    }
+    for w in cond_access.writes.iter().chain(structural.iter()) {
+        diags.push(
+            Diagnostic::error(format!("`run_if({name})` writes `{w}`"))
+                .with_code("E0317")
+                .primary(span, "a run condition may not change the world")
+                .note(
+                    "it runs while the scheduler is deciding what to run, so a write here \
+                     changes the answer for every system after it",
+                ),
+        );
+    }
+    // Its reads are the system's reads.
+    access.reads.extend(cond_access.reads);
+}
+
 pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagnostic>) {
     check_every_query(module, diags);
     let mut systems = Vec::new();
@@ -133,6 +233,14 @@ pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagno
         for q in &queries {
             accumulate(q, &mut access);
         }
+        // AND THE RUN CONDITION'S READS.
+        //
+        // A `run_if(cond)` predicate reads components to decide whether this
+        // system runs, so those reads are as much part of what the system
+        // touches as its body's are. Leaving them out would let a system whose
+        // condition reads `Gate` run concurrently with one that writes `Gate` -
+        // the §6.2 theorem proved over an access set that omits a real read.
+        check_run_condition(module, sys, &mut access, diags);
         // AND STRUCTURAL ACCESS, which no query declares.
         //
         // `attach` overwrites a component row that a system running beside this

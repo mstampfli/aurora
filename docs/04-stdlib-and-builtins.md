@@ -869,28 +869,69 @@ To ASSERT a control, compare `input_name(input_binding(action))` against the key
 name your manual documents. Comparing `input_binding(action)` against your own
 constant only proves the program agrees with itself.
 
-### Raw float-blob accessors
-
-For reading and writing the opaque `f32` state/input blobs the netcode framework
-hands a `net_sim` step (the pointer is passed as integer bits).
+### Regions
 
 | Builtin | Signature | Notes |
 |---|---|---|
-| `f32_load(ptr, i) -> f64` | read the `i`-th `f32` at `ptr` | widened to `f64` |
-| `f32_store(ptr, i, v)` | write `v` as the `i`-th `f32` at `ptr` | narrowed to `f32` |
+| `region_alloc(r, bytes) -> i64` | bump-allocate in region `r` | the address never moves |
+| `region_reset(r)` | give the whole region back | and every named arena under it |
+| `region_used(r) -> i64` | bytes currently allocated | -1 for a region that does not exist |
+| `region_new(parent) -> i64` | a named arena that resets with `parent` | returns its id |
+| `region_named(site, parent) -> i64` | the region for a declared arena | created once, reused |
+| `region_mark(r) -> i64` | the current bump position | for a scoped rewind |
+| `region_release(r, mark)` | rewind to a mark | poisons what it gives back |
+
+Region ids: `#frame` is 0, `#level` is 1, `#perm` is 2, and `region_new` appends.
+Prefer the `#R e` syntax (grammar §8.2) over calling `region_alloc` directly -
+the checker enforces the outlives rule on the typed form.
+
+### Timing
+
+| Builtin | Signature | Notes |
+|---|---|---|
+| `now_ms() -> f64` | milliseconds since the program started | monotonic |
+
+A stopwatch, not a date: it is taken from a single monotonic reading fixed at
+first use, so it never goes backwards and a duration computed from two readings
+is never negative. `f64` because a 60Hz frame is 16.67ms and a system taking a
+tenth of that has to be measurable.
+
+It is WALL CLOCK, so nothing replicated may depend on it - two peers read
+different numbers, and the netcode's determinism is what lets a client predict at
+all. Time a frame with it; drive a simulation with the tick.
+
+### Float blobs
+
+A blob is a run of `f32`s the program owns, and the state/input a `net_sim` step
+is handed are blobs too - the same checked handle either way.
+
+| Builtin | Signature | Notes |
+|---|---|---|
 | `f32_blob(len) -> i64` | allocate a zeroed blob of `len` floats | see below |
-| `f32_blob_free(ptr, len)` | give one back | `len` must match the allocation |
+| `f32_load(b, i) -> f64` | read the `i`-th `f32` of `b` | widened to `f64` |
+| `f32_store(b, i, v)` | write `v` as the `i`-th `f32` of `b` | narrowed to `f32` |
+| `f32_blob_len(b) -> i64` | how many floats it holds | -1 if `b` names none |
+| `f32_blob_alive(b) -> i64` | does the handle still name a blob | the escape hatch |
+| `f32_blob_free(b)` | give one back | the handle names nothing after |
 
 `f32_blob` is how a game gives a non-networked actor - a bot - its own persistent
 sim state, so the SAME `sim_step` that moves players can move it too. That state
 lives for the whole program, so a blob allocated at startup is never freed and
-that is correct.
+that is correct. `f32_blob_free` is for the other case: a game that allocates one
+per entity rather than one at startup.
 
-`f32_blob_free` exists for the other case. A game that allocates one per entity
-rather than one at startup had an unbounded leak and no way to stop it: this was
-the only resource in the table with no release, beside `image_free`, `json_free`
-and `r3d_free_model`. `len` must be the length the matching `f32_blob` was given,
-because that is what fixes the layout being released.
+A handle carries a generation, so a blob that has been freed is REFUSED rather
+than read, and every access checks the index against the length. Both faults
+abort with a diagnostic naming the handle and the index, for the same reason a
+stale entity does: every value this could return instead - 0.0, -1 - is one some
+caller already treats as an answer.
+
+This replaced raw pointers. `f32_blob` used to hand back an address, `f32_load`
+dereferenced it with no check of either the address or the index, and
+`f32_blob_free` asked the caller to pass back the length it had allocated with.
+Reading one float past a blob was a segfault, `f32_store` past one was an
+arbitrary write, and a wrong length to `free` corrupted the allocator - none of
+it needing the word `unsafe` anywhere in the program.
 
 ## 3D positional audio
 

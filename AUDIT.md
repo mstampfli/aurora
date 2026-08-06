@@ -6,6 +6,58 @@ would have caught it is RED before it is GREEN.
 
 Nothing here is a debt list to live with. It is the work.
 
+The section headings below record where each item was FOUND; this table records
+where it stands. When the two disagree, this table is right.
+
+| # | what | state |
+|---|---|---|
+| 1 | an escaping closure was a use-after-free | FIXED |
+| 2 | `f32_blob` had no deallocator | FIXED, superseded by 8 |
+| 3 | the frame arena was never framed | FIXED; the reset is explicit now (25) |
+| 4 | ECS storage and generational entity handles | FIXED |
+| 5 | resource handles are not generational | MOSTLY WRONG AS WRITTEN - see the item |
+| 6 | handles are untyped `i64` in the surface language | OPEN |
+| 7 | strings were raw arena pointers | FIXED |
+| 8 | a float blob was a raw pointer | FIXED |
+| 9 | refs to locals | UNPROVEN either way |
+| 10 | `panic!` cannot cross `extern "C"` | FIXED |
+| 11 | the `unsafe extern "C"` surface is unaudited | OPEN |
+| 12 | nothing has run under a sanitiser | OPEN - nightly IS installed, so ASan is available |
+| 13 | exhaustive `match` is absent | OPEN - the spec's phase model needs it |
+| 14 | `get_component` per entity per component | FIXED |
+| 15 | `query_entity` per entity | FIXED |
+| 16 | `image_pixel` per pixel | OPEN |
+| 17 | joint reads per joint per axis | OPEN |
+| 18 | `f32_load` / `f32_store` per float | OPEN |
+| 19 | every query allocates | FIXED |
+| 20 | run conditions | FIXED |
+| 21 | no debug/release distinction | OPEN |
+| 22 | no wall-clock builtin | FIXED |
+| 23 | a removal moved a row out from under an open loop | FIXED |
+| 24 | `?&T` dereferences null | FIXED |
+| 25 | `#frame e` did not compile; regions did not allocate | FIXED - real arenas, real allocation, lexical + named |
+| 26 | query checks ran only inside systems | FIXED |
+
+Per-frame ECS cost for 5000 entities carrying two components, which is the one
+number this whole performance thread moves:
+
+```
+original (hash storage, per-entity host calls)   265 us
+dense chunked columns, batched pointers        60-80 us
++ liveness bytes and the reverse index             85 us
++ the query cache (19)                             15 us
+```
+
+The other measurable claim, regions (25), where the number IS the point - a
+pass-through implementation costs zero and that is exactly what it did:
+
+```
+#frame P { x, y }        16 bytes of #frame
+#frame [7; 4]            32 bytes
+arena tmp { .. }         taken at the brace, 0 left after
+arena tmp in a loop      0 after a thousand entries
+```
+
 ---
 
 ## FIXED
@@ -64,10 +116,21 @@ PLAUSIBLE text, which is worse than poison.
 
 Interned: the bytes outlive every frame, a string can never dangle, memory is
 bounded by DISTINCT content rather than by how many strings a program builds,
-and equality becomes a pointer compare. Three tests in
-`crates/aurora-codegen/tests/string_lifetime.rs` hold it, including the exact
-`locomotion_clip` shape - and swapping `write_str` back to `frame_alloc` fails
-two of them while the dedup test correctly still passes.
+and equality becomes a pointer compare.
+
+The tests moved once, and the reason matters. They proved it by calling
+`frame_reset()` between building a string and reading it, which returned poison
+on the arena build. Removing the arena (25) removed that mechanism - and with it
+the only thing that made a BEHAVIOURAL test here discriminating, because an arena
+that is never reset never reuses memory, which is exactly why this bug lay
+dormant for so long. Churning strings in place of the reset would pass on both
+implementations and prove nothing.
+
+So the check that can still fail is on the pointers, in `aurora-runtime`'s
+`identical_bytes_intern_to_one_allocation`: any implementation that allocates per
+call hands back two addresses for the same text and fails it. The behavioural
+tests keep the `locomotion_clip` shape - built in a function, returned, held -
+and say plainly that they are the behavioural half.
 
 Both gates green on the interned build: 910 Aurora tests across 86 binaries with
 `cargo fmt --check` clean, and 99/99 GREEN in the poly-souls gate.
@@ -82,6 +145,72 @@ measuring a build other than the one under test.** PATH's `aurorac` is a symlink
 to a June DEBUG binary; a probe run with the fix applied measures the fixed
 state; a probe started before its build finishes races it. Every probe now
 asserts the binary is newer than the source before it runs.
+
+### 8. A float blob was a raw pointer
+A blob came back from `f32_blob` as an ADDRESS, and `f32_load`/`f32_store`
+dereferenced it with a bare `.add(i)`. Measured, from source with no `unsafe`
+anywhere in it:
+
+```
+f32_load(b, 1000000)   on a 4-float blob    ->  SIGSEGV
+f32_load(4096, 0)      on a made-up handle  ->  SIGSEGV
+f32_load(b, i)         after f32_blob_free  ->  freed memory
+```
+
+`f32_store` is the same code shape, so the first two are an arbitrary memory
+WRITE. And `f32_blob_free(ptr, len)` required the caller to hand back the length
+it had allocated with - an obligation nothing checked, whose failure mode is a
+corrupted allocator rather than a diagnostic.
+
+A blob is a generational handle into a slot map now, like an entity, a body or a
+model. Every access checks that the slot is current AND that the index is inside
+the length, and aborts naming both when it is not. `f32_blob_free(b)` takes only
+the handle; `f32_blob_len(b)` answers the question the old design could not
+answer at all; `f32_blob_alive(b)` is the escape hatch, matching `entity_alive`.
+
+`net_sim` was the reason `f32_load` had to accept a bare address: its closure was
+handed raw pointers to the netcode's state and input buffers. Those are lent as
+real blobs for the duration of the call and taken back afterwards, so both sides
+are the same checked handle and a handle kept past the call names nothing rather
+than a buffer that has moved on. There are now no raw pointers in the surface
+language.
+
+8 tests, including that a reused slot refuses the old handle and that a handle
+does not resolve on another thread.
+
+Two more out-of-bounds reads fell out of the same change. `net_set_bot_input` and
+`net_set_bot_state` took the blob as a raw pointer and read `INPUT_MAX` /
+`STATE_MAX` floats from it REGARDLESS of how long it actually was, so a game
+passing a blob shorter than the netcode's own buffer had the remainder of the
+read come from whatever followed it in the heap. Bounded by the blob's own length
+now.
+
+The netcode's own test sims had to change with it: seven hand-written `extern "C"`
+stand-ins for a game's sim cast their two arguments straight back to raw
+pointers. They go through `f32_load`/`f32_store` like the compiled Aurora code
+they stand in for, which also means they now exercise the checked path. The suite
+caught every one of them.
+
+### 10. `panic!` cannot cross `extern "C"`
+A panic crossing that boundary is `panic_cannot_unwind`: the process aborts with
+a Rust backtrace, and the one sentence saying what the program did wrong is
+exactly what gets buried.
+
+There is already a house answer - `fatal()`, which flushes stdout (buffered,
+where stderr is not, so the message would otherwise arrive before the output it
+refers to), prints, and exits 101. Its own doc says "there is one way to die, and
+it is this".
+
+Three places were not using it. Surveyed with two independent instruments -
+brace-depth tracking and nearest-enclosing-fn - which agreed:
+
+- `query_end`'s `assert!`, the site this item named
+- `stale()`, which printed and then `abort()`ed: no stdout flush, and a core dump
+  where an exit code was wanted
+- `blob_fault`, which I had just written the same wrong way
+
+All three go through `fatal` now. Everything else the survey turned up was the
+word `panic!` inside a doc comment explaining why not to use it.
 
 ---
 
@@ -162,19 +291,10 @@ This one stands. The Rust side already has typed keys (`Body2`, `Body3`,
 the moment it crosses the ABI, which is where the confusion becomes possible. The
 type has to exist in Aurora, not only in the host.
 
-### 8. `f32_load` / `f32_store` on a freed blob
-A hazard **introduced by fixing 2**: while nothing could be freed, nothing could
-dangle. Raw pointer, no validity check.
-
 ### 9. Refs to locals - unproven either way
 Three attempts to break a returned `&T` to a local failed, using the method that
 reliably corrupts a closure. That is an absence of evidence, not evidence of
 absence.
-
-### 10. `panic!` cannot cross `extern "C"`
-It becomes `panic_cannot_unwind` and aborts with a Rust backtrace, burying the
-one sentence that says what went wrong. Fixed in `stale()`; the same shape is
-still in `query_end`'s assert and anywhere else a host function panics.
 
 ### 11. The `unsafe extern "C"` surface is unaudited
 Host functions take raw pointers from codegen. Not systematically checked.
@@ -200,8 +320,8 @@ instinct: `fill_rect_alpha` is a span fill rather than a prelude loop over
 `pixel_alpha`, because "a full-width HUD plate is tens of thousands of pixels
 EVERY FRAME". `image_mean_luma` and `image_diff` are batch reductions.
 
-### 14. `get_component` per entity per component - FIXED pending gate
-### 15. `query_entity` per entity - FIXED pending gate
+### 14. `get_component` per entity per component - FIXED
+### 15. `query_entity` per entity - FIXED
 `query_begin` now builds the entity list AND one pointer per match per required
 component in a single pass; `query_entities` / `query_col` hand the compiled loop
 those array bases, and the body does two loads. Per-frame host calls for a
@@ -239,37 +359,95 @@ gate.
 ### 18. `f32_load` / `f32_store` per float
 The netcode sim-state blobs are read and written one float at a time.
 
-### 19. Every query allocates, and now builds pointer arrays too
-`query_begin` builds a fresh `Vec<i64>` of matches per query per frame - and
-since 14/15, one pointer array per required component as well. For 5000 entities
-with two components that is 10,000 pointer computations and three allocations,
-EVERY query, EVERY frame, even when nothing structural changed.
+### 19. Every query allocates, and now builds pointer arrays too - FIXED
+`query_begin` built a fresh `Vec<i64>` of matches per query per frame - and since
+14/15, one pointer array per required component as well, plus the reverse index
+24 needs. For 5000 entities with two components that is 10,000 pointer
+computations and three allocations, EVERY query, EVERY frame, even when nothing
+structural had changed.
 
-This is now the dominant ECS cost: ~14ns an entity for a body that does two loads
-and four float adds should be 2-3ns. It is why the win stopped at ~4x rather than
-the ~30x a dense design gives.
+A frame is retired into a pool on `query_end` and handed back out on the next
+`query_begin` of the same SHAPE, provided `World::structure` has not moved.
 
-The fix is a structural-change counter: bump it on spawn, despawn, attach and
-detach, and let a query whose (required, excluded, version) triple is unchanged
-reuse its previous frame. A system querying the same components every tick then
-pays the walk once, not once per tick.
+What makes it worth doing is what that counter does NOT count. It counts
+membership changes - spawn, despawn, clear, restore, a component row created or
+destroyed - and a plain component WRITE moves no row and changes no match, so it
+does not bump. Writing components is what systems mostly do, so the common frame
+is a hit.
 
----
+The invariant the whole thing rests on: a cached pointer is valid exactly while
+`structure` is unchanged. Every path that creates or destroys a row bumps it
+(`put` reports whether it created, `remove` whether it removed), rows never move
+once created, and chunked columns mean growth moves nothing either. `world_clear`
+empties the pool outright, because a level transition is precisely when holding
+dead addresses buys nothing.
+
+The frame is MOVED out and moved back rather than shared: the liveness bytes are
+written during the loop, so exactly one owner is the honest model. The same shape
+open twice at once - a query nested inside itself - simply misses and rebuilds.
+And a frame that did NOT survive its own body (a loop that despawned something)
+is dropped rather than pooled, because the world it describes is gone and the
+liveness bytes it cleared went with it.
+
+Ten tests: the invalidating events one at a time (spawn, despawn, attach, detach,
+clear), the write that must NOT invalidate, the excluded set being part of the
+key, a query nested inside itself, and a loop that despawns.
 
 ## OPEN - engine features the above needs
 
-### 20. Run conditions
-`SysSched` is `After | Before | Stage`; there is no `run_if` / `RunCondition` /
-`enabled` anywhere in the AST or checker. Ordering that depends on runtime state
-- pause, menus, a boss phase disabling a stage - is not expressible.
+### 20. Run conditions - FIXED
+`SysSched` was `After | Before | Stage`, so ordering could depend on other systems
+and on nothing else. A pause, a menu, or a boss phase that disables a stage was
+not expressible, and the only way to write one was an `if` at the top of every
+system body - a branch on global state INSIDE a system, which is the shape the
+purist-ECS spec bans.
+
+`system s() stage(Update) run_if(cond)`. The condition is a zero-argument
+function returning `bool`, re-read every time the system would be dispatched:
+once per frame for a frame stage, once per simulation STEP for `FixedUpdate`,
+because a pause that can only be entered and never left is not a pause.
+
+Three rules, all `E0317`: no arguments, returns `bool`, and may not WRITE -
+component writes, `attach` and `detach` all refused, because a condition runs
+while the scheduler is deciding what to run and one that mutated the world would
+change the answer for every system after it. A condition that names no function
+is refused too, rather than left to the resolver, which only resolves
+`after`/`before`: a system whose condition is a typo would otherwise never run,
+silently.
+
+Its READS fold into the system's access set, so the §6.2 proof still covers
+everything the system can reach - a system whose condition reads what another
+writes is ordered against it exactly as if its body had done the reading.
+
+Conditions are evaluated on the thread dispatching the layer, BEFORE anything
+reaches a worker: they are read-only by rule, so running them serially costs a
+call each and keeps them out of the parallel section entirely. A lone conditional
+system compiles to a branch rather than a one-element array. A zero address means
+"no condition", so an unconditional system costs one compare.
+
+Ten tests: five behavioural (does not run / runs / re-evaluated between
+dispatches / unconditional systems unaffected / gated per fixed step) and five
+refusals.
 
 ### 21. No debug/release distinction
 So "checked continuously in debug builds" has nothing to hang on, and
 co-requirement checks have to happen at spawn.
 
-### 22. No wall-clock builtin
-There is no `now_ms`. An Aurora program cannot time itself, so every benchmark
-here had to be measured from the shell with a control subtracted.
+### 22. No wall-clock builtin - FIXED
+An Aurora program could not time itself, so every benchmark in this audit had to
+be taken from the shell around a whole process with a control program subtracted
+to remove startup - which works for a benchmark and is useless for a game that
+wants to know how long its own frame took.
+
+`now_ms() -> f64`, monotonic from a single reading fixed at first use, so it never
+goes backwards and a duration from two readings is never negative. `f64` because a
+60Hz frame is 16.67ms and a system taking a tenth of that has to be measurable.
+
+Documented as WALL CLOCK, which nothing replicated may depend on: two peers read
+different numbers, and the netcode's determinism is what lets a client predict.
+Time a frame with it, drive a simulation with the tick.
+
+Three tests, including that twenty thousand consecutive readings never decrease.
 
 ---
 
@@ -357,26 +535,78 @@ If optionals do arrive, they arrive with 13 (exhaustive `match`), and then this
 error is what points at them. Nothing in the tree used `?&T`: one parser test,
 which parses without checking.
 
-### 25. `#frame e` is documented as allocating and does not - OPEN
+### 25. `#frame e` was documented as allocating, and did not compile at all - FIXED
 Found because interning left `frame_alloc` and `Arena::alloc` dead: after 7, the
-`#frame` arena has NO producer at all.
+`#frame` arena had no producer. Then the probe found something worse than a stale
+doc - the two halves of the feature disagreed:
 
-`README.md` and `docs/01-grammar-and-types.md` both say `#frame e` "allocates in
-the per-frame bump arena; reset to zero cost each frame". Codegen treats
-`ExprKind::Region` as a pass-through - the AST's own note says the region is
-"checking-only; the value's representation is inner's" - so the two disagree, and
-the docs are the ones making a promise.
+```
+fn take(s: #frame i64) -> i64 { s }   ->  compiles, runs, answers 7
+let a = #frame 5                      ->  "unsupported expression in JIT"
+```
 
-Both readings are defensible and one of them has to be written down. Regions as a
-CHECKING contract is coherent on its own: `aurora-check/src/regions.rs` does sound
-escape analysis, values copy, aggregates are values, and strings now intern - so
-there is nothing left that needs a bump arena. If that is the answer, the arena
-and the two dead functions go and the docs are corrected. If `#frame e` really
-should allocate, it gets wired to `frame_alloc` and the arena earns its reset.
+Codegen had no case for `ExprKind::Region` at all, so the expression form
+typechecked, PASSED region-escape checking, and then failed in the backend.
 
-The dead-code warnings are deliberately left standing until this is decided: they
-are the marker, and `#[allow(dead_code)]` would delete the evidence rather than
-the problem.
+**My first answer was to delete the arena and rewrite the docs to say regions
+were checking-only. That was wrong, and the user said so.** "It has no producer"
+is a reason to build the producer; deleting a documented language feature because
+it did not work is the lazy answer wearing a principle's clothes, and it is
+exactly what rule 12 - a missing engine capability is a task, not a constraint -
+exists to stop.
+
+What is there now:
+
+- **`#R e` is a real allocation.** The value is built and copied into that
+  region's chunked bump arena, and what comes back points there. For an aggregate
+  that is the whole story, since an aggregate is already held by pointer: the
+  annotation changes where it LIVES, from a stack slot that dies with the call to
+  storage that lives until the region is reset.
+- **`#R T` is the type of that pointer**, and which region it belongs to is a
+  fact about the type - `aurora-check/src/regions.rs` enforces the outlives
+  lattice on it, so the backend only has to put the bytes in the right arena.
+- **`#frame [T; n]`** allocates the array; measured at 32 bytes for four `i64`s,
+  indexed and read back.
+- **Named arenas.** A region may have a parent, so `region_reset` on the parent
+  takes its children with it - a subsystem gets its own bump space and its own
+  reclamation without having to remember to do it.
+- **`region_mark` / `region_release`** for lexical scopes: O(1), nests by
+  construction, and mints no ids, where an arena-per-block-entry would grow one
+  per iteration of any loop containing it.
+- **Reset is EXPLICIT.** `region_reset(r)` replaces the invisible `frame_reset()`
+  at `r3d_begin`. A program can now say when its frame data dies, and a hidden
+  reset is how a dangling read becomes a mystery instead of a diagnostic.
+  Released storage is poisoned, not merely rewound.
+
+Measured end to end: `region_used(#frame)` goes 0 -> 16 for a two-field struct,
+field access through the pointer answers 3 and 4, `#perm` allocates separately,
+`region_reset(#frame)` returns it to 0, and the `#perm` value survives that.
+
+**Lexical arenas.** `arena tmp { .. }` is a MARK on its parent region and a
+rewind at the closing brace - two integers per entry, nesting by construction,
+and a block inside a loop does not accumulate (measured: a thousand entries leave
+nothing behind). It is released on every path out, including a `return` from
+inside it, using the same unwind machinery an open query loop uses.
+
+The first version gave each lexical arena a region of its OWN, which made
+`region_used(#frame)` blind to it - the tests said so immediately, and a private
+region also hides the space from the program that is paying for it.
+
+**Named arenas.** `arena Physics : #level` is an item, in scope for the module,
+and it DOES get a region of its own, because it has to outlive any one block. Its
+reset follows its parent's. An arena name that is not in scope is a compile
+error, not an allocation in some arbitrary region.
+
+That found one more bug, in the reset cascade I had just written: it reset any
+region whose parent happened to be EMPTY, so `region_reset(#frame)` wiped an
+arena hanging off `#level`, and reading through a handle into it returned `0xDE`
+poison. The test caught it as `-2387225703656530210`, which is exactly
+`0xDEDEDEDEDEDEDEDE` - the poison earning its keep. It is a transitive
+reachability walk now.
+
+Still to build, from the same directive: `Vec<T>` allocatable in a region. That
+is two features and the second is the easy half - Aurora has fixed arrays and NO
+dynamic array type at all, so `Vec<T>` has to exist first.
 
 ### 26. Query checks run only inside systems - FIXED
 `check_queries_and_schedule` walks `module.items`, skips everything that is not a

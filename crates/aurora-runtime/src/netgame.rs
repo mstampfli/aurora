@@ -436,14 +436,33 @@ fn run_sim(sim_fn: usize, sim_env: usize, state: &mut [f32; STATE_MAX], input: &
     if sim_fn == 0 {
         return;
     }
-    // SAFETY: `sim_fn` is finalized JIT/AOT Aurora code; we pass pointers to our
-    // own buffers, which the sim reads/writes in place.
+    // SAFETY: `sim_fn` is finalized JIT/AOT Aurora code; we lend it our own
+    // buffers, which the sim reads/writes in place.
     let f: SimFn = unsafe { std::mem::transmute(sim_fn) };
-    f(
-        sim_env as i64,
-        state.as_mut_ptr() as i64,
-        input.as_ptr() as i64,
-    );
+    // AS BLOBS, not as raw addresses. The sim used to receive two bare pointers
+    // and reach them with `f32_load`, which meant that builtin had to accept an
+    // arbitrary integer and could check neither the address nor the index - so a
+    // sim reading one float past its state segfaulted. Lending them makes both
+    // sides the same checked handle, and unlending afterwards means a handle
+    // kept past the call names nothing instead of a buffer that has moved on.
+    // Lending per call, not once per session, because these are different
+    // buffers at different call sites (the host's, a client's prediction, a
+    // replay) and their addresses are not stable across a reconcile.
+    //
+    // It cycles one slot's generation twice a tick. A slot retires at
+    // MAX_GENERATION rather than wrapping, so that costs one retired slot per
+    // ~2.1 billion cycles - about 205 days of continuous 60Hz play per slot, or
+    // some tens of slots over a decade of uptime. Bounded, and the alternative
+    // is caching an address that a reconcile can move.
+    //
+    // The PHYSICAL buffers, which is the honest memory bound. The declared
+    // `state_len`/`input_len` say how much gets replicated, not how much exists.
+    let (sn, inn) = (state.len(), input.len());
+    let sh = unsafe { crate::blob_lend(state.as_mut_ptr(), sn) };
+    let ih = unsafe { crate::blob_lend(input.as_ptr() as *mut f32, inn) };
+    f(sim_env as i64, sh, ih);
+    crate::blob_unlend(ih);
+    crate::blob_unlend(sh);
 }
 
 /// The address a host binds to.
@@ -3103,26 +3122,43 @@ pub extern "C" fn aurora_net_set_bot_count(n: i64) {
 pub extern "C" fn aurora_net_set_bot(i: i64, x: f64, y: f64, z: f64, yaw: f64) {
     with((), |s| s.set_bot(i.max(0) as usize, x, y, z, yaw))
 }
-/// Host: set bot `i`'s INPUT blob for this frame (pointer to the game's f32 input array, same
+/// Read up to `max` floats out of a blob, into a fixed buffer.
+///
+/// These two used to take a raw POINTER and read `INPUT_MAX` / `STATE_MAX`
+/// floats from it unconditionally - so a game that passed a blob shorter than
+/// the netcode's own buffer had the rest of the read come from whatever
+/// followed it in the heap. The blob's own length bounds it now.
+fn blob_into<const N: usize>(h: i64, out: &mut [f32; N]) -> bool {
+    let Some((ptr, len)) = crate::blob_parts(h) else {
+        return false;
+    };
+    let n = len.min(N);
+    // SAFETY: `blob_parts` gives the blob's own pointer and length, and `n` is
+    // inside both that and the destination.
+    out[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, n) });
+    true
+}
+
+/// Host: set bot `i`'s INPUT blob for this frame (the game's f32 input blob, same
 /// layout a player sends). Opts bots into the local-input sim path - the netcode then steps the
 /// bot with the SAME sim it runs for networked clients, so a bot is just a locally-driven player.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_bot_input(i: i64, input: i64) {
-    if input == 0 {
+    let mut buf = [0.0f32; INPUT_MAX];
+    if !blob_into(input, &mut buf) {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(input as *const f32, INPUT_MAX) };
-    with((), |s| s.set_bot_input(i.max(0) as usize, slice))
+    with((), |s| s.set_bot_input(i.max(0) as usize, &buf))
 }
 /// Host: seed bot `i`'s sim state from the game's state blob (shares the body handle so the netcode
 /// steps the SAME body the game created). Call at spawn + respawn.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_bot_state(i: i64, state: i64) {
-    if state == 0 {
+    let mut buf = [0.0f32; STATE_MAX];
+    if !blob_into(state, &mut buf) {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(state as *const f32, STATE_MAX) };
-    with((), |s| s.set_bot_state(i.max(0) as usize, slice))
+    with((), |s| s.set_bot_state(i.max(0) as usize, &buf))
 }
 /// Host: mark bot `i` alive (1) or dead (0). A dead bot is not sim-stepped.
 #[no_mangle]
@@ -3545,16 +3581,17 @@ mod tests {
 
     // A Rust stand-in for an Aurora sim: integrate position by an input velocity.
     // State layout: [x,y,z,yaw, vx,vy,vz]. Input: [vx,vz, dt].
-    extern "C" fn test_sim(_env: i64, state_bits: i64, input_bits: i64) -> i64 {
-        let s = state_bits as *mut f32;
-        let inp = input_bits as *const f32;
-        unsafe {
-            let (vx, vz, dt) = (*inp, *inp.add(1), *inp.add(2));
-            *s += vx * dt; // x
-            *s.add(2) += vz * dt; // z
-            *s.add(4) = vx;
-            *s.add(6) = vz;
-        }
+    // Through the blob accessors, exactly as compiled Aurora code reaches its
+    // state and input. These stood in for a game's sim by casting the two
+    // arguments back to raw pointers, which stopped being what they are.
+    extern "C" fn test_sim(_env: i64, state: i64, input: i64) -> i64 {
+        let ld = |b: i64, i: i64| crate::aurora_f32_load(b, i) as f32;
+        let st = |i: i64, v: f32| crate::aurora_f32_store(state, i, v as f64);
+        let (vx, vz, dt) = (ld(input, 0), ld(input, 1), ld(input, 2));
+        st(0, ld(state, 0) + vx * dt); // x
+        st(2, ld(state, 2) + vz * dt); // z
+        st(4, vx);
+        st(6, vz);
         0
     }
     fn install(s: &mut Session) {
@@ -3668,11 +3705,8 @@ mod meta_replication_test {
         // A sim that WOULD clobber the transform if the host re-ran it, so "the host left it
         // alone" is a real assertion rather than a coincidence of an empty sim.
         extern "C" fn clobber(_env: i64, state: i64, _input: i64) -> i64 {
-            unsafe {
-                let s = state as *mut f32;
-                *s = -999.0;
-                *s.add(1) = -999.0;
-                *s.add(2) = -999.0;
+            for i in 0..3 {
+                crate::aurora_f32_store(state, i, -999.0);
             }
             0
         }
@@ -3745,9 +3779,7 @@ mod meta_replication_test {
         let host_addr = host.local_addr();
         let mut a = Session::join(host_addr).expect("a bind");
         extern "C" fn park(_env: i64, state: i64, _input: i64) -> i64 {
-            unsafe {
-                *(state as *mut f32) = 4.25;
-            }
+            crate::aurora_f32_store(state, 0, 4.25);
             0
         }
         host.set_sim(park as *const () as usize, 0, 4, 3);
@@ -4041,9 +4073,10 @@ mod meta_replication_test {
     // (the user's clue: when the host left, the client fell correctly -> reconcile was lifting it).
     #[test]
     fn reconcile_does_not_inflate_position() {
-        extern "C" fn fall_sim(_env: i64, state_ptr: i64, _input_ptr: i64) {
-            let s = unsafe { &mut *(state_ptr as *mut [f32; STATE_MAX]) };
-            s[1] -= 1.0; // "gravity": fall one unit per sim step
+        extern "C" fn fall_sim(_env: i64, state: i64, _input: i64) {
+            // "gravity": fall one unit per sim step
+            let y = crate::aurora_f32_load(state, 1);
+            crate::aurora_f32_store(state, 1, y - 1.0);
         }
         let mut host = Session::host(0).unwrap();
         let host_addr = host.local_addr();
@@ -4089,33 +4122,42 @@ mod meta_replication_test {
         thread_local! {
             static BODIES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
         }
-        extern "C" fn phys_fall_sim(_env: i64, state_ptr: i64, input_ptr: i64) {
-            let s = unsafe { &mut *(state_ptr as *mut [f32; STATE_MAX]) };
-            let inp = unsafe { &*(input_ptr as *const [f32; INPUT_MAX]) };
+        extern "C" fn phys_fall_sim(_env: i64, state: i64, input: i64) {
+            let ld = |b: i64, i: i64| crate::aurora_f32_load(b, i) as f32;
+            let st = |i: i64, v: f32| crate::aurora_f32_store(state, i, v as f64);
             let dt = 0.016f64;
-            let mut slot = s[21] as usize;
+            let mut slot = ld(state, 21) as usize;
             if slot == 0 {
-                let body =
-                    aurora_phys3d_add_character(s[0] as f64, s[1] as f64, s[2] as f64, 0.6, 0.3);
+                let body = aurora_phys3d_add_character(
+                    ld(state, 0) as f64,
+                    ld(state, 1) as f64,
+                    ld(state, 2) as f64,
+                    0.6,
+                    0.3,
+                );
                 slot = BODIES.with(|b| {
                     let mut b = b.borrow_mut();
                     b.push(body);
                     b.len() // slot = index + 1, so 0 stays "not spawned yet"
                 });
-                s[21] = slot as f32;
+                st(21, slot as f32);
             }
             let player = BODIES.with(|b| b.borrow()[slot - 1]);
-            let (px, py, pz) = (s[0] as f64, s[1] as f64, s[2] as f64);
+            let (px, py, pz) = (
+                ld(state, 0) as f64,
+                ld(state, 1) as f64,
+                ld(state, 2) as f64,
+            );
             aurora_phys3d_set_pos(player, px, py, pz);
             let grounded =
                 aurora_phys3d_raycast_world(player, px, py, pz, 0.0, -1.0, 0.0, 1.2) >= 0;
-            let mut vy = s[5];
-            let jump = inp[3] > 0.5;
-            let last_jump = s[10] > 0.5;
+            let mut vy = ld(state, 5);
+            let jump = ld(input, 3) > 0.5;
+            let last_jump = ld(state, 10) > 0.5;
             if jump && !last_jump && grounded {
                 vy = 8.0;
             }
-            s[10] = inp[3];
+            st(10, ld(input, 3));
             let mut g = 16.0f32;
             if vy < 0.0 {
                 g = 16.0 * 1.6;
@@ -4123,14 +4165,14 @@ mod meta_replication_test {
             vy -= g * dt as f32;
             aurora_phys3d_move_character(player, 0.0, (vy as f64) * dt, 0.0, dt);
             aurora_phys3d_step(dt);
-            s[0] = aurora_phys3d_x(player) as f32;
-            s[1] = aurora_phys3d_y(player) as f32;
-            s[2] = aurora_phys3d_z(player) as f32;
+            st(0, aurora_phys3d_x(player) as f32);
+            st(1, aurora_phys3d_y(player) as f32);
+            st(2, aurora_phys3d_z(player) as f32);
             let landed = aurora_phys3d_grounded(player) == 1;
             if (landed || grounded) && vy < 0.0 {
                 vy = 0.0;
             }
-            s[5] = vy;
+            st(5, vy);
         }
         aurora_phys3d_init(0.0, -9.81, 0.0);
         aurora_phys3d_add_box(0.0, -0.5, 0.0, 100.0, 0.5, 100.0, 0); // ground, top y=0
@@ -4596,12 +4638,10 @@ mod growth_bounds_tests {
     /// is the cost, and it is deterministic so it cannot flake on a loaded machine.
     /// Used by exactly one test, which is what makes a process-global counter sound.
     static SIM_CALLS: AtomicU64 = AtomicU64::new(0);
-    extern "C" fn counting_sim(_env: i64, state_bits: i64, input_bits: i64) -> i64 {
+    extern "C" fn counting_sim(_env: i64, state: i64, input: i64) -> i64 {
         SIM_CALLS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the netcode hands us its own state/input buffers, as the real ABI does.
-        unsafe {
-            *(state_bits as *mut f32) += *(input_bits as *const f32);
-        }
+        let sum = crate::aurora_f32_load(state, 0) as f32 + crate::aurora_f32_load(input, 0) as f32;
+        crate::aurora_f32_store(state, 0, sum as f64);
         0
     }
 
@@ -4875,14 +4915,11 @@ mod growth_bounds_tests {
     /// A deterministic integrator whose f32 arithmetic is EXACT (integer-valued adds), so
     /// the settled result does not depend on how the reconcile happened to group the replay.
     /// That is what makes a bit-exact before/after fingerprint meaningful over a real socket.
-    extern "C" fn exact_sim(_env: i64, state_bits: i64, input_bits: i64) -> i64 {
-        let s = state_bits as *mut f32;
-        let inp = input_bits as *const f32;
-        // SAFETY: the netcode hands us its own state/input buffers, as the real ABI does.
-        unsafe {
-            *s += *inp;
-            *s.add(2) += *inp.add(1);
-        }
+    extern "C" fn exact_sim(_env: i64, state: i64, input: i64) -> i64 {
+        let ld = |b: i64, i: i64| crate::aurora_f32_load(b, i) as f32;
+        let st = |i: i64, v: f32| crate::aurora_f32_store(state, i, v as f64);
+        st(0, ld(state, 0) + ld(input, 0));
+        st(2, ld(state, 2) + ld(input, 1));
         0
     }
 

@@ -206,6 +206,15 @@ pub fn stage_of(sys: &SystemDecl) -> String {
         .unwrap_or_else(|| DEFAULT_STAGE.to_string())
 }
 
+/// The condition a system declares with `run_if(..)`, joined to the mangled name
+/// module flattening gives a function, or `None` for a system that always runs.
+pub fn run_condition(sys: &SystemDecl) -> Option<String> {
+    sys.schedule.iter().find_map(|s| match s {
+        SysSched::RunIf(p) => Some(joined(p)),
+        _ => None,
+    })
+}
+
 /// Layers containing only the systems in `stage`.
 ///
 /// Indices still address the module's full declaration-ordered system list, so a
@@ -511,6 +520,7 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Collected<'a>) {
             walk_block(body, out);
         }
         ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => walk_block(b, out),
+        ExprKind::Arena { body, .. } => walk_block(body, out),
         ExprKind::Closure { body, .. } => walk_expr(body, out),
         ExprKind::Spawn(args) => {
             for arg in args {

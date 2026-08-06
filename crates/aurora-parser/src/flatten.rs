@@ -285,6 +285,10 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
                             rewrite_path(p, cx);
                         }
                     }
+                    // The condition is an ITEM of this module, so it is prefixed
+                    // exactly as an `after`/`before` path is. The stage is not:
+                    // it names a schedule the runtime owns.
+                    aurora_ast::SysSched::RunIf(p) => rewrite_path(p, cx),
                     aurora_ast::SysSched::Stage(_) => {}
                 }
             }
@@ -331,6 +335,9 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
             }
         }
         ItemKind::Comptime(b) => rewrite_block(b, cx),
+        // An arena declaration names only itself and a built-in region; there is
+        // no path in it to rewrite.
+        ItemKind::Arena(_) => {}
         ItemKind::Use(_) | ItemKind::Mod(..) | ItemKind::Error => {}
     }
 }

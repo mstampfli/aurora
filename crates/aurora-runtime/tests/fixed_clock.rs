@@ -12,7 +12,7 @@ use aurora_runtime::{
 /// Advance the clock with no schedule attached.
 fn tick(dt: f64) -> i64 {
     // SAFETY: no layers, so neither pointer is read.
-    unsafe { aurora_run_fixed(std::ptr::null(), std::ptr::null(), 0, dt) }
+    unsafe { aurora_run_fixed(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, dt) }
 }
 
 /// Each test runs on its own thread because the clock is thread-local, which is
@@ -162,8 +162,11 @@ fn the_schedule_runs_once_per_step_in_layer_order() {
             count_one as *const () as usize,
         ];
         let lens = [1i64, 1];
-        // SAFETY: both arrays are live locals of the stated lengths.
-        let steps = unsafe { aurora_run_fixed(fns.as_ptr(), lens.as_ptr(), 2, 3.0 / 60.0) };
+        // No run conditions: a zero address means the system always runs.
+        let conds = [0usize, 0];
+        // SAFETY: all three arrays are live locals of the stated lengths.
+        let steps =
+            unsafe { aurora_run_fixed(fns.as_ptr(), conds.as_ptr(), lens.as_ptr(), 2, 3.0 / 60.0) };
 
         assert_eq!(steps, 3);
         assert_eq!(

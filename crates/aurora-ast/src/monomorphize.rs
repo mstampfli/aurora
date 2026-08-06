@@ -544,6 +544,7 @@ impl CtorCollect<'_> {
                 self.block(body);
             }
             ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b),
+            ExprKind::Arena { body, .. } => self.block(body),
             ExprKind::Closure { body, .. } => self.expr(body),
             ExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {
@@ -818,6 +819,9 @@ impl Resolver<'_> {
             ExprKind::Block(b) => self.resolve_block(b, expected, vars),
             ExprKind::Loop(b) | ExprKind::Unsafe(b) => {
                 self.resolve_block(b, None, vars);
+            }
+            ExprKind::Arena { body, .. } => {
+                self.resolve_block(body, None, vars);
             }
             ExprKind::Paren(inner) => self.resolve_expr(inner, expected, vars),
             ExprKind::Return(Some(inner)) => {
@@ -1164,6 +1168,7 @@ fn walk_expr_types_mut(e: &mut Expr, f: &mut impl FnMut(&mut Type)) {
             walk_block_types_mut(body, f);
         }
         ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => walk_block_types_mut(b, f),
+        ExprKind::Arena { body, .. } => walk_block_types_mut(body, f),
         ExprKind::Return(Some(x)) | ExprKind::Break(Some(x)) => walk_expr_types_mut(x, f),
         _ => {}
     }

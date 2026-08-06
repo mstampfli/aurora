@@ -525,6 +525,40 @@ impl Arena {
         self.used += n;
         p
     }
+    /// Where the bump pointer is now, as an opaque mark.
+    ///
+    /// What a LEXICAL arena rewinds to. `arena tmp { .. }` takes a mark on
+    /// entry and releases to it on exit, which is O(1), nests by construction,
+    /// and mints no ids - a scoped arena that allocated a fresh region per block
+    /// entry would grow one per iteration of any loop containing it.
+    fn mark(&self) -> (usize, usize) {
+        (self.cur, self.used)
+    }
+
+    /// Rewind to a mark, poisoning what is given back.
+    ///
+    /// Poisoned for the same reason `reset` poisons: a pointer into released
+    /// space must read as obvious rubbish every time rather than as the right
+    /// answer until something else allocates over it.
+    fn release(&mut self, (cur, used): (usize, usize)) {
+        if cur > self.cur || (cur == self.cur && used > self.used) {
+            return; // not a mark from this arena's past; nothing to give back
+        }
+        for i in cur..=self.cur.min(self.chunks.len().saturating_sub(1)) {
+            let from = if i == cur { used } else { 0 };
+            let to = if i == self.cur {
+                self.used
+            } else {
+                self.chunks[i].len()
+            };
+            if to > from {
+                self.chunks[i][from..to].fill(0xDE);
+            }
+        }
+        self.cur = cur;
+        self.used = used;
+    }
+
     /// Free everything (reuse the first chunk; retain capacity for next frame).
     fn reset(&mut self) {
         // POISONED, not just rewound.
@@ -550,32 +584,183 @@ impl Arena {
     }
 }
 
+/// The three built-in regions, by the id the language and the ABI use.
+pub const REGION_FRAME: i64 = 0;
+pub const REGION_LEVEL: i64 = 1;
+pub const REGION_PERM: i64 = 2;
+
+/// One region: its storage, and the region whose reset also resets it.
+///
+/// A NAMED arena (`arena Physics : #level`) is a region of its own with a
+/// parent, so a subsystem gets its own bump space and its own reset without
+/// having to remember to do it - unloading the level takes Physics with it.
+struct Region {
+    arena: Arena,
+    parent: Option<usize>,
+}
+
 thread_local! {
-    static FRAME_ARENA: RefCell<Arena> = RefCell::new(Arena::new());
+    /// Indexed by region id. The first three are `#frame`, `#level` and `#perm`
+    /// and are always present; named arenas are appended as they are declared.
+    static REGIONS: RefCell<Vec<Region>> = RefCell::new(vec![
+        Region { arena: Arena::new(), parent: None },
+        Region { arena: Arena::new(), parent: None },
+        Region { arena: Arena::new(), parent: None },
+    ]);
 }
 
-fn frame_alloc(bytes: &[u8]) -> *mut u8 {
-    FRAME_ARENA.with(|a| {
-        let mut a = a.borrow_mut();
-        let p = a.alloc(bytes.len().max(1));
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
-        p
+fn with_region<T>(r: i64, f: impl FnOnce(&mut Region) -> T) -> Option<T> {
+    let i = usize::try_from(r).ok()?;
+    REGIONS.with(|rs| {
+        let mut rs = rs.borrow_mut();
+        rs.get_mut(i).map(f)
     })
 }
 
-/// Free all `#frame` allocations made since the last reset. Call once per frame.
+/// Allocate `bytes` in region `r` and return the address.
+///
+/// The pointer is stable: chunks never move once allocated, so an address handed
+/// out stays valid until the region is reset or released past it.
 #[no_mangle]
-pub extern "C" fn aurora_frame_reset() {
-    FRAME_ARENA.with(|a| a.borrow_mut().reset());
+pub extern "C" fn aurora_region_alloc(r: i64, bytes: i64) -> i64 {
+    let n = bytes.max(0) as usize;
+    match with_region(r, |reg| reg.arena.alloc(n.max(1)) as i64) {
+        Some(p) => p,
+        None => fatal(format_args!(
+            "region_alloc in region {r}, which does not exist"
+        )),
+    }
 }
 
-/// Bytes currently allocated in the frame arena (for tests/introspection).
-pub fn frame_arena_used() -> usize {
-    FRAME_ARENA.with(|a| {
-        let a = a.borrow();
-        a.cur * CHUNK + a.used
+/// Give a whole region back, and every named arena that hangs off it.
+///
+/// EXPLICIT. This used to happen invisibly at `r3d_begin`, which meant a program
+/// could not say when its frame data died and could not opt out - and a hidden
+/// reset is exactly how a dangling read becomes a mystery rather than a
+/// diagnostic.
+#[no_mangle]
+pub extern "C" fn aurora_region_reset(r: i64) {
+    let Ok(i) = usize::try_from(r) else {
+        fatal(format_args!(
+            "region_reset on region {r}, which does not exist"
+        ))
+    };
+    REGIONS.with(|rs| {
+        let mut rs = rs.borrow_mut();
+        if i >= rs.len() {
+            fatal(format_args!(
+                "region_reset on region {r}, which does not exist"
+            ))
+        }
+        // The region and its TRANSITIVE children: a named arena may hang off
+        // another named arena.
+        //
+        // This was `parent == i || rs[parent].used == 0`, which reset any region
+        // whose parent happened to be empty - so resetting #frame wiped an arena
+        // under #level, and reading through a handle into it returned 0xDE
+        // poison. A reachability walk says what was meant.
+        let mut dead = vec![i];
+        let mut at = 0;
+        while at < dead.len() {
+            let cur = dead[at];
+            for k in 0..rs.len() {
+                if rs[k].parent == Some(cur) && !dead.contains(&k) {
+                    dead.push(k);
+                }
+            }
+            at += 1;
+        }
+        for k in dead {
+            rs[k].arena.reset();
+        }
+    });
+}
+
+/// Bytes currently allocated in a region.
+#[no_mangle]
+pub extern "C" fn aurora_region_used(r: i64) -> i64 {
+    with_region(r, |reg| (reg.arena.cur * CHUNK + reg.arena.used) as i64).unwrap_or(-1)
+}
+
+/// Declare a named arena whose reset follows `parent`. Returns its region id.
+#[no_mangle]
+pub extern "C" fn aurora_region_new(parent: i64) -> i64 {
+    let p = usize::try_from(parent).ok();
+    REGIONS.with(|rs| {
+        let mut rs = rs.borrow_mut();
+        if p.is_none_or(|p| p >= rs.len()) {
+            fatal(format_args!(
+                "arena declared under region {parent}, which does not exist"
+            ))
+        }
+        rs.push(Region {
+            arena: Arena::new(),
+            parent: p,
+        });
+        (rs.len() - 1) as i64
     })
 }
+
+/// The region belonging to a syntactic arena SITE, created on first use.
+///
+/// A lexical `arena tmp { .. }` must not mint a region per entry - a block
+/// inside a loop would grow one per iteration - so each site gets exactly one
+/// region, reused every time control passes through it, and the block takes a
+/// mark/release pair inside that region instead.
+///
+/// Memoised by site index, which codegen assigns at compile time.
+#[no_mangle]
+pub extern "C" fn aurora_region_named(site: i64, parent: i64) -> i64 {
+    thread_local! {
+        static SITES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+    }
+    let Ok(i) = usize::try_from(site) else {
+        fatal(format_args!("arena site {site} is not a site"))
+    };
+    SITES.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() <= i {
+            t.resize(i + 1, -1);
+        }
+        if t[i] < 0 {
+            t[i] = aurora_region_new(parent);
+        }
+        t[i]
+    })
+}
+
+/// Take a mark, for a lexical `arena name { .. }` to rewind to.
+#[no_mangle]
+pub extern "C" fn aurora_region_mark(r: i64) -> i64 {
+    match with_region(r, |reg| {
+        let (c, u) = reg.arena.mark();
+        ((c as i64) << 32) | u as i64
+    }) {
+        Some(m) => m,
+        None => fatal(format_args!(
+            "region_mark in region {r}, which does not exist"
+        )),
+    }
+}
+
+/// Rewind a region to a mark taken earlier in the same scope.
+#[no_mangle]
+pub extern "C" fn aurora_region_release(r: i64, mark: i64) {
+    let m = (
+        ((mark as u64) >> 32) as usize,
+        (mark as u64 & 0xFFFF_FFFF) as usize,
+    );
+    if with_region(r, |reg| reg.arena.release(m)).is_none() {
+        fatal(format_args!(
+            "region_release in region {r}, which does not exist"
+        ))
+    }
+}
+
+// The single `#frame` arena that used to live here is now `REGIONS[REGION_FRAME]`,
+// and the `frame_reset()` builtin that fired invisibly at `r3d_begin` is
+// `region_reset(#frame)`, called by the program that knows when its frame data
+// is dead.
 
 // --- first-class strings ---------------------------------------------------
 //
@@ -1886,8 +2071,20 @@ fn ent_id(index: u32, generation: u32) -> i64 {
     (((generation as u64) << 32) | index as u64) as i64
 }
 
-#[derive(Default)]
 struct World {
+    /// WHICH world this is. Distinct for every world ever constructed, and kept
+    /// across `clear` because a cleared world is the same world.
+    ///
+    /// The query cache lives in a thread_local, while `structure` is read
+    /// through `with_world` - which, inside a parallel batch, routes to the
+    /// SHARED world rather than the calling thread's own. Without an identity in
+    /// the key, a thread holding a frame built against one world could be handed
+    /// it back for another world that happened to reach the same structure
+    /// count, and that frame's pointers name the wrong storage. Today's scoped
+    /// workers are spawned fresh per batch, so it cannot happen - but that is a
+    /// property of how the batch is implemented, not of the cache, and this
+    /// makes it a property of the cache.
+    id: u64,
     /// Bumped whenever the MATCH SET of some query could have changed: a spawn,
     /// a despawn, a component row created or removed. NOT bumped by writing a
     /// component's value - that moves no row and changes no membership, so a
@@ -1899,6 +2096,21 @@ struct World {
     free: Vec<u32>,
     count: usize,
     stores: std::collections::HashMap<i64, Store>,
+}
+
+impl Default for World {
+    fn default() -> World {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        World {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            structure: 0,
+            gen: Vec::new(),
+            live: Vec::new(),
+            free: Vec::new(),
+            count: 0,
+            stores: std::collections::HashMap::new(),
+        }
+    }
 }
 
 impl World {
@@ -2028,6 +2240,41 @@ struct QFrame {
     /// The components this loop selected on, so a detach silences only the
     /// frames that component actually filtered.
     required: Vec<i64>,
+    /// The components it excluded, so the cache can tell two queries apart that
+    /// require the same things.
+    excluded: Vec<i64>,
+    /// The value of `World::structure` when this frame's matches were computed.
+    /// A frame may be reused only while that number has not moved.
+    built_at: u64,
+    /// And WHICH world it was computed against, so a frame can never be handed
+    /// to a different world that reached the same structure count.
+    world: u64,
+}
+
+thread_local! {
+    /// One retired frame per distinct query SHAPE, kept to be handed back out.
+    ///
+    /// A query walked its driving column, built one pointer per match per
+    /// component, and built the reverse index - three allocations and 10,000
+    /// pointer computations for 5000 entities with two components - EVERY frame,
+    /// even when nothing structural had happened. For a system that queries the
+    /// same components every tick, that is the same answer recomputed sixty
+    /// times a second.
+    ///
+    /// `World::structure` counts membership changes: a spawn, a despawn, a
+    /// component row created or destroyed, a restore, a clear. A plain component
+    /// WRITE does not bump it, because it moves no row and changes no match -
+    /// which is what makes this worth doing at all, since writing components is
+    /// what systems mostly do.
+    ///
+    /// The frame is MOVED out on a hit and moved back on `query_end`, rather than
+    /// shared: the liveness bytes are written during the loop, so exactly one
+    /// owner is the honest model. Two loops over the same shape at once (a
+    /// nested query on itself) simply miss and rebuild, which is correct.
+    ///
+    /// A cache hit cannot see a cleared liveness byte, because everything that
+    /// clears one also bumps `structure`.
+    static QCACHE: RefCell<Vec<QFrame>> = const { RefCell::new(Vec::new()) };
 }
 
 const NO_POS: u32 = u32::MAX;
@@ -2262,8 +2509,8 @@ fn stale(e: i64, what: &str) -> ! {
     // a bug in the program, and every sentinel this could return - null, -1, a
     // zeroed component - is a value some caller already handles, which is how it
     // would go unnoticed.
-    eprintln!(
-        "aurora: {what} on entity {} (index {}, generation {}).\n\
+    fatal(format_args!(
+        "{what} on entity {} (index {}, generation {}).\n\
          \x20 That entity has been despawned, so this handle names nothing - the\n\
          \x20 slot may now belong to a different entity entirely.\n\
          \x20 Ask `entity_alive(e)` first if holding a handle across a despawn\n\
@@ -2271,8 +2518,7 @@ fn stale(e: i64, what: &str) -> ! {
         e,
         ent_index(e),
         ent_gen(e)
-    );
-    std::process::abort()
+    ))
 }
 
 /// Is this handle still naming a live entity?
@@ -2362,6 +2608,26 @@ pub unsafe extern "C" fn aurora_query_begin(
     // as the filter has existed - and the INTERPRETER implemented it correctly,
     // so the two disagreed and only the interpreter was tested.
     let excl = unsafe { std::slice::from_raw_parts(excl, m.max(0) as usize) };
+
+    // A QUERY WHOSE ANSWER CANNOT HAVE CHANGED IS NOT RECOMPUTED.
+    //
+    // `structure` counts membership changes only, so a system that writes
+    // components every tick and changes no membership - which is most of them -
+    // pays for the walk once instead of sixty times a second.
+    let (world, version) = with_world(|w| (w.id, w.structure));
+    let cached = QCACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let hit = c.iter().position(|f| {
+            f.world == world && f.built_at == version && f.required == ids && f.excluded == excl
+        });
+        hit.map(|i| c.swap_remove(i))
+    });
+    if let Some(frame) = cached {
+        let len = frame.ents.len() as i64;
+        QUERY.with(|q| q.borrow_mut().push(frame));
+        return len;
+    }
+
     let matches: Vec<i64> = with_world(|w| {
         // DRIVEN BY THE SMALLEST REQUIRED COLUMN, not by every entity in the
         // world. The old query walked all entities and hash-probed each one for
@@ -2448,6 +2714,9 @@ pub unsafe extern "C" fn aurora_query_begin(
             live,
             pos,
             required: ids.to_vec(),
+            excluded: excl.to_vec(),
+            built_at: version,
+            world,
         });
     });
     len
@@ -2499,17 +2768,47 @@ pub extern "C" fn aurora_query_col(tid: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn aurora_query_end() {
-    QUERY.with(|q| {
+    let frame = QUERY.with(|q| {
         let mut q = q.borrow_mut();
         // An unbalanced end means codegen closed a query that was never open,
         // which would leave an ENCLOSING loop reading a set it does not own -
         // and the symptom of that is a segmentation fault several frames later.
         // Better to say so here, where the cause is.
-        assert!(
-            q.pop().is_some(),
-            "query_end with no query open: the loop stack is unbalanced"
-        );
+        //
+        // `fatal`, not `assert!`: this is an `extern "C"` function, and a panic
+        // crossing that boundary aborts with no message at all - so the one
+        // sentence explaining what went wrong is the one thing that would be
+        // lost.
+        let Some(frame) = q.pop() else {
+            fatal(format_args!(
+                "query_end with no query open: the loop stack is unbalanced"
+            ));
+        };
+        frame
     });
+    // Retire it into the pool, so the next loop of the same shape can have it
+    // back if nothing structural happened in between.
+    //
+    // Only if it is still WHOLE. A frame whose matches were computed before a
+    // spawn or a despawn describes a world that no longer exists, and the
+    // liveness bytes a despawn cleared are gone with it - so a frame that did not
+    // survive its own body is dropped rather than cached.
+    let (world, version) = with_world(|w| (w.id, w.structure));
+    if frame.built_at == version && frame.world == world {
+        QCACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            // One frame per shape: replace an older one for the same query
+            // rather than growing a list of them.
+            if let Some(i) = c
+                .iter()
+                .position(|f| f.required == frame.required && f.excluded == frame.excluded)
+            {
+                c[i] = frame;
+            } else {
+                c.push(frame);
+            }
+        });
+    }
 }
 
 #[no_mangle]
@@ -2559,6 +2858,36 @@ pub extern "C" fn aurora_world_clear() {
             f.live.fill(0);
         }
     });
+    // Retired frames hold pointers into stores that have just been dropped. The
+    // version bump alone would stop them ever being handed out, but a level
+    // transition is exactly when keeping dead addresses around buys nothing.
+    QCACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// The systems in a layer whose run conditions say yes, in order.
+///
+/// Conditions are evaluated HERE, on the thread dispatching the layer, before
+/// anything is handed to a worker. They are read-only by rule (`E0317`), so
+/// running them serially costs a call each and keeps them out of the parallel
+/// section entirely - a condition inside a batch would be one more thing whose
+/// access set has to be proved against every other system in it.
+///
+/// A zero address means the system declared no condition and always runs.
+///
+/// # Safety
+/// Both slices must be the same length, and every non-zero entry of `conds` must
+/// be a live `extern "C" fn() -> i64`.
+unsafe fn enabled(fns: &[usize], conds: &[usize]) -> Vec<usize> {
+    fns.iter()
+        .zip(conds)
+        .filter(|(_, &c)| {
+            c == 0 || {
+                let cond: extern "C" fn() -> i64 = unsafe { std::mem::transmute(c) };
+                cond() != 0
+            }
+        })
+        .map(|(&f, _)| f)
+        .collect()
 }
 
 /// Run a batch of zero-arg system functions concurrently over the shared ECS
@@ -2572,12 +2901,21 @@ pub extern "C" fn aurora_world_clear() {
 /// fn(i64) -> i64` compiled system, and all of them must stay valid for the
 /// whole call.
 #[no_mangle]
-pub unsafe extern "C" fn aurora_run_parallel(fns: *const usize, n: i64) {
+pub unsafe extern "C" fn aurora_run_parallel(fns: *const usize, conds: *const usize, n: i64) {
     let n = n.max(0) as usize;
     if n == 0 {
         return;
     }
-    let addrs: Vec<usize> = unsafe { std::slice::from_raw_parts(fns, n) }.to_vec();
+    let addrs: Vec<usize> = unsafe {
+        enabled(
+            std::slice::from_raw_parts(fns, n),
+            std::slice::from_raw_parts(conds, n),
+        )
+    };
+    let n = addrs.len();
+    if n == 0 {
+        return;
+    }
     if n == 1 {
         // One system in the layer: run it inline, no threads or routing needed.
         let f: extern "C" fn() = unsafe { std::mem::transmute(addrs[0]) };
@@ -2748,6 +3086,7 @@ pub extern "C" fn aurora_tick_delta() -> f64 {
 #[no_mangle]
 pub unsafe extern "C" fn aurora_run_fixed(
     fns: *const usize,
+    conds: *const usize,
     lens: *const i64,
     n_layers: i64,
     dt: f64,
@@ -2781,6 +3120,7 @@ pub unsafe extern "C" fn aurora_run_fixed(
     let lens = unsafe { std::slice::from_raw_parts(lens, n_layers) };
     let total: usize = lens.iter().map(|&l| l.max(0) as usize).sum();
     let all = unsafe { std::slice::from_raw_parts(fns, total) };
+    let all_conds = unsafe { std::slice::from_raw_parts(conds, total) };
 
     for _ in 0..steps {
         let mut at = 0usize;
@@ -2789,7 +3129,14 @@ pub unsafe extern "C" fn aurora_run_fixed(
             if len > 0 {
                 // SAFETY: `all` is a live slice of system addresses and this
                 // window lies inside it by construction of `total`.
-                unsafe { aurora_run_parallel(all[at..].as_ptr(), len as i64) };
+                //
+                // Conditions are re-read on EVERY step, not once per frame: a
+                // pause that can only be entered and never left is not a pause,
+                // and a fixed step is where a rule written in ticks changes its
+                // mind.
+                unsafe {
+                    aurora_run_parallel(all[at..].as_ptr(), all_conds[at..].as_ptr(), len as i64)
+                };
             }
             at += len;
         }
@@ -3567,19 +3914,8 @@ pub extern "C" fn aurora_r3d_clear(r: f64, g: f64, b: f64) {
 }
 #[no_mangle]
 pub extern "C" fn aurora_r3d_begin() {
-    // THE FRAME ARENA IS FRAMED HERE, and until this line nothing framed it.
-    //
-    // Strings - concatenation, int and float formatting - come from an arena
-    // called `#frame`, and `frame_reset` was called by Aurora's own tests and by
-    // nothing else. A game that formats one HUD string per frame therefore grew
-    // for the whole session: measured in poly-souls at about 320 bytes a frame,
-    // which is 69 MB an hour, against a project whose stated bar is "playable
-    // for hours".
-    //
-    // At `r3d_begin` rather than at `r3d_present`: the start of a frame is the
-    // point at which everything from the previous one is genuinely finished,
-    // whereas presenting still needs the text this frame drew.
-    aurora_frame_reset();
+    // Nothing to reset: strings are interned and regions are checked, not
+    // allocated. There used to be a frame arena here.
     aurora_window::imm_r3d_begin();
 }
 #[allow(clippy::too_many_arguments)]
@@ -5239,60 +5575,201 @@ pub extern "C" fn aurora_inject_pad_disconnect(i: i64) {
     aurora_window::pad::inject_disconnect(i as usize);
 }
 
-/// Read the `i`-th `f32` at a raw pointer (passed as integer bits), widened to
-/// `f64`. Lets Aurora sim code read the opaque `f32` state/input blobs the
-/// netcode framework hands it (see `aurora_net_sim`).
-#[no_mangle]
-pub extern "C" fn aurora_f32_load(ptr: i64, i: i64) -> f64 {
-    if ptr == 0 || i < 0 {
-        return 0.0;
-    }
-    unsafe { *(ptr as *const f32).add(i as usize) as f64 }
+// --- f32 blobs -------------------------------------------------------------
+//
+// A blob USED TO BE A RAW POINTER handed to the program as an `i64`, and
+// `f32_load`/`f32_store` dereferenced it with a bare `.add(i)`. Three things
+// followed, all reachable from source with no `unsafe` anywhere in it:
+//
+//   f32_load(b, 1000000)   on a 4-float blob   ->  SIGSEGV      (measured)
+//   f32_load(4096, 0)      on a made-up handle ->  SIGSEGV      (measured)
+//   f32_load(b, i)         after f32_blob_free ->  freed memory
+//
+// and `f32_store` is the same code shape, which makes the first two an
+// arbitrary memory WRITE. `f32_blob_free(ptr, len)` also required the caller to
+// hand back the length it allocated with - an obligation nothing checked and a
+// mismatch corrupts the allocator.
+//
+// A blob is a generational handle into a slot map now, exactly like an entity,
+// a body or a model. Every access checks that the slot is current AND that the
+// index is inside the length, and says so loudly when it is not.
+
+/// A blob's storage: the program's own, or a window onto the netcode's.
+enum Blob {
+    Owned(Vec<f32>),
+    /// Memory the netcode owns, lent to the sim for the duration of ONE call.
+    ///
+    /// `net_sim`'s closure used to be handed raw pointers to the state and input
+    /// buffers, so `f32_load` had to accept both a blob and a bare address and
+    /// could tell neither apart nor check either. The netcode registers a
+    /// borrowed blob around the call and removes it afterwards, so the handle
+    /// dies with the call that owned it and a later use is rejected by the
+    /// generation rather than reading a buffer that has moved on.
+    Borrowed {
+        ptr: *mut f32,
+        len: usize,
+    },
 }
 
-/// Write `v` (narrowed to `f32`) as the `i`-th `f32` at a raw pointer.
-#[no_mangle]
-pub extern "C" fn aurora_f32_store(ptr: i64, i: i64, v: f64) {
-    if ptr == 0 || i < 0 {
-        return;
+impl Blob {
+    fn parts(&self) -> (*mut f32, usize) {
+        match self {
+            Blob::Owned(v) => (v.as_ptr() as *mut f32, v.len()),
+            Blob::Borrowed { ptr, len } => (*ptr, *len),
+        }
     }
-    unsafe { *(ptr as *mut f32).add(i as usize) = v as f32 };
 }
 
-/// Allocate a zeroed, LEAKED `f32` blob of `len` floats and return its raw pointer (as i64),
-/// usable with `f32_load`/`f32_store` and as a `sim_step` state/input blob. The allocation lives
-/// for the whole program on purpose - it's how a game gives a non-networked actor (e.g. a bot) its
-/// own persistent sim state, so the SAME sim_step that moves players can move it too.
+pub(crate) type BlobId = aurora_slot::Key<Blob>;
+
+thread_local! {
+    static BLOBS: RefCell<aurora_slot::SlotMap<Blob>> =
+        const { RefCell::new(aurora_slot::SlotMap::new()) };
+}
+
+/// A blob access that cannot be served. Aborts, for the same reason `stale` does:
+/// every sentinel this could return is a number some caller already handles.
+fn blob_fault(h: i64, i: i64, what: &str) -> ! {
+    fatal(format_args!(
+        "{what} on f32 blob {h}, index {i}.\n\
+         \x20 Either that blob has been freed, or it never named one, or the\n\
+         \x20 index is past its length.\n\
+         \x20 `f32_blob_len(b)` gives the length; `f32_blob_alive(b)` says\n\
+         \x20 whether the handle still names a blob."
+    ))
+}
+
+/// Resolve a handle and an index to an address, or abort saying which failed.
+fn blob_at(h: i64, i: i64, what: &str) -> *mut f32 {
+    let Some(key) = BlobId::from_i64(h) else {
+        blob_fault(h, i, what)
+    };
+    if i < 0 {
+        blob_fault(h, i, what);
+    }
+    BLOBS.with(|b| {
+        let b = b.borrow();
+        let Some(blob) = b.get(key) else {
+            blob_fault(h, i, what)
+        };
+        let (ptr, len) = blob.parts();
+        if i as usize >= len {
+            blob_fault(h, i, what);
+        }
+        unsafe { ptr.add(i as usize) }
+    })
+}
+
+/// Read the `i`-th `f32` of a blob, widened to `f64`.
+#[no_mangle]
+pub extern "C" fn aurora_f32_load(h: i64, i: i64) -> f64 {
+    unsafe { *blob_at(h, i, "reading") as f64 }
+}
+
+/// Write `v` (narrowed to `f32`) as the `i`-th `f32` of a blob.
+#[no_mangle]
+pub extern "C" fn aurora_f32_store(h: i64, i: i64, v: f64) {
+    unsafe { *blob_at(h, i, "writing") = v as f32 };
+}
+
+/// Allocate a zeroed `f32` blob of `len` floats.
+///
+/// How a game gives a non-networked actor - a bot - its own persistent sim
+/// state, so the SAME `sim_step` that moves players can move it too.
 #[no_mangle]
 pub extern "C" fn aurora_f32_blob(len: i64) -> i64 {
     let n = if len < 0 { 0 } else { len as usize };
-    let mut v = vec![0.0f32; n];
-    let ptr = v.as_mut_ptr() as i64;
-    std::mem::forget(v);
-    ptr
+    BLOBS.with(|b| b.borrow_mut().insert(Blob::Owned(vec![0.0f32; n])).to_i64())
 }
 
-/// Give a `f32_blob` back.
+/// How many floats a blob holds, or -1 if the handle names none.
 ///
-/// `f32_blob` leaks on purpose - persistent sim state for a non-networked actor
-/// lives for the whole program - but it was the only resource in the table with
-/// no way to release it, beside `image_free`, `json_free` and `r3d_free_model`.
-/// A game that allocates one per entity rather than one at startup had an
-/// unbounded leak and no way to stop it.
+/// The question the old design could not answer at all: the length lived only in
+/// whatever the caller remembered to pass back to `f32_blob_free`.
+#[no_mangle]
+pub extern "C" fn aurora_f32_blob_len(h: i64) -> i64 {
+    let Some(key) = BlobId::from_i64(h) else {
+        return -1;
+    };
+    BLOBS.with(|b| b.borrow().get(key).map_or(-1, |bl| bl.parts().1 as i64))
+}
+
+/// Does this handle still name a blob? The escape hatch, matching
+/// `entity_alive`: a question you have to ask, not a default.
+#[no_mangle]
+pub extern "C" fn aurora_f32_blob_alive(h: i64) -> i64 {
+    match BlobId::from_i64(h) {
+        Some(key) => BLOBS.with(|b| i64::from(b.borrow().contains(key))),
+        None => 0,
+    }
+}
+
+/// Give a blob back. A handle to it is rejected from here on.
 ///
-/// `len` is the length the matching `f32_blob` was given: `vec![0.0f32; n]`
-/// allocates capacity exactly `n`, so the layout is reconstructed exactly.
+/// Takes only the handle. It used to take the length as well, and require it to
+/// match what the blob was allocated with - an obligation nothing checked, whose
+/// failure mode is a corrupted allocator rather than a diagnostic.
+#[no_mangle]
+pub extern "C" fn aurora_f32_blob_free(h: i64) {
+    let Some(key) = BlobId::from_i64(h) else {
+        return;
+    };
+    BLOBS.with(|b| b.borrow_mut().remove(key));
+}
+
+/// Milliseconds since the program started, monotonic.
+///
+/// An Aurora program could not time itself at all. Every measurement in this
+/// audit had to be taken from the shell around a whole process, with a control
+/// program subtracted to remove startup - which works for a benchmark and is
+/// useless for a game that wants to know how long its own frame took.
+///
+/// MONOTONIC, from a single `Instant` fixed at first use: it never goes
+/// backwards, so a duration computed from two readings is never negative, which
+/// a system clock does not promise. It is therefore a stopwatch, not a date.
+///
+/// `f64` milliseconds rather than integer ones: a 60Hz frame is 16.67ms and a
+/// system that takes a tenth of that has to be measurable. f64 holds
+/// milliseconds to microsecond precision for longer than any session runs.
+///
+/// This is WALL CLOCK, so it must not decide anything replicated: two peers read
+/// different numbers, and the netcode's determinism is the whole reason a client
+/// can predict. Time a frame with it, drive a simulation with the tick.
+#[no_mangle]
+pub extern "C" fn aurora_now_ms() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0
+}
+
+/// A blob's storage as `(pointer, length)`, or `None` if the handle names none.
+///
+/// For host functions that need to read a whole blob at once. The length is the
+/// blob's OWN, so a caller that wants `n` floats has to take `min(n, len)` rather
+/// than assuming the blob is at least as long as its own buffer - which is what
+/// `net_set_bot_input` and `net_set_bot_state` were doing.
+pub(crate) fn blob_parts(h: i64) -> Option<(*mut f32, usize)> {
+    let key = BlobId::from_i64(h)?;
+    BLOBS.with(|b| b.borrow().get(key).map(|bl| bl.parts()))
+}
+
+/// Lend the netcode's own buffer to the sim for one call, as a real blob.
 ///
 /// # Safety
-/// `ptr` must be a pointer returned by `f32_blob` and not yet freed, and `len`
-/// must be the length it was allocated with.
-#[no_mangle]
-pub unsafe extern "C" fn aurora_f32_blob_free(ptr: i64, len: i64) {
-    if ptr == 0 || len < 0 {
-        return;
+/// `ptr` must be valid for `len` floats for as long as the returned handle is
+/// registered, and the caller must call `blob_unlend` before it stops being.
+pub(crate) unsafe fn blob_lend(ptr: *mut f32, len: usize) -> i64 {
+    BLOBS.with(|b| b.borrow_mut().insert(Blob::Borrowed { ptr, len }).to_i64())
+}
+
+/// Take a lent blob back, so the handle names nothing from here on.
+pub(crate) fn blob_unlend(h: i64) {
+    if let Some(key) = BlobId::from_i64(h) {
+        BLOBS.with(|b| b.borrow_mut().remove(key));
     }
-    let n = len as usize;
-    drop(unsafe { Vec::from_raw_parts(ptr as *mut f32, n, n) });
 }
 
 // Transcendental math builtins. Cranelift has no native instruction for these,
@@ -6629,6 +7106,42 @@ mod pad_input_tests {
 mod arena_tests {
     use super::*;
 
+    /// Identical text is ONE allocation, and that is the discriminating check
+    /// that strings are interned.
+    ///
+    /// The behavioural tests in `aurora-codegen/tests/string_lifetime.rs` used to
+    /// prove this by calling `frame_reset()` between building a string and
+    /// reading it - under the arena that returned poison. Both the arena and its
+    /// reset are gone (25), and with them the mechanism that could make a
+    /// behavioural test fail: an arena that is never reset never reuses memory,
+    /// which is exactly why the dangling-string bug lay dormant for so long.
+    ///
+    /// So the check that can still fail lives here, on the pointers themselves.
+    /// Any implementation that allocates per call - which is what the arena did -
+    /// hands back two different addresses and fails this.
+    #[test]
+    fn identical_bytes_intern_to_one_allocation() {
+        let a = intern(b"A_Walk_F_Masc".to_vec());
+        let b = intern(b"A_Walk_F_Masc".to_vec());
+        assert_eq!(a, b, "identical text was stored twice");
+
+        let c = intern(b"A_Walk_FwdStrafeR_Masc".to_vec());
+        assert_ne!(a.0, c.0, "different text shares an address");
+        assert_eq!(c.1, "A_Walk_FwdStrafeR_Masc".len());
+    }
+
+    /// And the bytes stay readable afterwards, however much else is interned -
+    /// the property a frame-scoped allocation could not offer.
+    #[test]
+    fn an_interned_string_stays_readable() {
+        let (ptr, len) = intern(b"held".to_vec());
+        for i in 0..10_000 {
+            let _ = intern(format!("churn-{i}").into_bytes());
+        }
+        let seen = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+        assert_eq!(seen, b"held", "an interned string was overwritten");
+    }
+
     #[test]
     fn spatial_pan_is_not_mirrored() {
         // Listener at the origin looking down -Z (yaw 0 in-game: forward = (sin0, 0, -cos0)).
@@ -6660,32 +7173,6 @@ mod arena_tests {
         // Non-finite values are left as Rust renders them (no bogus `.0`).
         assert_eq!(fmt_f64(f64::INFINITY), "inf");
         assert_eq!(fmt_f64(f64::NAN), "NaN");
-    }
-
-    #[test]
-    fn frame_arena_allocates_then_resets() {
-        aurora_frame_reset();
-        let base = frame_arena_used();
-        let p = frame_alloc(b"hello");
-        let used = unsafe { std::slice::from_raw_parts(p, 5) };
-        assert_eq!(used, b"hello");
-        assert!(frame_arena_used() > base, "allocation advances the arena");
-        aurora_frame_reset();
-        assert_eq!(frame_arena_used(), 0, "reset frees the whole frame");
-    }
-
-    #[test]
-    fn arena_pointers_stay_valid_across_many_allocs() {
-        aurora_frame_reset();
-        let first = frame_alloc(b"abcd");
-        // Force growth past a chunk so reallocation would move a naive Vec.
-        for _ in 0..300_000 {
-            let _ = frame_alloc(b"xxxxxxxx");
-        }
-        // The first pointer must still hold its bytes (chunks never move).
-        let bytes = unsafe { std::slice::from_raw_parts(first, 4) };
-        assert_eq!(bytes, b"abcd");
-        aurora_frame_reset();
     }
 }
 
@@ -6742,7 +7229,7 @@ mod par_world_tests {
             // SAFETY: `fns` points to a live local array of addresses of `extern "C" fn`s
             // that outlive the call.
             unsafe {
-                aurora_run_parallel(fns.as_ptr(), 2);
+                aurora_run_parallel(fns.as_ptr(), [0usize; 2].as_ptr(), 2);
             }
             aurora_entity_count()
         });
@@ -6797,7 +7284,7 @@ mod par_world_tests {
                 // SAFETY: `fns` points to a live local array of addresses of `extern "C" fn`s
                 // that outlive the call.
                 unsafe {
-                    aurora_run_parallel(fns.as_ptr(), 2);
+                    aurora_run_parallel(fns.as_ptr(), [0usize; 2].as_ptr(), 2);
                 }
                 aurora_entity_count()
             })
@@ -6827,7 +7314,7 @@ mod par_world_tests {
         // SAFETY: `fns` points to a live local array of addresses of `extern "C" fn`s
         // that outlive the call.
         unsafe {
-            aurora_run_parallel(fns.as_ptr(), 2);
+            aurora_run_parallel(fns.as_ptr(), [0usize; 2].as_ptr(), 2);
         }
     }
 
@@ -6845,7 +7332,7 @@ mod par_world_tests {
             // SAFETY: `fns` points to a live local array of addresses of `extern "C" fn`s
             // that outlive the call.
             unsafe {
-                aurora_run_parallel(fns.as_ptr(), 2);
+                aurora_run_parallel(fns.as_ptr(), [0usize; 2].as_ptr(), 2);
             }
             aurora_entity_count()
         });

@@ -105,6 +105,7 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Vec<&'a QueryExpr>) {
             walk_block(body, out);
         }
         ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => walk_block(b, out),
+        ExprKind::Arena { body, .. } => walk_block(body, out),
         ExprKind::Closure { body, .. } => walk_expr(body, out),
         ExprKind::Spawn(args) => {
             for arg in args {
