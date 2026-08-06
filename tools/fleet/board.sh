@@ -39,6 +39,20 @@ case "$cmd" in
       /^##[ \t]+/ { on = ($0 ~ me) }
       on { print }
     ' "$F/assignments.md"
+    # Re-reading the assignment is the first thing an agent does after losing its
+    # context, so it is where the rest of the recovery route belongs. Everything an
+    # agent needs is on disk BY DESIGN - but only if it knows to go and get it.
+    cat <<RECOVER
+
+--- lost your context? everything below is on disk, recover it before editing ---
+  cat $ROOT/tools/fleet/FLEET_RULES.md     the rules, in full - re-read them
+  tools/fleet/board.sh mine $a             your own journal: what you already did
+  tools/fleet/lock.sh status | grep $a     the files you STILL HOLD right now
+  tools/fleet/board.sh show                what every other agent is doing
+  git diff --stat                          what has already changed in the tree
+Assume nothing about your own earlier work: your journal and the diff are the
+record, your memory of it is not.
+RECOVER
     ;;
 
   will)
@@ -64,6 +78,17 @@ case "$cmd" in
     # and never stalls forever on someone dead.
     "$ROOT/tools/fleet/lock.sh" heartbeat "$a" >/dev/null 2>&1 || true
     echo "logged: $a"
+    # A COMPACTED AGENT DOES NOT KNOW WHAT IT HOLDS. Its context was summarised and
+    # the acquire went with it, but the lock is still real and every agent waiting on
+    # that file is still waiting - until it is reaped ${FLEET_STALE}s later, out from
+    # under work that may still be half-finished. Journalling is the one thing every
+    # agent does on every turn, so it is the only place a standing reminder lands
+    # without depending on the agent remembering to look.
+    held=$("$ROOT/tools/fleet/lock.sh" status 2>/dev/null | awk -v me="$a" '$3==me {print "  "$1}')
+    if [ -n "$held" ]; then
+      echo "you HOLD these files - release each the moment you are done with it:"
+      printf '%s\n' "$held"
+    fi
     ;;
 
   offer)

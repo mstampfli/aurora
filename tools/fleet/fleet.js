@@ -37,6 +37,22 @@ Coordination tools (all relative to ${ROOT}):
   tools/fleet/lock.sh release <you> <path>   the moment you are done with it
   tools/fleet/lock.sh with <you> <path> -- <cmd>   acquires, runs, ALWAYS releases
 
+IF YOUR CONTEXT IS COMPACTED - and on a task this long it may be - you lose your
+own history, never the work. Everything you need is on disk BY DESIGN, but only
+if you go and get it. Before you edit anything else:
+  cat ${RULES}                              the rules, in full - re-read them
+  tools/fleet/board.sh mytask <you>         your assignment, authoritative
+  tools/fleet/board.sh mine <you>           your journal: what you already did
+  tools/fleet/lock.sh status | grep <you>   the files you STILL HOLD
+  git diff --stat                           what has already changed in the tree
+Two things you must never assume. That you hold no locks - a forgotten lock
+stalls every agent waiting on that file until it is reaped out from under work
+that may be half-finished. And that work you cannot remember did not happen -
+check the diff before redoing it, and your journal before dropping it.
+
+This is the real reason you journal continuously: your journal is written for the
+version of you that has forgotten this turn.
+
 HARD CONSTRAINTS, no exceptions:
 - Lock a file before editing it; RE-READ it after acquiring, because someone may
   have changed it since you looked. Release as soon as you are done with THAT
