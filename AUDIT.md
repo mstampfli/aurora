@@ -108,6 +108,25 @@ Found while eliminating suspects for a movement regression, not by looking for
 it. Not yet diagnosed: whether the flattener is folding imports into the root's
 namespace, or the duplicate-type check is running before module qualification.
 
+## Five predicates are declared `I64` and are booleans wearing an integer
+
+`file_exists`, `write_file`, `json_write`, `r3d_capture` and `audio_capture_save`
+all return success/failure and all declare `I64`. Their documentation has to
+spell the return type `-> 1|0`, which is the tell: prose is carrying a fact the
+table should state. `is_i64`, `is_f64`, `entity_alive` and `starts_with` are the
+same shape and DO declare `Bool`, so the table is inconsistent with itself.
+
+Making them `Bool` is the correct design and the change is safe to make loudly:
+every `if file_exists(p) == 1` becomes a type error rather than silently
+continuing to work, so the compiler enumerates the call sites instead of a grep.
+It also changes what `print` writes for them (`1` becomes `true`), which is a
+surface change and the reason it is recorded here rather than done in passing
+while an unrelated gate was running.
+
+Found while fixing the two hand-written codegen arms that contradicted their
+`Bool` rows - the same question asked one level up: not "does codegen agree with
+the table", but "does the table agree with itself".
+
 ## One declared `Bool` prints in two vocabularies
 
 Found by the VERIFIER of backends. Reproduced here on the shipped binary, which
