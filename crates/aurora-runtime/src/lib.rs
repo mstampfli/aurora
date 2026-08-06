@@ -583,11 +583,57 @@ pub fn frame_arena_used() -> usize {
 // strings (concat, int/float formatting) from the `#frame` arena and write the
 // resulting `[ptr, len]` into a caller-provided 2-slot aggregate `out`.
 
-/// Write a `[ptr, len]` pair (allocated in the frame arena) into `out`.
+thread_local! {
+    /// Every distinct string the program has built, and where its bytes live.
+    ///
+    /// The KEY owns the bytes; the value points into that allocation. A `Box`
+    /// moving as the map rehashes does not move the heap buffer it points to, so
+    /// a pointer handed out stays valid for the life of the program.
+    static INTERN: RefCell<std::collections::HashMap<Box<[u8]>, (usize, usize)>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Write a `[ptr, len]` pair into `out`, interning the bytes.
+///
+/// STRINGS USED TO COME FROM THE FRAME ARENA, and that made a string a raw
+/// pointer with a frame's lifetime - so `let a = b` copied a POINTER, and
+/// holding one across a frame was a use-after-free. It survived only because
+/// nothing ever reset the arena; the moment the reset landed, poly-souls'
+/// `blendwalk` broke, because `locomotion_clip` returns `stem + LOCO_STEM[i]`
+/// and the check holds that name across forty frames. The bug was always there.
+/// The poison made it visible, which is what poison is for.
+///
+/// Interning fixes it at the root rather than asking every caller to remember:
+///
+/// - a string can never dangle, so the whole class is gone
+/// - memory is bounded by DISTINCT CONTENT rather than by allocation count. The
+///   HUD timer that leaked 69 MB an hour repeats most of its values, and a
+///   repeat now costs nothing
+/// - copying a string copies an index into memory that outlives every frame,
+///   which is what "an aggregate is a value" already promised
+/// - equality becomes a pointer compare
+///
+/// The cost is a hash of the bytes per string BUILT. A program that builds the
+/// same text repeatedly pays it once; one that builds unbounded unique text
+/// grows, which is the honest remaining bound and is far below what an arena
+/// that never reset was doing.
 pub(crate) unsafe fn write_str(out: *mut i64, bytes: Vec<u8>) {
-    let ptr = frame_alloc(&bytes) as i64;
-    *out = ptr;
-    *out.add(1) = bytes.len() as i64;
+    let (ptr, len) = intern(bytes);
+    *out = ptr as i64;
+    unsafe { *out.add(1) = len as i64 };
+}
+
+fn intern(bytes: Vec<u8>) -> (usize, usize) {
+    INTERN.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(&v) = t.get(bytes.as_slice()) {
+            return v;
+        }
+        let boxed: Box<[u8]> = bytes.into_boxed_slice();
+        let v = (boxed.as_ptr() as usize, boxed.len());
+        t.insert(boxed, v);
+        v
+    })
 }
 
 /// # Safety

@@ -44,10 +44,48 @@ previous one is finished, whereas presenting still needs this frame's text. The
 arena is POISONED on reset so a stale read is obviously wrong every time rather
 than right until something reallocates.
 
+### 7. Strings were raw arena pointers
+A string is `[ptr, len]`, and the bytes came from the `#frame` arena - so
+`let a = b` copied a POINTER and the reset left it pointing at freed space. The
+closure defect again, in a different costume.
+
+Proven both ways, on binaries checked newer than their source:
+
+```
+                     built string after 40 resets     blendwalk
+arena                <0xDE repeated>  DIED            RED
+interned             A_Walk_F_Masc    SURVIVED        PASS
+```
+
+It fires on entirely ordinary code: `locomotion_clip` returns
+`stem + LOCO_STEM[i]`, and `blendwalk` holds that name across forty frames
+before looking the clip up. Before the arena reset existed it read stale but
+PLAUSIBLE text, which is worse than poison.
+
+Interned: the bytes outlive every frame, a string can never dangle, memory is
+bounded by DISTINCT content rather than by how many strings a program builds,
+and equality becomes a pointer compare. Three tests in
+`crates/aurora-codegen/tests/string_lifetime.rs` hold it, including the exact
+`locomotion_clip` shape - and swapping `write_str` back to `frame_alloc` fails
+two of them while the dedup test correctly still passes.
+
+Both gates green on the interned build: 910 Aurora tests across 86 binaries with
+`cargo fmt --check` clean, and 99/99 GREEN in the poly-souls gate.
+
+Still to do: interning costs 271 MB against the arena's 43 MB for 400k UNIQUE
+strings, because every distinct string gets its own `Box` plus a `HashMap`
+entry - about 135 bytes to hold 20 bytes of text. Keep the dedup, put the bytes
+in a bump arena that is never reset, and that goes back to near arena density.
+
+**It took three wrong conclusions to establish this, all the same mistake:
+measuring a build other than the one under test.** PATH's `aurorac` is a symlink
+to a June DEBUG binary; a probe run with the fix applied measures the fixed
+state; a probe started before its build finishes races it. Every probe now
+asserts the binary is newer than the source before it runs.
+
 ---
 
 ## IN FLIGHT
-
 ### 4. ECS storage and generational entity handles
 `HashMap<(entity, component), Box<[u8]>>` - one heap allocation per component per
 entity, one hash lookup per component per entity per query - replaced with dense
@@ -97,11 +135,6 @@ body handle + 1000 = 4294968296             // arithmetic on a handle
 the boss that had no collider for the life of the process. Generations say "this
 slot is current"; they never say "this is the right kind of thing". Needs
 distinct types with no arithmetic and no int cast.
-
-### 7. Strings are raw arena pointers
-A string is `[ptr, len]` into the frame arena, so `let a = b` copies a POINTER
-and a reset dangles it. This is the closure defect again, not a separate
-category. Poisoning makes a stale read visible; it does not refuse it.
 
 ### 8. `f32_load` / `f32_store` on a freed blob
 A hazard **introduced by fixing 2**: while nothing could be freed, nothing could
