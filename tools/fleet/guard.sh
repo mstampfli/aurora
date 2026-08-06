@@ -56,16 +56,35 @@ case "${1:-check}" in
               | grep '^>' | awk '{print $3}' | sort -u)
     [ -n "$changed" ] || { echo "no changes since baseline"; exit 0; }
     bad=0
+    audit="$F/lockaudit.tsv"
     while read -r p; do
       [ -n "$p" ] || continue
       holder=$("$ROOT/tools/fleet/lock.sh" owner "$p" 2>/dev/null)
-      if [ "$holder" = "FREE" ]; then
-        echo "UNLOCKED EDIT  $p   (changed while nobody held it)"
-        bad=1
-      else
+      if [ "$holder" != "FREE" ]; then
         echo "ok             $p   (held by $holder)"
+        continue
+      fi
+      # NOT held right now - but "is it held now" is the wrong question after the
+      # fact. An agent that acquires, edits and correctly RELEASES leaves exactly
+      # the same evidence as one that never locked at all: a changed file held by
+      # nobody. Reporting those as bypasses meant every well-behaved agent became
+      # an alarm the moment it did the right thing, and real bypasses drowned in
+      # them. Only the audit log can tell the two apart.
+      was=$(awk -F'\t' -v q="$p" '$3==q && $4=="ACQUIRE" {print $2}' "$audit" 2>/dev/null \
+            | sort -u | paste -sd, -)
+      if [ -n "$was" ]; then
+        echo "ok             $p   (was held by $was, since released)"
+      else
+        echo "UNLOCKED EDIT  $p   (changed, and NOBODY has ever held its lock)"
+        bad=1
       fi
     done <<< "$changed"
+    # The log only knows what it was present for. Say so rather than let a gap
+    # read as an accusation.
+    if [ -f "$audit" ]; then
+      first=$(head -1 "$audit" | cut -f1)
+      [ -n "$first" ] && echo "(lock audit begins $(date -d "@$first" +%H:%M:%S); edits released before then cannot be attributed)"
+    fi
     if [ "$bad" = 1 ]; then
       echo
       echo "An unlocked edit means two agents could have been writing that file."

@@ -68,6 +68,15 @@ case "$cmd" in
         exit 1
       fi
     done
+    # THE AUDIT TRAIL. A lock answers "who holds this NOW", which is the wrong
+    # question after the fact: an agent that acquires, edits and correctly
+    # RELEASES leaves a changed file held by nobody - indistinguishable from an
+    # agent that never locked it at all. So every acquire is also recorded, and
+    # `guard.sh check` asks the log "was this ever held?" instead of asking the
+    # lock "is it held now?".
+    for p in "${paths[@]}"; do
+      printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$agent" "$p" ACQUIRE >> "$ROOT/.fleet/lockaudit.tsv"
+    done
     # A RECOVERY POINT AT EVERY ACQUIRE. Measured at ~36ms, and it makes the
     # difference between "another agent clobbered my work" and "another agent
     # clobbered my work, and here it is". The lock is advisory; this is what
@@ -123,6 +132,7 @@ case "$cmd" in
         echo "REFUSED $p is held by $holder, not $agent"; exit 1
       else
         rm -rf "$d"; echo "RELEASED $p"
+        printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$agent" "$p" RELEASE >> "$ROOT/.fleet/lockaudit.tsv"
       fi
     done
     ;;
