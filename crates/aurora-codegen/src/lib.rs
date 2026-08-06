@@ -4598,7 +4598,7 @@ fn tr_call(
         let (dp, dl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["write_file"], b.func);
         let call = b.ins().call(f, &[pp, pl, dp, dl]);
-        return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
+        return Ok(Term::Val(b.inst_results(call)[0], Cty::Bool));
     }
     // EVERY builtin that takes one string and answers an i64, from the table.
     //
@@ -4609,8 +4609,20 @@ fn tr_call(
     // compiler answered "cannot find function" for. The table now spells a
     // string argument `Str`, so the lowering follows from the row and a new one
     // needs no edit here at all.
+    // The RESULT TYPE COMES FROM THE ROW TOO. This guard used to read
+    // `row.ret == Some(Ty::I64)`, which quietly re-opened the hole the comment
+    // above describes: declaring `file_exists` and `r3d_capture` as `Bool` -
+    // which is what they are - stopped them matching, so they fell through to
+    // "cannot find function `file_exists`" for a name that is a row in the
+    // table. Keying a dispatch on the return type is the same defect as keying
+    // it on a hand-written list of names, wearing different clothes.
+    //
+    // `I64` and `Bool` share this lowering because both are one i64-wide result
+    // and the no-argument fallback below is a valid zero for each. A `F64`
+    // return would need its own zero, so it is deliberately not swept in here.
     if let Some(row) = aurora_abi::lookup(name.as_str()) {
-        if row.params == [aurora_abi::Ty::Str] && row.ret == Some(aurora_abi::Ty::I64) {
+        let ret_ok = matches!(row.ret, Some(aurora_abi::Ty::I64 | aurora_abi::Ty::Bool));
+        if row.params == [aurora_abi::Ty::Str] && ret_ok {
             let result = if let Some(a) = args.first() {
                 let (pp, pl) = str_arg(m, b, l, env, &a.value)?;
                 let f = m.declare_func_in_func(env.hosts[name.as_str()], b.func);
@@ -4619,7 +4631,7 @@ fn tr_call(
             } else {
                 b.ins().iconst(types::I64, 0)
             };
-            return Ok(Term::Val(result, Cty::I64));
+            return Ok(Term::Val(result, abi_cty(row.ret.expect("checked above"))));
         }
     }
     // `r3d_capture_size(path, w, h) -> 1|0`.
@@ -4631,7 +4643,7 @@ fn tr_call(
         let h = cast(b, h, &ht, &Cty::I64)?;
         let f = m.declare_func_in_func(env.hosts["r3d_capture_size"], b.func);
         let call = b.ins().call(f, &[pp, pl, w, h]);
-        return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
+        return Ok(Term::Val(b.inst_results(call)[0], Cty::Bool));
     }
     // `json_get(h, key)` / `json_has(h, key)` -> i64.
     if name == "json_get" || name == "json_has" {
@@ -4701,7 +4713,7 @@ fn tr_call(
         let (pp, pl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["json_write"], b.func);
         let call = b.ins().call(f, &[h, pp, pl]);
-        return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
+        return Ok(Term::Val(b.inst_results(call)[0], Cty::Bool));
     }
     // `net_set_name("...")` - set the local player's replicated display name from a string.
     if name == "net_set_name" {

@@ -16,8 +16,8 @@ fn main() {
 
     let mut x = 0.0
     let mut frame = 0
-    let mut captured_early = 0
-    let mut captured_late = 0
+    let mut captured_early = false
+    let mut captured_late = false
 
     while r3d_present() {
         let dt = frame_dt()
@@ -53,8 +53,8 @@ fn main() {
     }
 
     println("RESULT frames_ran=" + str(frame))
-    println("RESULT capture_early=" + str(captured_early) + " (expect 1)")
-    println("RESULT capture_late=" + str(captured_late) + " (expect 1)")
+    println("RESULT capture_early=" + str(captured_early) + " (expect true)")
+    println("RESULT capture_late=" + str(captured_late) + " (expect true)")
     // The injected key must have moved the box: 30 frames of 4 u/s at 1/60s = 2.0.
     let moved = x > 1.9 and x < 2.1
     if moved {

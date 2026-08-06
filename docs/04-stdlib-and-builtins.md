@@ -415,7 +415,7 @@ corrupt save read as a level-0 character with no souls, confidently. Ask the
 predicate first wherever a wrong answer would be worse than none.
 
 Text files: `read_file(path) -> str` ("" if unreadable - discriminate with
-`file_exists(path) -> 1|0`), `write_file(path, contents) -> 1|0` (creates
+`file_exists(path) -> bool`), `write_file(path, contents) -> bool` (creates
 parent directories). `save_png(path)` writes the 2D framebuffer as a PNG
 (`save_ppm`'s tool-friendly sibling).
 
@@ -459,7 +459,7 @@ tables:
 | `json_new_obj()`, `json_new_arr()` | mutable builders (saves, telemetry) |
 | `json_set(h, key, child)`, `json_set_num/str/bool(h, key, v)` | object writes |
 | `json_push(h, child)`, `json_push_num/str(h, v)` | array appends |
-| `json_to_str(h) -> str`, `json_write(h, path) -> 1|0` | pretty serialization |
+| `json_to_str(h) -> str`, `json_write(h, path) -> bool` | pretty serialization |
 | `json_free(h)` | release a handle (sub-handles keep the document alive) |
 
 **Handle lifetime.** `json_free` returns the handle's slot for reuse, so
@@ -488,7 +488,7 @@ unmodified `while r3d_present() { }` loop exits cleanly. If no GPU adapter
 exists the run prints `aurora: HEADLESS-NO-GPU` and closes - runners must treat
 that as BLOCKED, never as a pass.
 
-- `r3d_capture(path) -> 1|0` / `r3d_capture_size(path, w, h)`: render the
+- `r3d_capture(path) -> bool` / `r3d_capture_size(path, w, h) -> bool`: render the
   queued scene offscreen to a PNG - THE SAME FRAME the window would present.
   The scene's post-process (`r3d_blur`, `r3d_speedlines`, `r3d_damage`) is
   composited, then the HUD framebuffer on top (source-over on the HUD's alpha,
@@ -533,7 +533,7 @@ matters. A negative handle deliberately does not count, so the silent build is e
 the one that reports zero.
 
 - Offline audio: under headless, `play_note`/`play_sound` record their events
-  (not the device); `audio_capture_save(path) -> 1|0` renders them to a 16-bit
+  (not the device); `audio_capture_save(path) -> bool` renders them to a 16-bit
   WAV at their virtual timestamps, so synthesized audio can be `wav-audit`ed.
   Audio playback is otherwise a device no-op under headless (deterministic).
 

@@ -37,7 +37,7 @@ fn main() {
     let wrote = write_file(path, "hello aurora")
     let exists = file_exists(path)
     let back = read_file(path)
-    println("RESULT file_roundtrip=" + str(bool_int(wrote == 1 and exists == 1 and back == "hello aurora")) + " (expect 1)")
+    println("RESULT file_roundtrip=" + str(bool_int(wrote and exists and back == "hello aurora")) + " (expect 1)")
 
     // --- JSON: build -> serialize -> parse -> navigate.
     let obj = json_new_obj()
@@ -51,7 +51,7 @@ fn main() {
     json_push_num(tags, 3.0)
     json_set(obj, "tags", tags)
     let ok = json_write(obj, "qa_tmp/enemy.json")
-    println("RESULT json_write=" + str(ok) + " (expect 1)")
+    println("RESULT json_write=" + str(ok) + " (expect true)")
 
     let doc = json_load("qa_tmp/enemy.json")
     let kind_ok = bool_int(json_kind(doc) == 5)
