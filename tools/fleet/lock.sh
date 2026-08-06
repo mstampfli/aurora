@@ -75,7 +75,8 @@ case "$cmd" in
     # `guard.sh check` asks the log "was this ever held?" instead of asking the
     # lock "is it held now?".
     for p in "${paths[@]}"; do
-      printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$agent" "$p" ACQUIRE >> "$ROOT/.fleet/lockaudit.tsv"
+      h=$(sha256sum "$ROOT/$p" 2>/dev/null | cut -d' ' -f1)
+      printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$agent" "$p" ACQUIRE "${h:-none}" >> "$ROOT/.fleet/lockaudit.tsv"
     done
     # A RECOVERY POINT AT EVERY ACQUIRE. Measured at ~36ms, and it makes the
     # difference between "another agent clobbered my work" and "another agent
@@ -132,7 +133,8 @@ case "$cmd" in
         echo "REFUSED $p is held by $holder, not $agent"; exit 1
       else
         rm -rf "$d"; echo "RELEASED $p"
-        printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$agent" "$p" RELEASE >> "$ROOT/.fleet/lockaudit.tsv"
+        h=$(sha256sum "$ROOT/$p" 2>/dev/null | cut -d' ' -f1)
+        printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$agent" "$p" RELEASE "${h:-none}" >> "$ROOT/.fleet/lockaudit.tsv"
       fi
     done
     ;;
@@ -142,7 +144,11 @@ case "$cmd" in
     n=0
     for d in "$LOCKS"/*/; do
       [ -d "$d" ] || continue
-      if [ "$(head -1 "$d/owner" 2>/dev/null)" = "$agent" ]; then rm -rf "$d"; n=$((n+1)); fi
+      if [ "$(head -1 "$d/owner" 2>/dev/null)" = "$agent" ]; then
+        p=$(sed -n 3p "$d/owner"); h=$(sha256sum "$ROOT/$p" 2>/dev/null | cut -d' ' -f1)
+        printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$agent" "$p" RELEASE "${h:-none}" >> "$ROOT/.fleet/lockaudit.tsv"
+        rm -rf "$d"; n=$((n+1))
+      fi
     done
     echo "RELEASED $n locks held by $agent"
     ;;
@@ -172,6 +178,8 @@ case "$cmd" in
       t=$(sed -n 2p "$d/owner")
       if [ $((now - t)) -gt "$max" ]; then
         echo "REAPED $(sed -n 3p "$d/owner") from $(sed -n 1p "$d/owner") after $((now - t))s"
+        p=$(sed -n 3p "$d/owner"); h=$(sha256sum "$ROOT/$p" 2>/dev/null | cut -d' ' -f1)
+        printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$(sed -n 1p "$d/owner")" "$p" RELEASE "${h:-none}" >> "$ROOT/.fleet/lockaudit.tsv"
         rm -rf "$d"; n=$((n+1))
       fi
     done

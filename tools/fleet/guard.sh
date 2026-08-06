@@ -70,12 +70,24 @@ case "${1:-check}" in
       # nobody. Reporting those as bypasses meant every well-behaved agent became
       # an alarm the moment it did the right thing, and real bypasses drowned in
       # them. Only the audit log can tell the two apart.
-      was=$(awk -F'\t' -v q="$p" '$3==q && $4=="ACQUIRE" {print $2}' "$audit" 2>/dev/null \
-            | sort -u | paste -sd, -)
-      if [ -n "$was" ]; then
-        echo "ok             $p   (was held by $was, since released)"
-      else
+      was=$(awk -F'\t' -v q="$p" '$3==q {print $2}' "$audit" 2>/dev/null | sort -u | paste -sd, -)
+      # "Was it ever locked" is NOT enough either - that clears an agent who
+      # acquires, releases, and only THEN edits the file. Trading the false alarm
+      # for a false clearance is the worse bug: a quiet detector is trusted.
+      # So compare CONTENT against the hash stamped when the window closed. Equal
+      # means every change happened inside a held window; different means the file
+      # moved after the lock was gone, which is the real bypass.
+      rel=$(awk -F'\t' -v q="$p" '$3==q && $4=="RELEASE" {h=$5} END{print h}' "$audit" 2>/dev/null)
+      cur=$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1)
+      if [ -z "$was" ]; then
         echo "UNLOCKED EDIT  $p   (changed, and NOBODY has ever held its lock)"
+        bad=1
+      elif [ -z "$rel" ] || [ "$rel" = "none" ]; then
+        echo "unattributable $p   (held by $was, but its window closed before hashes were recorded)"
+      elif [ "$cur" = "$rel" ]; then
+        echo "ok             $p   (held by $was, unchanged since release)"
+      else
+        echo "UNLOCKED EDIT  $p   (held by $was, but CHANGED AFTER the lock was released)"
         bad=1
       fi
     done <<< "$changed"
