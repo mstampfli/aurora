@@ -1739,13 +1739,30 @@ struct Store {
     /// reallocates would leave every pointer already handed out dangling.
     /// Chunks never move, so growth during a loop is harmless.
     chunks: Vec<Box<[u8]>>,
-    /// The entity that owns each row, so a swap-remove can fix up `row_of`.
+    /// The entity that owns each row, or `NO_OWNER` for a row that has been
+    /// vacated and not yet reused.
+    ///
+    /// Holes rather than a swap-remove, and that is the other half of what makes
+    /// caching a pointer sound. Chunking stops a row moving when the column
+    /// GROWS; a swap-remove moved one when the column SHRANK, which is worse,
+    /// because the moved row is a live entity's and the loop holding its address
+    /// has no way to notice. See `remove`.
     owner: Vec<u32>,
     /// Entity index -> row, or `NO_ROW`.
     row_of: Vec<u32>,
+    /// Vacated rows, reused before the column grows, so holes do not accumulate
+    /// across a spawn/despawn cycle.
+    free_rows: Vec<u32>,
+    /// Rows currently owned. `owner.len()` counts holes too, and picking the
+    /// smallest column to drive a query has to compare live counts.
+    live: usize,
 }
 
 const NO_ROW: u32 = u32::MAX;
+/// A row belonging to nobody. Not a valid entity index: indices count up from
+/// zero and a slot retires at generation `u32::MAX` rather than index `u32::MAX`,
+/// so a world would have to hold four billion live entities to reach it.
+const NO_OWNER: u32 = u32::MAX;
 
 impl Store {
     fn row(&self, idx: u32) -> Option<usize> {
@@ -1777,41 +1794,74 @@ impl Store {
         }
     }
 
-    fn put(&mut self, idx: u32, bytes: &[u8]) {
+    /// Returns whether this CREATED a row - which is a membership change, and so
+    /// a structural one - as opposed to overwriting a value in place.
+    fn put(&mut self, idx: u32, bytes: &[u8]) -> bool {
         if self.size == 0 {
             self.size = bytes.len().max(1);
         }
         if self.row_of.len() <= idx as usize {
             self.row_of.resize(idx as usize + 1, NO_ROW);
         }
+        let mut created = false;
         let r = match self.row(idx) {
             Some(r) => r,
             None => {
-                let r = self.owner.len();
-                self.owner.push(idx);
-                self.grow_to(r + 1);
+                created = true;
+                let r = match self.free_rows.pop() {
+                    Some(f) => {
+                        let f = f as usize;
+                        self.owner[f] = idx;
+                        // A reused row still holds the last tenant's bytes, and
+                        // `put` only copies what it was given - a smaller value
+                        // would leave the rest of them showing through.
+                        unsafe { std::ptr::write_bytes(self.row_ptr(f), 0, self.size) };
+                        f
+                    }
+                    None => {
+                        let r = self.owner.len();
+                        self.owner.push(idx);
+                        self.grow_to(r + 1);
+                        r
+                    }
+                };
                 self.row_of[idx as usize] = r as u32;
+                self.live += 1;
                 r
             }
         };
         let n = bytes.len().min(self.size);
         let dst = self.row_ptr(r);
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n) };
+        created
     }
 
-    /// Swap-remove, so the column stays dense and iteration stays a linear walk.
-    fn remove(&mut self, idx: u32) {
-        let Some(r) = self.row(idx) else { return };
-        let last = self.owner.len() - 1;
-        if r != last {
-            let (dst, src) = (self.row_ptr(r), self.row_ptr(last));
-            unsafe { std::ptr::copy_nonoverlapping(src, dst, self.size) };
-            let moved = self.owner[last];
-            self.owner[r] = moved;
-            self.row_of[moved as usize] = r as u32;
-        }
-        self.owner.pop();
+    /// Vacate the row IN PLACE. Nothing moves.
+    ///
+    /// This was a swap-remove, which kept the column dense by copying the last
+    /// row into the hole - and that is exactly the operation the batched query
+    /// design cannot survive. `query_begin` hands the compiled loop one pointer
+    /// per match, and the loop uses them for the whole body, so moving a row
+    /// means some later iteration reads and writes a DIFFERENT entity's
+    /// component through a pointer it believes is its own.
+    ///
+    /// `despawn(e)` inside `for (e, m) in query<Entity, &mut M>` is the most
+    /// ordinary line in a game. Measured: four entities holding 1, 2, 4, 8, the
+    /// first one killed from inside the loop and the rest multiplied by ten
+    /// summed to 68 instead of 140 - the last entity kept its 8 because its
+    /// bytes had been moved into the dead row, and the ten-times value was
+    /// written past the end of the live ones.
+    ///
+    /// A hole costs a slot until something reuses it, and `put` reuses before it
+    /// grows. That is the whole price of an address that never moves.
+    /// Returns whether a row was actually vacated.
+    fn remove(&mut self, idx: u32) -> bool {
+        let Some(r) = self.row(idx) else { return false };
+        self.owner[r] = NO_OWNER;
+        self.free_rows.push(r as u32);
         self.row_of[idx as usize] = NO_ROW;
+        self.live -= 1;
+        true
     }
 }
 
@@ -1838,6 +1888,11 @@ fn ent_id(index: u32, generation: u32) -> i64 {
 
 #[derive(Default)]
 struct World {
+    /// Bumped whenever the MATCH SET of some query could have changed: a spawn,
+    /// a despawn, a component row created or removed. NOT bumped by writing a
+    /// component's value - that moves no row and changes no membership, so a
+    /// cached query's pointers stay right.
+    structure: u64,
     /// Generation per entity slot. A slot is live when `live[i]` is set.
     gen: Vec<u32>,
     live: Vec<bool>,
@@ -1863,6 +1918,7 @@ impl World {
         };
         self.live[idx as usize] = true;
         self.count += 1;
+        self.structure += 1;
         ent_id(idx, self.gen[idx as usize])
     }
 
@@ -1880,6 +1936,7 @@ impl World {
             self.count += 1;
         }
         self.free.retain(|&f| f as usize != i);
+        self.structure += 1;
     }
 
     fn despawn(&mut self, e: i64) {
@@ -1907,6 +1964,7 @@ impl World {
             self.free.push(i);
         }
         self.count -= 1;
+        self.structure += 1;
     }
 
     fn clear(&mut self) {
@@ -1924,6 +1982,7 @@ impl World {
         self.free.extend((0..self.gen.len() as u32).rev());
         self.count = 0;
         self.stores.clear();
+        self.structure += 1;
     }
 }
 /// One open query loop's answer, computed ONCE by `query_begin`.
@@ -1947,6 +2006,57 @@ impl World {
 struct QFrame {
     ents: Vec<i64>,
     cols: Vec<(i64, Vec<i64>)>,
+    /// One byte per match: 1 while that entity is still a legitimate target of
+    /// this loop, 0 once it has been despawned or has lost a component the loop
+    /// selected on.
+    ///
+    /// A match set is decided when the loop OPENS - that is what makes a spawn
+    /// during iteration harmless. Removal is not symmetric: an entity that dies
+    /// mid-loop must not still be acted on, and before this the loop went on
+    /// reading and writing its component through the pointer it had already
+    /// been handed. Measured: a loop that killed the last entity from the first
+    /// iteration still counted its value.
+    ///
+    /// A byte the compiled loop loads and branches on, rather than a host call
+    /// asking the world - the per-entity host calls are exactly what `query_col`
+    /// removed, and putting one back per iteration would undo it.
+    live: Vec<u8>,
+    /// Entity index -> position in `ents`, or `NO_POS`. Clearing a byte on
+    /// despawn is then O(1); a scan would make a loop that kills n entities cost
+    /// n squared.
+    pos: Vec<u32>,
+    /// The components this loop selected on, so a detach silences only the
+    /// frames that component actually filtered.
+    required: Vec<i64>,
+}
+
+const NO_POS: u32 = u32::MAX;
+
+/// Stop every OPEN query loop from visiting an entity that has just stopped
+/// qualifying for it.
+///
+/// `tid` is `None` for a despawn - which disqualifies the entity everywhere -
+/// and `Some(component)` for a detach, which only matters to loops that
+/// selected on that component.
+///
+/// Nothing is ever ADDED to an open frame. A query's match set is fixed when it
+/// opens, so an entity that newly qualifies mid-loop is picked up by the next
+/// pass, and only loss of qualification needs handling.
+fn query_forget(idx: u32, tid: Option<i64>) {
+    QUERY.with(|q| {
+        for f in q.borrow_mut().iter_mut() {
+            if let Some(t) = tid {
+                if !f.required.contains(&t) {
+                    continue;
+                }
+            }
+            if let Some(&p) = f.pos.get(idx as usize) {
+                if p != NO_POS {
+                    f.live[p as usize] = 0;
+                }
+            }
+        }
+    });
 }
 
 thread_local! {
@@ -2123,6 +2233,11 @@ pub extern "C" fn aurora_spawn_entity() -> i64 {
 #[no_mangle]
 pub extern "C" fn aurora_despawn(e: i64) {
     with_world(|w| w.despawn(e));
+    // A loop already iterating this entity has to stop. Killing something from
+    // inside the loop that found it is the most ordinary line in a game, and
+    // without this the body went on running for a corpse - reading and writing
+    // component bytes that no longer belong to anyone.
+    query_forget(ent_index(e), None);
 }
 
 /// A use of a handle whose entity is gone.
@@ -2180,7 +2295,12 @@ pub unsafe extern "C" fn aurora_store_component(e: i64, tid: i64, ptr: *const u8
             stale(e, "attaching a component")
         }
         let idx = ent_index(e);
-        w.stores.entry(tid).or_default().put(idx, bytes);
+        // Only a CREATED row is a membership change. Overwriting a value moves
+        // no row and changes no query's answer, and counting it as structural
+        // would invalidate every cached query every time anything moved.
+        if w.stores.entry(tid).or_default().put(idx, bytes) {
+            w.structure += 1;
+        }
     });
 }
 
@@ -2193,9 +2313,15 @@ pub extern "C" fn aurora_drop_component(e: i64, tid: i64) {
         }
         let idx = ent_index(e);
         if let Some(st) = w.stores.get_mut(&tid) {
-            st.remove(idx);
+            if st.remove(idx) {
+                w.structure += 1;
+            }
         }
     });
+    // Any loop that selected on this component must stop visiting this entity:
+    // it no longer matches, and its pointer for that column now names a row
+    // that belongs to nobody.
+    query_forget(ent_index(e), Some(tid));
 }
 
 /// A pointer to the component's bytes, or null when this entity does not carry
@@ -2244,7 +2370,7 @@ pub unsafe extern "C" fn aurora_query_begin(
         // longer costs anything proportional to a world of ten thousand.
         let Some(&drive) = ids
             .iter()
-            .min_by_key(|t| w.stores.get(t).map_or(0, |s| s.owner.len()))
+            .min_by_key(|t| w.stores.get(t).map_or(0, |s| s.live))
         else {
             // No required components: every live entity matches, minus the
             // excluded ones.
@@ -2266,6 +2392,10 @@ pub unsafe extern "C" fn aurora_query_begin(
             .owner
             .iter()
             .copied()
+            // A vacated row belongs to nobody. Removal leaves the row in place
+            // rather than swapping the last one into it, because moving a row
+            // moves it out from under a pointer some open loop is holding.
+            .filter(|&idx| idx != NO_OWNER)
             .filter(|&idx| {
                 ids.iter()
                     .all(|t| *t == drive || w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
@@ -2295,14 +2425,45 @@ pub unsafe extern "C" fn aurora_query_begin(
             })
             .collect()
     });
+    // Everything the loop needs to skip an entity that stops qualifying while it
+    // is running: a byte per match, and the reverse index that makes clearing
+    // one O(1).
+    let live = vec![1u8; matches.len()];
+    let mut pos = vec![
+        NO_POS;
+        matches
+            .iter()
+            .map(|&e| ent_index(e) as usize + 1)
+            .max()
+            .unwrap_or(0)
+    ];
+    for (i, &e) in matches.iter().enumerate() {
+        pos[ent_index(e) as usize] = i as u32;
+    }
     QUERY.with(|q| {
         let mut q = q.borrow_mut();
         q.push(QFrame {
             ents: matches,
             cols,
+            live,
+            pos,
+            required: ids.to_vec(),
         });
     });
     len
+}
+
+/// Base of this loop's per-match liveness bytes, for the compiled loop to test
+/// before it acts on an entity.
+#[no_mangle]
+pub extern "C" fn aurora_query_live() -> i64 {
+    QUERY.with(|q| {
+        let q = q.borrow();
+        match q.last() {
+            Some(f) => f.live.as_ptr() as i64,
+            None => 0,
+        }
+    })
 }
 
 /// The matched entity ids as a flat array, for the loop to index directly.
@@ -2378,14 +2539,26 @@ pub extern "C" fn aurora_entity_count() -> i64 {
 /// entity happened to take its number - a stale handle is a bug either way, and
 /// the version that resolves to nothing is the one that stays findable.
 ///
-/// The pending query match set is cleared too. A clear from inside a query loop
-/// is a mistake, but the loop reads its matches by index and stops at the end,
-/// so emptying the set ends that iteration rather than walking entities that no
-/// longer exist.
+/// A clear from inside a query loop is a mistake, and it ends the loop rather
+/// than walking entities that no longer exist.
+///
+/// This used to DROP the open frames, which was true of the design it was
+/// written for - the loop asked `query_entity(i)` per iteration and got -1 once
+/// the set was empty. Since the matches became arrays the loop reads directly,
+/// dropping them freed memory the compiled loop still held pointers into: a
+/// use-after-free, from a builtin whose whole purpose is a level transition.
+///
+/// The frames stay; every match in them is marked dead instead. Each remaining
+/// iteration then skips, which is what the old comment promised and is now
+/// actually what happens.
 #[no_mangle]
 pub extern "C" fn aurora_world_clear() {
     with_world(|w| w.clear());
-    QUERY.with(|q| q.borrow_mut().clear());
+    QUERY.with(|q| {
+        for f in q.borrow_mut().iter_mut() {
+            f.live.fill(0);
+        }
+    });
 }
 
 /// Run a batch of zero-arg system functions concurrently over the shared ECS

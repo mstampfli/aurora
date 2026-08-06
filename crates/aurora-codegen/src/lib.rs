@@ -3396,6 +3396,12 @@ fn tr_query_loop(
     let qents_f = m.declare_func_in_func(env.hosts["query_entities"], b.func);
     let qents_call = b.ins().call(qents_f, &[]);
     let ents_base = b.inst_results(qents_call)[0];
+    // One byte per match, saying whether that entity is still a legitimate
+    // target of THIS loop. Despawning or detaching from inside the body clears
+    // it; the body then skips that iteration instead of acting on a corpse.
+    let qlive_f = m.declare_func_in_func(env.hosts["query_live"], b.func);
+    let qlive_call = b.ins().call(qlive_f, &[]);
+    let live_base = b.inst_results(qlive_call)[0];
     let mut col_base: Vec<Option<Value>> = Vec::with_capacity(data.len());
     for term in data.iter() {
         match term {
@@ -3425,8 +3431,27 @@ fn tr_query_loop(
     let c = b.ins().icmp(IntCC::SignedLessThan, iv, cv);
     b.ins().brif(c, body_b, &[], exit, &[]);
 
+    // Created before the body so the liveness skip has somewhere to jump: it
+    // must advance to the next entity, exactly as `continue` does.
+    let step = b.create_block();
+
     b.switch_to_block(body_b);
     b.seal_block(body_b);
+    // AN ENTITY THAT DIED SINCE THIS LOOP OPENED IS SKIPPED.
+    //
+    // A match set is fixed when the loop opens, which is what makes spawning
+    // during iteration harmless. Removal is not symmetric: `despawn(e)` from
+    // inside the body leaves the loop holding a pointer to a row that belongs
+    // to nobody, and it went on reading and writing through it.
+    //
+    // One byte load and a branch, not a host call - asking the runtime per
+    // entity is precisely the cost the batched columns removed.
+    let laddr = b.ins().iadd(live_base, iv);
+    let alive = b.ins().load(types::I8, MemFlags::new(), laddr, 0);
+    let live_b = b.create_block();
+    b.ins().brif(alive, live_b, &[], step, &[]);
+    b.switch_to_block(live_b);
+    b.seal_block(live_b);
     // Two loads, no calls: the entity id, and this component's row address.
     let off = b.ins().imul_imm(iv, SLOT as i64);
     let eaddr = b.ins().iadd(ents_base, off);
@@ -3455,7 +3480,6 @@ fn tr_query_loop(
     //
     // The step block is the index increment, exactly as a counting loop's is, so
     // `continue` moves to the next entity rather than abandoning the query.
-    let step = b.create_block();
     let cont_used = std::rc::Rc::new(std::cell::Cell::new(false));
     l.loops.push(LoopFrame {
         continue_to: step,
@@ -3479,17 +3503,15 @@ fn tr_query_loop(
     }
     b.seal_block(step);
     b.switch_to_block(step);
-    if body_falls || cont_used.get() {
-        let i2 = b.use_var(idx);
-        let one = b.ins().iconst(types::I64, 1);
-        let next = b.ins().iadd(i2, one);
-        b.def_var(idx, next);
-        b.ins().jump(header, &[]);
-    } else {
-        // Every path out of the body was a `break` or a `return`, so the step is
-        // unreachable - but a block still needs a terminator.
-        b.ins().jump(exit, &[]);
-    }
+    // Always the increment. It used to jump straight to the exit when every
+    // path out of the body was a `break` or a `return`, on the grounds that the
+    // step was then unreachable - but the liveness skip reaches it, and a
+    // skipped entity has to advance to the next one rather than end the loop.
+    let i2 = b.use_var(idx);
+    let one = b.ins().iconst(types::I64, 1);
+    let next = b.ins().iadd(i2, one);
+    b.def_var(idx, next);
+    b.ins().jump(header, &[]);
     b.seal_block(header);
     b.switch_to_block(exit);
     b.seal_block(exit);

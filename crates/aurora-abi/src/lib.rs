@@ -294,6 +294,7 @@ macro_rules! for_each_builtin {
         [internal, query_begin,                   aurora_query_begin,                    [Arr, Arr],                                      I64, shared]
         [internal, query_entities,                   aurora_query_entities,                    [],                                      I64, shared]
         [internal, query_col,                      aurora_query_col,                       [I64],                                      I64, shared]
+        [internal, query_live,                     aurora_query_live,                      [],                                         I64, shared]
         [internal, query_entity,                  aurora_query_entity,                   [I64],                                           I64, shared]
         [internal, query_end,                     aurora_query_end,                      [],                                              void, shared]
         [special,  entity_count,                  aurora_entity_count,                   [],                                              I64, shared]

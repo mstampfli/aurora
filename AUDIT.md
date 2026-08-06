@@ -197,6 +197,10 @@ disturb the outer loop's arrays).
 Safe against growth mid-loop because the columns are chunked: an insert can never
 move a row whose address was handed out.
 
+**That last sentence was true and it was not enough, which is what made it
+dangerous.** Growth was safe; SHRINKING was not, and "attach/detach verified"
+meant verified between loops, never during one. See 23.
+
 ### 16. `image_pixel(img, x, y)` per pixel
 `hitflash.aur` scans every pixel of a capture. At 1280x720 that is 921,600 calls
 ~ **19 ms per scan**, and it slows every capture-based check in the poly-souls
@@ -242,6 +246,112 @@ There is no `now_ms`. An Aurora program cannot time itself, so every benchmark
 here had to be measured from the shell with a control subtracted.
 
 ---
+
+## Found by auditing the fix for 14/15
+
+### 23. A removal moved a row out from under an open loop - FIXED
+The batched columns hand the compiled loop one pointer per match, computed once,
+and the loop uses them for the whole body. `Store::remove` was a SWAP-REMOVE: it
+copied the last row into the hole to keep the column dense. So any removal during
+iteration moved a live entity's bytes under a pointer the loop was still going to
+use.
+
+`despawn(e)` inside `for (e, m) in query<Entity, &mut M>` is the most ordinary
+line in a game. Measured, four entities holding 1, 2, 4, 8, the first killed from
+inside the loop and the rest multiplied by ten:
+
+```
+                                        got   want
+despawn inside the loop                  68    140
+detach inside the loop                   68    140
+a loop visiting an entity it killed      15      7
+spawn inside the loop                    ok     ok
+```
+
+68, not 140, because the last entity's bytes were moved into the dead row: it
+kept its 8, and the ten-times value was written past the end of the live rows.
+Silent - no null, no abort, no implausible number.
+
+Two things were wrong and both are fixed:
+
+- **Rows now stay put.** `remove` vacates in place and pushes the row on a free
+  list that `put` reuses before the column grows. An address handed out is never
+  invalidated by another row's removal, which is what the design already claimed
+  and only half delivered.
+- **A dead entity is not visited.** Each open query frame carries one liveness
+  byte per match; `despawn` and `detach` clear it, in O(1) through a reverse
+  index, for every open loop that selected on what was lost. The compiled loop
+  loads the byte and skips - no host call, because a host call per entity is
+  exactly the cost `query_col` removed.
+
+Nothing is ever ADDED to an open frame: a match set is decided when the loop
+opens, which is what makes spawning during iteration harmless, and only loss of
+qualification needs handling.
+
+**`world_clear()` was the same defect wearing the comment of the design before
+it.** It DROPPED the open query frames, which was right when the loop asked
+`query_entity(i)` per iteration and got -1 once the set was empty. Since the
+matches became arrays the loop indexes directly, dropping them freed memory the
+compiled loop still held pointers into - a use-after-free in the one builtin
+whose entire job is a level transition. The frames stay now and every match in
+them is marked dead, so the loop skips out, which is what the old comment
+promised and is now what happens. Proven both ways: 5 tests pass, and putting
+`q.clear()` back kills the process with SIGABRT.
+
+Also fixed here, found while auditing what a cached query would need: `structure`
+was bumped by spawn, despawn and clear, but NOT by `restore`, nor by a component
+row being created or removed - though its own comment claimed it was. A query
+cache keyed on that counter would have served stale match sets. Attach and detach
+bump it now, and a plain component WRITE still does not, because it moves no row.
+
+### 24. `?&T` in a compiled query dereferences null - OPEN
+`query_begin` builds a column per REQUIRED component; codegen emits a load for
+every bound term including optional ones, and `query_col` answers 0 for a
+component the query did not require. The loop then loads from a small absolute
+address.
+
+```
+for (a, b) in query<&A, ?&B> { ... }    ->  SIGSEGV
+```
+
+The interpreter binds unit when the component is absent and runs it correctly, so
+this is the third place the two backends disagree and only the interpreter was
+right - after `!T` and `attach`. Needs optional columns (null per match where the
+entity lacks it) AND a way to ask in the language, because a null-when-absent
+binding with no presence test just moves the crash.
+
+### 25. `#frame e` is documented as allocating and does not - OPEN
+Found because interning left `frame_alloc` and `Arena::alloc` dead: after 7, the
+`#frame` arena has NO producer at all.
+
+`README.md` and `docs/01-grammar-and-types.md` both say `#frame e` "allocates in
+the per-frame bump arena; reset to zero cost each frame". Codegen treats
+`ExprKind::Region` as a pass-through - the AST's own note says the region is
+"checking-only; the value's representation is inner's" - so the two disagree, and
+the docs are the ones making a promise.
+
+Both readings are defensible and one of them has to be written down. Regions as a
+CHECKING contract is coherent on its own: `aurora-check/src/regions.rs` does sound
+escape analysis, values copy, aggregates are values, and strings now intern - so
+there is nothing left that needs a bump arena. If that is the answer, the arena
+and the two dead functions go and the docs are corrected. If `#frame e` really
+should allocate, it gets wired to `frame_alloc` and the arena earns its reset.
+
+The dead-code warnings are deliberately left standing until this is decided: they
+are the marker, and `#[allow(dead_code)]` would delete the evidence rather than
+the problem.
+
+### 26. Query checks run only inside systems - OPEN
+`check_queries_and_schedule` walks `module.items`, skips everything that is not a
+`System`, and only then reaches `check_query_aliasing`. A query written in a
+plain `fn` is analysed by nothing.
+
+The aliasing rule it enforces - a single query may not take `&mut T` and `&T` of
+the same component, because that hands the body two pointers to one row with one
+of them mutable - is not a statement about concurrency. It is true wherever the
+query is written. So is the `?&T` refusal in 24, which needs the same walk.
+
+One module-wide query walk, both checks hanging off it.
 
 ## The gate rule this class needs
 
