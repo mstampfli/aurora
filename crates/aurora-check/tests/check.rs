@@ -886,3 +886,91 @@ fn a_helper_touching_another_component_is_not_a_conflict() {
     );
     assert!(errs.is_empty(), "P and Q are independent: {errs:?}");
 }
+
+// --- escaping closures (E0320) ---------------------------------------------
+//
+// A closure's captured environment is allocated with the lifetime of the CALL
+// that made it. Every other aggregate in Aurora is a value that copies - arrays,
+// structs and strings all survive their frame - and the closure was the one that
+// did not: it is a `[fn_ptr, env_ptr]` pair pointing into the creating frame.
+//
+// Measured before this check existed:
+//
+//     fn make(secret: i64) -> fn() -> i64 { || secret }
+//     make(12345) called after one other call returned 889140
+//
+// which is a read of a dead stack frame, from source that typechecked. The same
+// happened through a struct field. `net_sim` and `net_serve` store the raw
+// `env_ptr` and call it later - every tick of a match, and on another thread -
+// which is how it first showed up as a segfault on game entry.
+//
+// Making the env outlive the frame needs an ownership story Aurora deliberately
+// does not have: no GC, no refcount, and a closure built in a loop would leak
+// one env per iteration. Aurora's answer for everything that outlives a frame is
+// a runtime-owned HANDLE. So a capturing closure may not escape, and that is a
+// compile error rather than a segfault.
+//
+// A closure that captures NOTHING has no env to dangle and escapes freely.
+
+#[test]
+fn returning_a_capturing_closure_is_refused() {
+    let errs = check_src(
+        "fn make(secret: i64) -> fn() -> i64 {
+             || secret
+         }",
+    );
+    assert_eq!(errs.len(), 1, "got {errs:?}");
+    assert!(errs[0].contains("captures"), "got {errs:?}");
+}
+
+#[test]
+fn returning_a_capturing_closure_through_a_local_is_refused() {
+    // The same escape one step removed: the local inherits the restriction, or
+    // the check is trivially defeated by a `let`.
+    let errs = check_src(
+        "fn make(secret: i64) -> fn() -> i64 {
+             let f = || secret
+             f
+         }",
+    );
+    assert_eq!(errs.len(), 1, "got {errs:?}");
+    assert!(errs[0].contains("captures"), "got {errs:?}");
+}
+
+#[test]
+fn storing_a_capturing_closure_in_a_struct_is_refused() {
+    // Measured dangling through this route too, so it is the same defect and
+    // not a second one.
+    let errs = check_src(
+        "struct Holder { f: fn() -> i64 }
+         fn make(secret: i64) -> Holder {
+             Holder { f: || secret }
+         }",
+    );
+    assert_eq!(errs.len(), 1, "got {errs:?}");
+    assert!(errs[0].contains("captures"), "got {errs:?}");
+}
+
+#[test]
+fn a_non_capturing_closure_may_escape() {
+    // Nothing to dangle: the env is unused, so returning it is safe and stays
+    // legal. A rule that refused these would be banning a working feature.
+    let errs = check_src(
+        "fn make() -> fn() -> i64 {
+             || 7
+         }",
+    );
+    assert!(errs.is_empty(), "expected clean, got {errs:?}");
+}
+
+#[test]
+fn a_capturing_closure_may_be_called_where_it_is_made() {
+    // The common, safe case: the env outlives every use because the frame does.
+    let errs = check_src(
+        "fn use_it(n: i64) -> i64 {
+             let f = || n + 1
+             f() + f()
+         }",
+    );
+    assert!(errs.is_empty(), "expected clean, got {errs:?}");
+}

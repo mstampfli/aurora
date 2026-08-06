@@ -751,6 +751,7 @@ macro_rules! for_each_builtin {
         [scalar,   f32_load,                      aurora_f32_load,                       [I64, I64],                                      F64, shared]
         [scalar,   f32_store,                     aurora_f32_store,                      [I64, I64, F64],                                 void, shared]
         [scalar,   f32_blob,                      aurora_f32_blob,                       [I64],                                           I64, shared]
+        [scalar,   f32_blob_free,                      aurora_f32_blob_free,                       [I64, I64],                                           void, shared]
         [special,  sin,                           aurora_sin,                            [F64],                                           F64, shared]
         [special,  cos,                           aurora_cos,                            [F64],                                           F64, shared]
         [special,  tan,                           aurora_tan,                            [F64],                                           F64, shared]

@@ -117,7 +117,6 @@ const UNDOCUMENTED: &[&str] = &[
     "net_server_projectiles_clear",
     "net_set_player_meta",
     "net_hit_seq",
-    "f32_blob",
     "log",
     "exp",
     "draw_int",

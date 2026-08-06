@@ -13,6 +13,8 @@ pub use aurora_span::Span;
 
 mod builtins;
 pub use builtins::{builtin_names, is_builtin, is_builtin_type};
+mod captures;
+pub use captures::{closure_captures, pattern_names};
 mod constlen;
 pub use constlen::{array_len, const_lengths, eval_const};
 mod monomorphize;

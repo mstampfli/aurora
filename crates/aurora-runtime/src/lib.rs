@@ -527,6 +527,23 @@ impl Arena {
     }
     /// Free everything (reuse the first chunk; retain capacity for next frame).
     fn reset(&mut self) {
+        // POISONED, not just rewound.
+        //
+        // A string built last frame is dead after this, and the failure mode of
+        // reading one anyway is what decides whether that is findable. Left
+        // untouched, the bytes are still the old text, so a stale read returns
+        // exactly the right answer until the moment something else allocates
+        // over it - which is luck, and lands in a player's session rather than a
+        // test run.
+        //
+        // Filled instead, so a stale string reads as obvious rubbish every time.
+        // The cost is a memset of what was actually used - a few hundred bytes a
+        // frame for a HUD - not of the reserve.
+        let live = self.cur.min(self.chunks.len().saturating_sub(1));
+        for (i, c) in self.chunks.iter_mut().enumerate().take(live + 1) {
+            let n = if i < live { c.len() } else { self.used };
+            c[..n].fill(0xDE);
+        }
         self.chunks.truncate(1);
         self.cur = 0;
         self.used = 0;
@@ -2942,6 +2959,19 @@ pub extern "C" fn aurora_r3d_clear(r: f64, g: f64, b: f64) {
 }
 #[no_mangle]
 pub extern "C" fn aurora_r3d_begin() {
+    // THE FRAME ARENA IS FRAMED HERE, and until this line nothing framed it.
+    //
+    // Strings - concatenation, int and float formatting - come from an arena
+    // called `#frame`, and `frame_reset` was called by Aurora's own tests and by
+    // nothing else. A game that formats one HUD string per frame therefore grew
+    // for the whole session: measured in poly-souls at about 320 bytes a frame,
+    // which is 69 MB an hour, against a project whose stated bar is "playable
+    // for hours".
+    //
+    // At `r3d_begin` rather than at `r3d_present`: the start of a frame is the
+    // point at which everything from the previous one is genuinely finished,
+    // whereas presenting still needs the text this frame drew.
+    aurora_frame_reset();
     aurora_window::imm_r3d_begin();
 }
 #[allow(clippy::too_many_arguments)]
@@ -4632,6 +4662,29 @@ pub extern "C" fn aurora_f32_blob(len: i64) -> i64 {
     let ptr = v.as_mut_ptr() as i64;
     std::mem::forget(v);
     ptr
+}
+
+/// Give a `f32_blob` back.
+///
+/// `f32_blob` leaks on purpose - persistent sim state for a non-networked actor
+/// lives for the whole program - but it was the only resource in the table with
+/// no way to release it, beside `image_free`, `json_free` and `r3d_free_model`.
+/// A game that allocates one per entity rather than one at startup had an
+/// unbounded leak and no way to stop it.
+///
+/// `len` is the length the matching `f32_blob` was given: `vec![0.0f32; n]`
+/// allocates capacity exactly `n`, so the layout is reconstructed exactly.
+///
+/// # Safety
+/// `ptr` must be a pointer returned by `f32_blob` and not yet freed, and `len`
+/// must be the length it was allocated with.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_f32_blob_free(ptr: i64, len: i64) {
+    if ptr == 0 || len < 0 {
+        return;
+    }
+    let n = len as usize;
+    drop(unsafe { Vec::from_raw_parts(ptr as *mut f32, n, n) });
 }
 
 // Transcendental math builtins. Cranelift has no native instruction for these,

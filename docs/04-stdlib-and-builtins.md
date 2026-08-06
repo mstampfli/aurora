@@ -863,6 +863,19 @@ hands a `net_sim` step (the pointer is passed as integer bits).
 |---|---|---|
 | `f32_load(ptr, i) -> f64` | read the `i`-th `f32` at `ptr` | widened to `f64` |
 | `f32_store(ptr, i, v)` | write `v` as the `i`-th `f32` at `ptr` | narrowed to `f32` |
+| `f32_blob(len) -> i64` | allocate a zeroed blob of `len` floats | see below |
+| `f32_blob_free(ptr, len)` | give one back | `len` must match the allocation |
+
+`f32_blob` is how a game gives a non-networked actor - a bot - its own persistent
+sim state, so the SAME `sim_step` that moves players can move it too. That state
+lives for the whole program, so a blob allocated at startup is never freed and
+that is correct.
+
+`f32_blob_free` exists for the other case. A game that allocates one per entity
+rather than one at startup had an unbounded leak and no way to stop it: this was
+the only resource in the table with no release, beside `image_free`, `json_free`
+and `r3d_free_model`. `len` must be the length the matching `f32_blob` was given,
+because that is what fixes the layout being released.
 
 ## 3D positional audio
 

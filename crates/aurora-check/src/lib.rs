@@ -3,7 +3,11 @@
 //! 1. **Duplicate definitions** — two items sharing a name in one namespace.
 //! 2. **Intra-query aliasing** — a single `query<...>` that borrows the same
 //!    component both mutably and (mutably or immutably) again.
-//! 3. **ECS scheduler soundness** (grammar spec §6.2) — within a stage, two
+//! 3. **Escaping closures** — a closure that captures may not outlive the frame
+//!    its captured environment lives on. That environment has the lifetime of the
+//!    call that built it, so a returned or stored capturing closure reads a dead
+//!    stack frame; measured returning `889140` for a captured `12345`.
+//! 4. **ECS scheduler soundness** (grammar spec §6.2) — within a stage, two
 //!    systems whose access sets conflict must be explicitly ordered, otherwise
 //!    their parallel execution would race. This is the data-race-freedom
 //!    theorem, enforced at compile time.
@@ -16,6 +20,7 @@
 //! **Never.** Never needs inference. Anything that needs a type belongs in `aurora-typeck`.
 
 mod ecs;
+mod escape;
 mod moves;
 mod regions;
 mod resolve;
@@ -33,5 +38,6 @@ pub fn check(module: &Module) -> Vec<Diagnostic> {
     ecs::check_queries_and_schedule(module, &mut diags);
     moves::check_moves(module, &mut diags);
     regions::check_regions(module, &mut diags);
+    escape::check_escapes(module, &mut diags);
     diags
 }
