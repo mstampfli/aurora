@@ -145,6 +145,21 @@ from under it. Two systems that attach the same component are ordered exactly as
 two that take `&mut` of it. (`spawn` is not a write - it mints an id no other
 system can be holding.)
 
+An entity id carries a **generation**: `(generation << 32) | index`. A slot is
+recycled after `despawn`, and the generation is bumped, so a handle held across a
+despawn no longer names the entity that took the slot - it names nothing, and
+saying so is the point. Using a stale handle is LOUD: reading, attaching or
+detaching a component on one panics rather than answering about whichever entity
+now occupies that index.
+
+At the end of the generation counter the slot is **retired** instead of recycled,
+so detection is exact rather than merely astronomically likely. The cost is one
+leaked slot per four billion reuses of it.
+
+`entity_alive(e) -> i64` is the escape hatch, and it is deliberately a question
+you have to ask: code that holds a handle across a despawn is doing something it
+should say out loud.
+
 `world_clear()` despawns every entity and drops all component storage - what a
 level transition needs, and what a test suite needs between cases. Entity ids
 keep counting up rather than restarting, so an id held from before the clear

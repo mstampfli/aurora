@@ -799,6 +799,14 @@ impl<'a> Interp<'a> {
                     _ => Err(Signal::Error("attach expects an entity first".into())),
                 }
             }
+            "entity_alive" => match argv.into_iter().next() {
+                Some(Value::Entity(id)) => Ok(Value::Int(if self.world.entities.contains(&id) {
+                    1
+                } else {
+                    0
+                })),
+                _ => Err(Signal::Error("entity_alive expects an entity".into())),
+            },
             "despawn" => match argv.into_iter().next() {
                 Some(Value::Entity(id)) => {
                     self.world.despawn(id);

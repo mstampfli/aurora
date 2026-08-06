@@ -292,9 +292,12 @@ macro_rules! for_each_builtin {
         [internal, drop_component,                aurora_drop_component,                 [I64, I64],                                      void, shared]
         [internal, get_component,                 aurora_get_component,                  [I64, I64],                                      Ptr, shared]
         [internal, query_begin,                   aurora_query_begin,                    [Arr, Arr],                                      I64, shared]
+        [internal, query_entities,                   aurora_query_entities,                    [],                                      I64, shared]
+        [internal, query_col,                      aurora_query_col,                       [I64],                                      I64, shared]
         [internal, query_entity,                  aurora_query_entity,                   [I64],                                           I64, shared]
         [internal, query_end,                     aurora_query_end,                      [],                                              void, shared]
         [special,  entity_count,                  aurora_entity_count,                   [],                                              I64, shared]
+        [special,  entity_alive,                   aurora_entity_alive,                    [I64],                                              I64, shared]
         [special,  world_clear,                   aurora_world_clear,                    [],                                              void, shared]
 
         // Audio + windowing builtins.

@@ -73,9 +73,9 @@ pub(crate) fn check_escapes(module: &Module, diags: &mut Vec<Diagnostic>) {
             ),
             _ => continue,
         };
+        let _ = &params;
         let mut w = Walk {
             exclude: &exclude,
-            outer: params,
             tainted: HashSet::new(),
             diags,
         };
@@ -96,7 +96,6 @@ fn param_names(params: &[aurora_ast::Param]) -> Vec<String> {
 
 struct Walk<'a> {
     exclude: &'a HashSet<String>,
-    outer: Vec<String>,
     /// Locals bound directly to a capturing closure.
     tainted: HashSet<String>,
     diags: &'a mut Vec<Diagnostic>,

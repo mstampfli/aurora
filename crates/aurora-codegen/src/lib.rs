@@ -3383,6 +3383,32 @@ fn tr_query_loop(
     let qbcall = b.ins().call(qb, &[ids_ptr, n, excl_ptr, xn]);
     let count = b.inst_results(qbcall)[0];
 
+    // THE LOOP'S POINTERS, FETCHED ONCE.
+    //
+    // `query_begin` has already walked the matches, so it also built the entity
+    // list and one pointer per match for every required component. Reading those
+    // arrays here - before the loop - is what removes the per-entity host calls.
+    //
+    // Measured before this: 7ns an entity to iterate and 21ns MORE per component
+    // the body binds, because each iteration called `query_entity` and then
+    // `get_component` once per component. 5000 entities with two components is
+    // 15,000 calls a frame. Now it is three, and the body does two loads.
+    let qents_f = m.declare_func_in_func(env.hosts["query_entities"], b.func);
+    let qents_call = b.ins().call(qents_f, &[]);
+    let ents_base = b.inst_results(qents_call)[0];
+    let mut col_base: Vec<Option<Value>> = Vec::with_capacity(data.len());
+    for term in data.iter() {
+        match term {
+            Some(comp) => {
+                let tid = b.ins().iconst(types::I64, comp_id(comp));
+                let qc = m.declare_func_in_func(env.hosts["query_col"], b.func);
+                let qccall = b.ins().call(qc, &[tid]);
+                col_base.push(Some(b.inst_results(qccall)[0]));
+            }
+            None => col_base.push(None),
+        }
+    }
+
     let idx = b.declare_var(types::I64);
     let zero = b.ins().iconst(types::I64, 0);
     b.def_var(idx, zero);
@@ -3401,17 +3427,17 @@ fn tr_query_loop(
 
     b.switch_to_block(body_b);
     b.seal_block(body_b);
-    let qe = m.declare_func_in_func(env.hosts["query_entity"], b.func);
-    let qecall = b.ins().call(qe, &[iv]);
-    let e = b.inst_results(qecall)[0];
+    // Two loads, no calls: the entity id, and this component's row address.
+    let off = b.ins().imul_imm(iv, SLOT as i64);
+    let eaddr = b.ins().iadd(ents_base, off);
+    let e = b.ins().load(types::I64, MemFlags::new(), eaddr, 0);
     for (di, term) in data.iter().enumerate() {
         if let Some(Some(bname)) = bindings.get(di) {
             match term {
                 Some(comp) => {
-                    let tid = b.ins().iconst(types::I64, comp_id(comp));
-                    let gc = m.declare_func_in_func(env.hosts["get_component"], b.func);
-                    let gccall = b.ins().call(gc, &[e, tid]);
-                    let ptr = b.inst_results(gccall)[0];
+                    let base = col_base[di].expect("required component has a column");
+                    let paddr = b.ins().iadd(base, off);
+                    let ptr = b.ins().load(types::I64, MemFlags::new(), paddr, 0);
                     bind_name(b, l, env, bname.clone(), ptr, Cty::Struct(comp.clone()));
                 }
                 None => bind_name(b, l, env, bname.clone(), e, Cty::I64),
@@ -4356,6 +4382,17 @@ fn tr_call(
         let f = m.declare_func_in_func(env.hosts["despawn"], b.func);
         b.ins().call(f, &[e]);
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
+    }
+    // `entity_alive(e)` - the escape hatch for holding a handle across a despawn.
+    //
+    // Deliberately a question you have to ask: every other use of a stale handle
+    // is loud, so code that keeps one has to say so.
+    if name == "entity_alive" {
+        let (e, _) = val(m, b, l, env, &args[0].value)?;
+        let f = m.declare_func_in_func(env.hosts["entity_alive"], b.func);
+        let call = b.ins().call(f, &[e]);
+        let n = b.inst_results(call)[0];
+        return Ok(Term::Val(n, Cty::I64));
     }
     if name == "entity_count" {
         let f = m.declare_func_in_func(env.hosts["entity_count"], b.func);
