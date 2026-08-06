@@ -174,7 +174,7 @@ At the end of the generation counter the slot is **retired** instead of recycled
 so detection is exact rather than merely astronomically likely. The cost is one
 leaked slot per four billion reuses of it.
 
-`entity_alive(e) -> i64` is the escape hatch, and it is deliberately a question
+`entity_alive(e) -> bool` is the escape hatch, and it is deliberately a question
 you have to ask: code that holds a handle across a despawn is doing something it
 should say out loud.
 
@@ -407,7 +407,7 @@ remaining debt is dropped, because chasing all of it makes the next frame longer
 still and the program never catches up. Losing simulated time after a stall is
 visible and survivable; locking up is not.
 
-Parsing: `is_i64(s) -> 1|0` / `parse_i64(s, fallback) -> i64`, and `is_f64` /
+Parsing: `is_i64(s) -> bool` / `parse_i64(s, fallback) -> i64`, and `is_f64` /
 `parse_f64(s, fallback) -> f64`. The fallback is an ARGUMENT rather than a built-in
 zero, so the guess is written at the call site where a reader can see what
 "unparseable" was taken to mean - a `parse` that folds bad input into 0 makes a

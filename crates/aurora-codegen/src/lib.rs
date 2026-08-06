@@ -4800,7 +4800,11 @@ fn tr_call(
         let (pp, pl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["str_starts_with"], b.func);
         let call = b.ins().call(f, &[sp, sl, pp, pl]);
-        return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
+        // `Cty::Bool`, because the table says `Bool`. It said `I64` here, so
+        // `print(starts_with(..))` wrote `1` where `print(is_i64(..))` - the
+        // same declared type, reached through the table-driven path - wrote
+        // `true`. The bits are identical, which is why nothing caught it.
+        return Ok(Term::Val(b.inst_results(call)[0], Cty::Bool));
     }
     if name == "substr" {
         let (sp, sl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
@@ -5208,7 +5212,10 @@ fn tr_call(
         let f = m.declare_func_in_func(env.hosts["entity_alive"], b.func);
         let call = b.ins().call(f, &[e]);
         let n = b.inst_results(call)[0];
-        return Ok(Term::Val(n, Cty::I64));
+        // `Cty::Bool`, from the table's row. See the note on `starts_with`:
+        // spelling a type here that the table already states is how one
+        // declared `Bool` came to print in two vocabularies.
+        return Ok(Term::Val(n, Cty::Bool));
     }
     if name == "entity_count" {
         let f = m.declare_func_in_func(env.hosts["entity_count"], b.func);
