@@ -350,7 +350,7 @@ QueryExpr ::= "query" "<" QTerm ~ "," ">" [ "where" Expr ]
 QTerm     ::= "&" Path             // read component
             | "&mut" Path          // write component
             | "Entity"             // the entity id
-            | "?" "&"  Path        // optional component (Option<&T>)
+            | "?" "&"  Path        // parsed, REFUSED by check - see below
             | "?" "&mut" Path
             | "!" Path             // filter: NOT having component
             | "+" Path             // filter: must have (no data binding)
@@ -359,6 +359,15 @@ A `query<...>` is iterable (yields tuples in declaration order, minus filter-onl
 terms). The set of `Path`s with `&mut` is the system's **write set**; with `&` the
 **read set**. These drive scheduling (§6.2) and are checked for self-conflict
 (a single query may not contain both `&mut T` and `&T`/`&mut T` for the same `T`).
+That self-conflict rule is a property of the query, so it is checked wherever one
+is written, not only inside a system.
+
+An optional term parses and is then refused with `E0316`. It bound a component the
+entity may not carry, and the language has no way to ask whether it is there:
+there is no `Option`, no `match` and no narrowing, so the binding would be a
+pointer that is null exactly when the program most needs to know. Write the two
+cases as two queries - one with `&T`, one with `!T` - which says the same thing
+and is checkable today.
 
 ### 5.5 Patterns
 ```

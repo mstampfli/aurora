@@ -24,7 +24,94 @@ struct SysInfo {
     access: Access,
 }
 
+/// Every query in the module, exactly once, wherever it is written.
+///
+/// The per-query rules below are properties of a query, not of concurrency: a
+/// single query taking `&mut T` and `&T` of the same component hands its body two
+/// pointers to one row with one of them mutable, and that is as true in a plain
+/// `fn` as in a system. They used to be reached only through
+/// `reachable_access(module, &sys.body)`, so a query outside a system was
+/// analysed by nothing at all - and one inside a helper that two systems both
+/// call was analysed twice and reported twice.
+fn check_every_query(module: &Module, diags: &mut Vec<Diagnostic>) {
+    fn bodies<'a>(items: &'a [aurora_ast::Item], out: &mut Vec<&'a aurora_ast::Block>) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(f) => out.extend(f.body.as_ref()),
+                ItemKind::System(s) => out.push(&s.body),
+                ItemKind::Comptime(b) => out.push(b),
+                ItemKind::Impl(i) => {
+                    for it in &i.items {
+                        let aurora_ast::AssocItem::Fn(f) = it else {
+                            continue;
+                        };
+                        out.extend(f.body.as_ref());
+                    }
+                }
+                ItemKind::Trait(t) => {
+                    for it in &t.items {
+                        let aurora_ast::AssocItem::Fn(f) = it else {
+                            continue;
+                        };
+                        out.extend(f.body.as_ref());
+                    }
+                }
+                // A nested module's items are items.
+                ItemKind::Mod(_, Some(inner)) => bodies(inner, out),
+                _ => {}
+            }
+        }
+    }
+    let mut blocks = Vec::new();
+    bodies(&module.items, &mut blocks);
+    for b in blocks {
+        for q in crate::walk::queries_in_block(b) {
+            check_query_aliasing(q, diags);
+            check_no_optional_terms(q, diags);
+        }
+    }
+}
+
+/// `?&T` compiles to a load from a null column base.
+///
+/// `query_begin` builds one column per REQUIRED component; codegen emits a load
+/// for every bound term, optional ones included; and `query_col` answers 0 for a
+/// component the query did not require. The loop then dereferences a small
+/// absolute address - measured, a plain SIGSEGV from source that typechecks, and
+/// merely BINDING the term is enough because the load happens before any use.
+///
+/// Refused rather than compiled, because the language has nowhere to go with it
+/// yet: typeck already calls the binding's type `Option`, and there is no
+/// `Option`, no `match`, and no narrowing anywhere in the AST - so a
+/// null-when-absent binding with no presence test would just move the crash from
+/// the load to the first field access.
+///
+/// The two-query form says the same thing and is checkable today, which is why
+/// the error names it.
+fn check_no_optional_terms(q: &QueryExpr, diags: &mut Vec<Diagnostic>) {
+    for term in &q.terms {
+        let (QTerm::OptRead(p) | QTerm::OptWrite(p)) = term else {
+            continue;
+        };
+        let name = comp_name(p).unwrap_or_else(|| "T".into());
+        diags.push(
+            Diagnostic::error(format!("`?{name}` is not implemented"))
+                .with_code("E0316")
+                .primary(p.span, "optional component term")
+                .note(
+                    "an optional term binds a component the entity may not carry, and the \
+                     language has no way to ask whether it is there",
+                )
+                .note(format!(
+                    "write the two cases as two queries instead: one with `&{name}` and one \
+                     with `!{name}`"
+                )),
+        );
+    }
+}
+
 pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagnostic>) {
+    check_every_query(module, diags);
     let mut systems = Vec::new();
 
     for item in &module.items {
@@ -40,9 +127,10 @@ pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagno
         let (queries, attaches) = aurora_ast::reachable_access(module, &sys.body);
 
         // Intra-query aliasing + access-set union.
+        // Aliasing is checked once per query by `check_every_query`, not here:
+        // a helper two systems both call would otherwise be reported twice.
         let mut access = Access::default();
         for q in &queries {
-            check_query_aliasing(q, diags);
             accumulate(q, &mut access);
         }
         // AND STRUCTURAL ACCESS, which no query declares.

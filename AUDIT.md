@@ -111,17 +111,38 @@ See 15.
 
 ## OPEN - correctness
 
-### 5. Resource handles are not generational
-Only ENTITIES are. Free an image, allocate another, and the old handle silently
-names the new one. Same for physics bodies, models, audio. This is the most
-dangerous handle failure - it addresses the wrong LIVE object - and it is unfixed
-everywhere except entities.
+### 5. Resource handles are not generational - MOSTLY WRONG AS WRITTEN
+The claim was "only ENTITIES are generational; free an image, allocate another,
+and the old handle silently names the new one - same for physics bodies, models,
+audio". Read the tables instead of the note and most of that is not true:
 
-Decided: extract ONE generational slot map ((index, generation), retire at
-wraparound, alive, loud on stale) and point the entity world and every resource
-table at it. Not entities-for-everything: the ECS has no destructor hooks, so
-`despawn(image)` would leak the texture, and `world_clear` frees no GPU or
-physics resources today, which is correct for a level transition.
+```
+resource     generational  typed key         has a free
+entity            yes      -                    yes
+json              yes      SlotMap<JNode>       yes
+phys2d body       yes      Body2                yes
+phys3d body       yes      Body3                yes
+model             yes      ItemId               yes
+image             NO       raw i64              yes
+sound             NO       raw i64              none
+f32_blob      raw POINTER  raw i64              yes
+```
+
+`aurora_slot::SlotMap` already exists and already does (index, generation) with a
+typed key; five of the eight use it. What is actually left:
+
+- **`f32_blob` is a raw pointer with a deallocator**, so it is the one genuine
+  dangling-handle defect on the list. That is 8, and it is the sharp one.
+- **image** never REUSES a slot - `image_open` always pushes - so a stale image
+  handle cannot name a different live image. It reads a 0x0 tombstone and answers
+  `-1`, silently, where an entity would abort with a diagnostic. Wrong in the
+  loud-versus-silent way, not in the wrong-object way.
+- **sound** has no deallocator at all, so nothing can go stale; it leaks instead.
+
+The remaining work is therefore SMALLER and different in kind from what this item
+said: give `f32_blob` a real generational key, make a stale image handle loud
+rather than `-1`, and give sounds a deallocator. Not "point everything at one new
+slot map" - that map exists and is already used.
 
 ### 6. Handles are untyped `i64`
 Measured:
@@ -135,6 +156,11 @@ body handle + 1000 = 4294968296             // arithmetic on a handle
 the boss that had no collider for the life of the process. Generations say "this
 slot is current"; they never say "this is the right kind of thing". Needs
 distinct types with no arithmetic and no int cast.
+
+This one stands. The Rust side already has typed keys (`Body2`, `Body3`,
+`ItemId`, `Key<JNode>`); the SURFACE LANGUAGE flattens every one of them to `i64`
+the moment it crosses the ABI, which is where the confusion becomes possible. The
+type has to exist in Aurora, not only in the host.
 
 ### 8. `f32_load` / `f32_store` on a freed blob
 A hazard **introduced by fixing 2**: while nothing could be freed, nothing could
@@ -304,7 +330,7 @@ row being created or removed - though its own comment claimed it was. A query
 cache keyed on that counter would have served stale match sets. Attach and detach
 bump it now, and a plain component WRITE still does not, because it moves no row.
 
-### 24. `?&T` in a compiled query dereferences null - OPEN
+### 24. `?&T` in a compiled query dereferences null - FIXED
 `query_begin` builds a column per REQUIRED component; codegen emits a load for
 every bound term including optional ones, and `query_col` answers 0 for a
 component the query did not require. The loop then loads from a small absolute
@@ -316,9 +342,20 @@ for (a, b) in query<&A, ?&B> { ... }    ->  SIGSEGV
 
 The interpreter binds unit when the component is absent and runs it correctly, so
 this is the third place the two backends disagree and only the interpreter was
-right - after `!T` and `attach`. Needs optional columns (null per match where the
-entity lacks it) AND a way to ask in the language, because a null-when-absent
-binding with no presence test just moves the crash.
+right - after `!T` and `attach`.
+
+REFUSED at check time with `E0316`, and that is the answer rather than a holding
+position. Building optional columns would stop the load from faulting and move
+the crash to the first field access, because there is nowhere for the program to
+go: typeck already calls the binding's type `Option`, and the AST has no
+`Option`, no `match` and no narrowing to give it one. The error names the form
+that says the same thing and is checkable today - one query with `&T`, one with
+`!T` - which is also the shape the purist-ECS spec prescribes, since branching
+inside a system on what an entity happens to carry is the thing that spec bans.
+
+If optionals do arrive, they arrive with 13 (exhaustive `match`), and then this
+error is what points at them. Nothing in the tree used `?&T`: one parser test,
+which parses without checking.
 
 ### 25. `#frame e` is documented as allocating and does not - OPEN
 Found because interning left `frame_alloc` and `Arena::alloc` dead: after 7, the
@@ -341,7 +378,7 @@ The dead-code warnings are deliberately left standing until this is decided: the
 are the marker, and `#[allow(dead_code)]` would delete the evidence rather than
 the problem.
 
-### 26. Query checks run only inside systems - OPEN
+### 26. Query checks run only inside systems - FIXED
 `check_queries_and_schedule` walks `module.items`, skips everything that is not a
 `System`, and only then reaches `check_query_aliasing`. A query written in a
 plain `fn` is analysed by nothing.
@@ -351,7 +388,12 @@ the same component, because that hands the body two pointers to one row with one
 of them mutable - is not a statement about concurrency. It is true wherever the
 query is written. So is the `?&T` refusal in 24, which needs the same walk.
 
-One module-wide query walk, both checks hanging off it.
+One module-wide query walk, both checks hanging off it. It also fixes a smaller
+thing in the same place: a query inside a helper that two systems both call was
+walked once per system, so its one error was reported twice.
+
+Proven by mutation: without the module-wide walk, 5 of the 6 tests fail; with the
+old per-system call restored alongside it, only the duplicate-report one does.
 
 ## The gate rule this class needs
 
