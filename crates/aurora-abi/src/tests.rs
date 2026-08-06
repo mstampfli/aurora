@@ -885,6 +885,70 @@ fn the_audit_status_table_is_one_numbered_table() {
     );
 }
 
+/// A finding written into AUDIT.md must carry a NUMBER, or say it is not a defect.
+///
+/// `the_audit_status_table_is_one_numbered_table` guards the table's shape -
+/// strays, duplicates, gaps, and `### N.` headings with no row. Every one of
+/// those questions is about entries that ALREADY HAVE A NUMBER. It cannot see a
+/// finding that never got one, and NINE had accumulated as plain `## Heading`
+/// sections: the entry-point `check` inconsistency, the predicate types, the
+/// `Bool` printed two ways, the unchecked `where` filter, the ungreppable
+/// builtin-table consumer, and four more.
+///
+/// The file opens by calling the table authoritative. A finding that is not in
+/// it is therefore invisible to the one place that is supposed to say where
+/// everything stands - which is the same defect the audit keeps recording about
+/// the code: a check whose blind spot is exactly where the problem sits.
+///
+/// So an `## ` heading must be one of three things, and nothing else:
+///   * a structural section - `FIXED`, `IN FLIGHT`, `OPEN ...`
+///   * explicitly `NOT A DEFECT` - a process note or a worklist
+///   * about an item that HAS a number, which it names
+#[test]
+fn every_audit_finding_is_numbered_or_says_it_is_not_a_defect() {
+    const AUDIT: &str = include_str!("../../../AUDIT.md");
+    let rows: Vec<usize> = AUDIT
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("| ")
+                .and_then(|r| r.split('|').next())
+                .map(str::trim)
+                .and_then(|n| n.parse::<usize>().ok())
+        })
+        .collect();
+    assert!(rows.len() > 40, "the status table stopped parsing");
+
+    let structural = ["FIXED", "IN FLIGHT", "OPEN", "NOT A DEFECT"];
+    let mut unnumbered = Vec::new();
+    for line in AUDIT.lines() {
+        let Some(h) = line.strip_prefix("## ") else {
+            continue;
+        };
+        if structural.iter().any(|s| h.starts_with(s)) {
+            continue;
+        }
+        // Naming an item that exists is enough: `Item 1 REOPENED`, `AUDIT 6 ...`,
+        // and the group headings like `(39-48)` are all about numbered entries.
+        let names_an_item = h
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse::<usize>().ok())
+            .any(|n| rows.contains(&n));
+        if !names_an_item {
+            unnumbered.push(h.to_string());
+        }
+    }
+    assert!(
+        unnumbered.is_empty(),
+        "AUDIT.md has finding(s) with no number:\n  {}\n\
+         The table at the top is what this file calls authoritative, so a finding \
+         outside it is one nothing tracks. Give it the next free number, a row, \
+         and a `### N.` heading - or, if it is a process note or a worklist rather \
+         than a defect, start the heading with `NOT A DEFECT`.",
+        unnumbered.join("\n  ")
+    );
+}
+
 /// The libm calls are exactly these ten, and the SHAPE identifies them.
 ///
 /// `aurora-codegen` used to carry this list by hand to decide which builtins are

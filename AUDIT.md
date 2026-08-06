@@ -79,8 +79,15 @@ build on a duplicate, a gap, or a row outside the table.
 | 56 | input was not routed to a worker: `input_binding` answered -1 and `input_down` answered 0 | FIXED |
 | 57 | the interpreter's query loop had no liveness concept and wrote `&mut` bindings back after the body | FIXED |
 | 58 | the query `where` filter is parsed, resolved and honoured by the interpreter, and codegen never reads it | FIXED |
+| 59 | `aurorac check` answers differently depending on which file is the entry point | OPEN |
+| 60 | six predicates were declared `I64` and are booleans wearing an integer | FIXED |
+| 61 | one declared `Bool` printed in two vocabularies | FIXED |
+| 62 | a query's `where` clause was typechecked by NOTHING | FIXED |
+| 63 | the builtin table has a consumer no grep can find | OPEN |
+| 64 | a call-site dispatch keyed on the RETURN TYPE made rows in the table unfindable | FIXED |
+| 65 | a non-unit tail expression in a unit `fn` aliases an f64 into an i64 return slot | OPEN |
 
-## `check` answers differently depending on which file is the entry point
+### 59. `check` answers differently depending on which file is the entry point
 
 `aurorac check` on the whole poly-souls program is clean - 1277 items, no errors.
 `aurorac check` on `game/src/bodies.aur` ALONE reports:
@@ -108,7 +115,7 @@ Found while eliminating suspects for a movement regression, not by looking for
 it. Not yet diagnosed: whether the flattener is folding imports into the root's
 namespace, or the duplicate-type check is running before module qualification.
 
-## Five predicates are declared `I64` and are booleans wearing an integer
+### 60. Six predicates were declared `I64` and are booleans wearing an integer - FIXED
 
 `file_exists`, `write_file`, `json_write`, `r3d_capture` and `audio_capture_save`
 all return success/failure and all declare `I64`. Their documentation has to
@@ -127,7 +134,7 @@ Found while fixing the two hand-written codegen arms that contradicted their
 `Bool` rows - the same question asked one level up: not "does codegen agree with
 the table", but "does the table agree with itself".
 
-## One declared `Bool` prints in two vocabularies
+### 61. One declared `Bool` printed in two vocabularies - FIXED
 
 Found by the VERIFIER of backends. Reproduced here on the shipped binary, which
 prints `1true` for this:
@@ -179,7 +186,7 @@ be wrong again. The result type must be derived from the ABI row at the single
 point where a special's `Term` is finalised, and `CASES` must gain a
 bool-returning builtin so the harness can go red.
 
-## A `where` clause is typechecked by NOTHING - introduced this run
+### 62. A `where` clause was typechecked by NOTHING - FIXED
 
 Found by the VERIFIER of ecs-semantics, not its author, and it is a rule 16
 violation: `check` must compile what `run` compiles.
@@ -243,7 +250,7 @@ Repro on the board as a verifier offering:
 Separately, the verifier noted `target/release/aurorac` is older than every source
 change, so no end-to-end number may be taken from it until it is rebuilt.
 
-## The builtin table has a consumer no grep can find
+### 63. The builtin table has a consumer no grep can find
 
 Rule 11 says `aurora-abi` is the single source of truth and that there must never be
 a second list of builtin names beside it. There is something subtler: a consumer that
@@ -276,7 +283,69 @@ That is not a reason to prefer the smaller design. The standing directive on thi
 repo is that effort and blast radius never shape the decision, so the answer is the
 migration, done in one commit with the examples. The coordinator owns it.
 
-## Two agents were killed by a suspend, and what that costs
+### 64. A dispatch keyed on the RETURN TYPE made rows in the table unfindable - FIXED
+
+Six predicates were re-declared `Bool` (item 60), and two of them immediately
+became unfindable:
+
+```text
+cannot find function `file_exists` (not a user fn, local binding, or builtin)
+```
+
+for a name that is a row in the table rule 11 exists to make the only place a
+builtin is defined. The shared one-string-argument arm in `tr_call` was guarded
+on `row.params == [Str] && row.ret == Some(Ty::I64)`, so a row that changed its
+declared return type fell out of every arm and reached the user-function
+fallback.
+
+The comment directly above that guard describes the same defect in its earlier
+form: two hand-written lists of builtin names, and a builtin absent from both
+was a row the compiler answered "cannot find function" for. A guard keyed on the
+return type is that list again, written as a type test rather than an array of
+strings, and it fails the same way - silently, for whichever rows fall outside
+it.
+
+Fixed in `22382a8`: the guard takes `Some(I64 | Bool)` and returns
+`abi_cty(row.ret)`, so the lowering follows the row. `F64` is deliberately not
+swept in, because the no-argument fallback beside it produces an i64 zero.
+
+Guarded by `crates/aurora-codegen/tests/every_row_resolves.rs`, which calls all
+514 non-inline rows correctly and asserts each one RESOLVES. It was shown RED
+naming `file_exists`, `audio_capture_save` and `r3d_capture` before it was
+trusted. Note what it had to ask: an unfindable name does NOT return `Err` -
+codegen STUBS the function, returns Ok, and records why in `Jit::failures()`.
+The obvious version of that test, checking the error, stayed green while
+`examples_lower` failed on the same tree.
+
+### 65. A non-unit tail expression in a unit `fn` aliases an f64 into an i64 slot
+
+```text
+fn main() {
+    sin(0.0)
+}
+```
+
+The call is the block's value, so an `f64` lands in `main`'s unit return slot.
+Under `release-test` cranelift's own assertion catches it -
+
+```text
+Aliasing v0 to v4 would change its type i64 to f64
+```
+
+- and `[profile.release]` does NOT set `debug-assertions`, so the SHIPPED
+`aurorac` compiles the same program without a word. Measured across the builtin
+table: 119 rows reproduce it, every one of them an `f64` return.
+
+Two candidate fixes, and they are not exclusive. Typeck should reject a non-unit
+tail expression in a function that returns nothing, which is where the program
+is still legible; and codegen should refuse to alias values of different types
+rather than emit IR it believes is ill-typed. Neither is done.
+
+Found while building the item 64 guard, from its false positives - the sweep put
+its generated call last in `main` and 119 rows "failed" until the call was bound
+and a statement put after it.
+
+## NOT A DEFECT - process: two agents were killed by a suspend, and what that costs
 
 `fix:docs-and-stdlib` and `verify:typeck` both died with "API Error: Connection
 closed mid-response" at the same instant, when the machine was suspended. Neither
@@ -307,7 +376,7 @@ value entirely at large magnitudes - `fmodp(-1e30, 7.0)` answered 0.0 where the
 remainder is 2.0, because `a - floor(a/m)*m` is catastrophic cancellation once
 `a/m` passes 2^53. In range and wrong is harder to see than visibly out of range.
 
-## Blocked on an atomic multi-crate edit - the coordinator owns these
+## NOT A DEFECT - worklist: blocked on an atomic multi-crate edit, the coordinator owns these
 
 Three fixes are known, shaped and NOT done, and none of them is blocked on
 difficulty. Each needs one edit landed across files owned by different agents at
@@ -1549,7 +1618,7 @@ walked once per system, so its one error was reported twice.
 Proven by mutation: without the module-wide walk, 5 of the 6 tests fail; with the
 old per-system call restored alongside it, only the duplicate-report one does.
 
-## A note on how this file nearly lost three of its own entries
+## NOT A DEFECT - note: how this file nearly lost three of its own entries
 
 Items 1's laundering hole, the walker audit and 27 were written, and then
 destroyed by `git checkout -- AUDIT.md` run to clean up a one-line test edit in
@@ -1561,7 +1630,7 @@ taken minutes earlier, recovered out of `git fsck --lost-found` after the ref
 itself was deleted. Both halves of the rule earned their place: back it up BEFORE
 you revert, and never trust a command that prints nothing.
 
-## The gate rule this class needs
+## NOT A DEFECT - note: the gate rule this class needs
 
 A loop whose body is a single per-item builtin call is a batch form that has not
 been written. Greppable, and it turns "we should batch that" into a property.
