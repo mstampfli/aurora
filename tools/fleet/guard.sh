@@ -120,63 +120,58 @@ case "${1:-check}" in
     ;;
 
   lost)
-    # "Was anything LOST" is a different question from "was this locked", and until
-    # now only the second had an answer. An unlocked edit reports a RISK; this
-    # reports whether the risk landed. A whole-file rewrite that drops another
-    # agent's work leaves exactly the same one-line warning as a harmless one, so
-    # somebody had to diff it by hand against a snapshot - which means in practice
-    # nobody would.
+    # "Was anything LOST" is a different question from "was this locked", and only
+    # the second had an answer: an unlocked edit reports a RISK, never whether the
+    # risk landed. So a harmless refactor and a clobber produced the same warning.
     #
-    # A line is only evidence of loss if it is gone from the TREE, not merely from
-    # this file: refactors move code, and rewrites extend a line rather than delete
-    # it. Both look like deletions to diff and neither is a loss.
+    # THIS COMPARES NAMES, NOT TEXT, and that is the whole design. Three textual
+    # versions of this check were wrong in three different ways: exact lines flagged
+    # a line that was merely EXTENDED; whitespace-stripped runs still flagged one
+    # rustfmt had reflowed AND given a trailing comma. Formatting rewrites text
+    # constantly and means nothing, so no textual measure can separate reformatting
+    # from deletion. Declared names survive every reformatting there is, and a lost
+    # `#[test] fn` or `pub fn` is exactly the loss worth alarming about - it is also
+    # the "green suite because the tests were deleted" failure this repo already
+    # names in its own rules.
     p="${2:?a path}"
     [ -f "$p" ] || { echo "no such file: $p"; exit 1; }
     mt=$(stat -c%Y "$p")
     ref=$(git for-each-ref --format='%(refname)' refs/fleet/snap 2>/dev/null \
           | awk -F/ -v t="$mt" '{split($4,a,"-"); if (a[1]+0 <= t) print}' \
           | sort -t- -k1 -n | tail -1)
-    # `<=`, not `<`: snapshots are taken on every acquire, so in a busy fleet one
-    # lands in the SAME SECOND as the edit constantly. Requiring strictly-older
-    # found no snapshot and reported "nothing to compare" - a clean bill of health
-    # on precisely the fast-moving case the check exists for. Caught by the test
-    # that was meant to prove the detector works, which is what tests are for.
+    # `<=`, not `<`: acquires snapshot constantly, so one lands in the SAME SECOND
+    # as the edit routinely, and strictly-older found nothing to compare - a clean
+    # bill of health on exactly the fast-moving case this exists for.
     if [ -z "$ref" ]; then
       ref=$(git for-each-ref --format='%(refname)' refs/fleet/snap 2>/dev/null | sort -t- -k1 -n | tail -1)
       [ -n "$ref" ] || { echo "no snapshots at all - nothing to compare"; exit 1; }
       echo "(no snapshot predates $p; using the newest available)"
     fi
-    tmp=$(mktemp)
-    git show "$ref:$p" > "$tmp" 2>/dev/null || { echo "$p not in $ref"; rm -f "$tmp"; exit 1; }
+    git show "$ref:$p" > /dev/null 2>&1 || { echo "$p not in $ref"; exit 1; }
     echo "comparing $p against $ref"
-    gone=0
-    while IFS= read -r line; do
-      t=${line#< }
-      # Braces, blanks and short fragments say nothing about loss either way.
-      [ ${#t} -lt 24 ] && continue
-      grep -rqF -- "$t" crates/ 2>/dev/null && continue
-      # STILL NOT ENOUGH. A line that was EXTENDED reads as deleted to diff
-      # ("...AnimPlayer};" -> "...AnimPlayer, JointMask};"), and so does one the
-      # file's own owner deliberately refactored away. Both are normal and neither
-      # is a loss - flagging them buries the real thing, which is the failure mode
-      # this whole file already had once.
-      #
-      # The clobber is specifically: another agent CREATED a line during this run,
-      # it was never committed, and a whole-file rewrite from a stale read dropped
-      # it. Such a line is absent from HEAD by definition. A line that IS in HEAD is
-      # committed history being edited, which is the owner's business.
-      git show "HEAD:$p" 2>/dev/null | grep -qF -- "$t" && continue
-      echo "  VANISHED (created during this run, now nowhere): $t"
-      gone=$((gone+1))
-    done < <(diff "$tmp" "$p" 2>/dev/null | grep '^< ')
-    rm -f "$tmp"
-    if [ "$gone" = 0 ]; then
-      echo "NOTHING LOST - every substantial line removed from $p still exists in crates/"
-    else
-      echo "$gone line(s) existed before this write and are now nowhere in crates/."
-      echo "recover with:  git show $ref:$p"
-      exit 2
-    fi
+    python3 - "$ref" "$p" <<'PY'
+import re, subprocess, sys, pathlib
+ref, path = sys.argv[1], sys.argv[2]
+DECL = re.compile(r"\b(?:fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+([A-Za-z_][A-Za-z0-9_]*)")
+names = lambda t: set(DECL.findall(t))
+old = names(subprocess.run(["git","show",f"{ref}:{path}"],capture_output=True,text=True).stdout)
+cur = names(pathlib.Path(path).read_text(errors="ignore"))
+missing = old - cur
+if missing:
+    # Moved to another file is a refactor, not a loss.
+    tree = "".join(f.read_text(errors="ignore") for f in pathlib.Path("crates").rglob("*.rs"))
+    elsewhere = names(tree)
+    missing = {n for n in missing if n not in elsewhere}
+gone = sorted(missing)
+for n in gone:
+    print(f"  VANISHED: `{n}` was declared here and is now declared nowhere in crates/")
+if not gone:
+    print(f"NOTHING LOST - every item declared in {path} still exists in crates/")
+    sys.exit(0)
+print(f"{len(gone)} declaration(s) existed before this write and are now nowhere.")
+print(f"recover with:  git show {ref}:{path}")
+sys.exit(2)
+PY
     ;;
 
   list)
