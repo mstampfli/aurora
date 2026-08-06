@@ -80,6 +80,34 @@ build on a duplicate, a gap, or a row outside the table.
 | 57 | the interpreter's query loop had no liveness concept and wrote `&mut` bindings back after the body | FIXED |
 | 58 | the query `where` filter is parsed, resolved and honoured by the interpreter, and codegen never reads it | FIXED |
 
+## `check` answers differently depending on which file is the entry point
+
+`aurorac check` on the whole poly-souls program is clean - 1277 items, no errors.
+`aurorac check` on `game/src/bodies.aur` ALONE reports:
+
+```
+error[E0200]: duplicate type `Body`
+      --> game/src/bodies.aur:16573:8
+  173 | component Body {
+      |           ---- first defined here
+```
+
+There are genuinely two `Body` components - `sim.aur`'s (the player's, carrying
+`owed_x`/`owed_z`) and `bodies.aur`'s (a creature's, carrying `who`/`handle`) -
+and they coexist correctly when the program is rooted at `main.aur`. Rooted at
+`bodies.aur` they collide.
+
+So the module that a check STARTS from changes whether two module-scoped types
+are the same type. That is the shape rule 16 exists to forbid: `check` must
+compile what `run` compiles, and by extension the same source must mean the same
+thing however it is reached. Seven of poly-souls' modules fail standalone this
+way, which also means a per-module check cannot be used as a fast pre-flight -
+its failures are indistinguishable from real ones.
+
+Found while eliminating suspects for a movement regression, not by looking for
+it. Not yet diagnosed: whether the flattener is folding imports into the root's
+namespace, or the duplicate-type check is running before module qualification.
+
 ## One declared `Bool` prints in two vocabularies
 
 Found by the VERIFIER of backends. Reproduced here on the shipped binary, which
