@@ -8,7 +8,8 @@
 
 use std::collections::HashSet;
 
-use crate::{Block, Expr, ExprKind, Pat, PatKind, Stmt};
+use crate::visit::{walk_expr, Visitor};
+use crate::{Expr, ExprKind, MatchArm, Param, Pat, PatKind, Stmt};
 
 /// The binding names a pattern introduces, in order; `None` for a position that
 /// binds nothing.
@@ -29,15 +30,14 @@ pub fn pattern_names(pat: &Pat) -> Vec<Option<String>> {
 /// Every name `body` reads that is neither a parameter, a locally bound name,
 /// nor in `exclude` (the module's own function and constant names).
 pub fn closure_captures(body: &Expr, params: &[String], exclude: &HashSet<String>) -> Vec<String> {
-    let mut refs = Vec::new();
-    let mut bound = HashSet::new();
-    refs_and_binds(body, &mut refs, &mut bound);
+    let mut rb = RefsAndBinds::default();
+    rb.visit_expr(body);
     let pset: HashSet<&str> = params.iter().map(|s| s.as_str()).collect();
     let mut caps = Vec::new();
-    for r in refs {
+    for r in rb.refs {
         if !pset.contains(r.as_str())
             && !exclude.contains(&r)
-            && !bound.contains(&r)
+            && !rb.bound.contains(&r)
             && !caps.contains(&r)
         {
             caps.push(r);
@@ -46,93 +46,112 @@ pub fn closure_captures(body: &Expr, params: &[String], exclude: &HashSet<String
     caps
 }
 
-fn refs_and_binds_block(block: &Block, refs: &mut Vec<String>, bound: &mut HashSet<String>) {
-    for stmt in &block.stmts {
-        match stmt {
-            Stmt::Let(le) => {
-                if let Some(e) = &le.init {
-                    refs_and_binds(e, refs, bound);
-                }
-                for n in pattern_names(&le.pat).into_iter().flatten() {
-                    bound.insert(n);
-                }
-            }
-            Stmt::Defer(e) | Stmt::Expr(e) => refs_and_binds(e, refs, bound),
-        }
-    }
-    if let Some(t) = &block.tail {
-        refs_and_binds(t, refs, bound);
+/// Every single-segment name the body READS, and every name it BINDS.
+///
+/// It recurses through [`crate::visit::walk_expr`], so it reaches every form the
+/// AST has and every form the AST will ever grow. Hand-rolled, it named 23 of 40
+/// `ExprKind` variants and ended in `_ => {}`, so a variable referenced only
+/// through an `arena` block, a `#region`, `[x; N]`, a range, a nested closure, a
+/// query filter or a match guard was neither reported as a capture NOR placed in
+/// the environment - and since both consumers read this one answer, they agreed
+/// with each other while being wrong together. Measured: `|| arena t { s }`
+/// checked clean and then failed at codegen with "unknown variable `secret` in
+/// JIT" - accepted by the front end, uncompilable by the back.
+///
+/// `bound` is deliberately FLAT rather than scoped: a name bound anywhere in the
+/// body is not a capture. That over-approximates (a shadowed outer name is missed)
+/// in the safe direction for the environment layout, and it is what lets the
+/// `where` filter of `for p in query<&P> where p.v > 1` read the loop's own
+/// binding without it looking like a capture.
+#[derive(Default)]
+struct RefsAndBinds {
+    refs: Vec<String>,
+    bound: HashSet<String>,
+}
+
+impl RefsAndBinds {
+    fn bind_pat(&mut self, pat: &Pat) {
+        collect_bindings(pat, &mut self.bound);
     }
 }
 
-fn refs_and_binds(e: &Expr, refs: &mut Vec<String>, bound: &mut HashSet<String>) {
-    match &e.kind {
-        ExprKind::Path(p) if p.is_single() => refs.push(p.segments[0].ident.name.clone()),
-        ExprKind::Paren(x) | ExprKind::Unary(_, x) | ExprKind::Cast(x, _) | ExprKind::Try(x) => {
-            refs_and_binds(x, refs, bound)
-        }
-        ExprKind::Binary(_, a, c) | ExprKind::Assign(_, a, c) => {
-            refs_and_binds(a, refs, bound);
-            refs_and_binds(c, refs, bound);
-        }
-        ExprKind::Pipe { value, func } => {
-            refs_and_binds(value, refs, bound);
-            refs_and_binds(func, refs, bound);
-        }
-        ExprKind::Call { callee, args, .. } => {
-            refs_and_binds(callee, refs, bound);
-            for a in args {
-                refs_and_binds(&a.value, refs, bound);
+/// EVERY name a pattern binds, however deeply nested.
+///
+/// Not [`pattern_names`], which answers a different question (one slot per
+/// top-level position, `None` where nothing is bound) and cannot see through
+/// `Some(x)` or `P { v }`. Using it here meant a `match` arm's own binding was
+/// reported as a capture of the enclosing frame, and codegen then looked for a
+/// variable that does not exist.
+fn collect_bindings(pat: &Pat, out: &mut HashSet<String>) {
+    match &pat.kind {
+        PatKind::Binding { name, sub } => {
+            out.insert(name.name.clone());
+            if let Some(s) = sub {
+                collect_bindings(s, out);
             }
         }
-        ExprKind::Index { base, index } => {
-            refs_and_binds(base, refs, bound);
-            refs_and_binds(index, refs, bound);
+        PatKind::TupleStruct { elems, .. } => {
+            for e in elems {
+                collect_bindings(e, out);
+            }
         }
-        ExprKind::Field { base, .. } => refs_and_binds(base, refs, bound),
-        ExprKind::Struct { fields, base, .. } => {
+        PatKind::Struct { fields, .. } => {
             for f in fields {
-                if let Some(v) = &f.value {
-                    refs_and_binds(v, refs, bound);
+                match &f.pat {
+                    Some(p) => collect_bindings(p, out),
+                    // shorthand `P { v }` binds `v`
+                    None => {
+                        out.insert(f.name.name.clone());
+                    }
                 }
             }
-            if let Some(bse) = base {
-                refs_and_binds(bse, refs, bound);
+        }
+        PatKind::Tuple(ps) => {
+            for p in ps {
+                collect_bindings(p, out);
             }
         }
-        ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
-            for x in xs {
-                refs_and_binds(x, refs, bound);
+        PatKind::Wild | PatKind::Rest | PatKind::Error | PatKind::Path(_) | PatKind::Lit(_) => {}
+    }
+}
+
+impl<'ast> Visitor<'ast> for RefsAndBinds {
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        match &e.kind {
+            ExprKind::Path(p) if p.is_single() => {
+                self.refs.push(p.segments[0].ident.name.clone());
             }
-        }
-        ExprKind::If(ifx) => {
-            refs_and_binds(&ifx.cond, refs, bound);
-            refs_and_binds_block(&ifx.then_branch, refs, bound);
-            if let Some(el) = &ifx.else_branch {
-                refs_and_binds(el, refs, bound);
+            ExprKind::For { pat, .. } => self.bind_pat(pat),
+            // A NESTED closure's parameters are bound names inside it. Without
+            // this, walking into the inner body (which the old walker never did,
+            // so an outer local used only there was silently not captured) would
+            // report the inner parameters as captures of the outer closure.
+            ExprKind::Closure { params, .. } => {
+                for p in params {
+                    if let Param::Normal { name, .. } = p {
+                        self.bound.insert(name.name.clone());
+                    }
+                }
             }
+            _ => {}
         }
-        ExprKind::Match { scrutinee, arms } => {
-            refs_and_binds(scrutinee, refs, bound);
-            for arm in arms {
-                refs_and_binds(&arm.body, refs, bound);
+        walk_expr(self, e);
+    }
+
+    fn visit_stmt(&mut self, s: &'ast Stmt) {
+        if let Stmt::Let(le) = s {
+            // The initialiser is evaluated BEFORE the binding exists.
+            if let Some(e) = &le.init {
+                self.visit_expr(e);
             }
+            self.bind_pat(&le.pat);
+            return;
         }
-        ExprKind::For { pat, iter, body } => {
-            refs_and_binds(iter, refs, bound);
-            for n in pattern_names(pat).into_iter().flatten() {
-                bound.insert(n);
-            }
-            refs_and_binds_block(body, refs, bound);
-        }
-        ExprKind::While { cond, body } => {
-            refs_and_binds(cond, refs, bound);
-            refs_and_binds_block(body, refs, bound);
-        }
-        ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => {
-            refs_and_binds_block(b, refs, bound)
-        }
-        ExprKind::Return(Some(x)) | ExprKind::Break(Some(x)) => refs_and_binds(x, refs, bound),
-        _ => {}
+        crate::visit::walk_stmt(self, s);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast MatchArm) {
+        self.bind_pat(&arm.pat);
+        crate::visit::walk_arm(self, arm);
     }
 }

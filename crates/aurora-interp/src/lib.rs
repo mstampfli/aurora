@@ -29,6 +29,14 @@ pub use value::{Payload, Value};
 struct World {
     next_id: u64,
     entities: Vec<u64>,
+    /// Membership of `entities`, so `alive` is a lookup rather than a scan.
+    ///
+    /// Two representations of one fact, maintained by the three methods below
+    /// and by nothing else - the same trade the native store makes with `owner`
+    /// and `row_of`. `entities` keeps spawn order, which is what makes a query's
+    /// match set deterministic; this answers "is it there" without walking it,
+    /// which a query loop now asks once per iteration.
+    live: HashSet<u64>,
     /// component name -> (entity id -> component value).
     comps: HashMap<String, HashMap<u64, Value>>,
 }
@@ -38,6 +46,7 @@ impl World {
         let id = self.next_id;
         self.next_id += 1;
         self.entities.push(id);
+        self.live.insert(id);
         for c in components {
             if let Value::Struct(name, _) = &c {
                 self.comps.entry(name.clone()).or_default().insert(id, c);
@@ -62,9 +71,28 @@ impl World {
 
     fn despawn(&mut self, id: u64) {
         self.entities.retain(|&e| e != id);
+        self.live.remove(&id);
         for table in self.comps.values_mut() {
             table.remove(&id);
         }
+    }
+
+    /// Despawn everything, leaving an empty world.
+    ///
+    /// Ids keep counting up, matching the compiled runtime: an id held from
+    /// before the clear must name nothing rather than name whatever entity later
+    /// takes its number.
+    fn clear(&mut self) {
+        self.entities.clear();
+        self.live.clear();
+        self.comps.clear();
+    }
+
+    /// Is this id still naming an entity? The one place that answers it, so
+    /// `entity_alive` and a running query loop cannot come to different
+    /// conclusions.
+    fn alive(&self, id: u64) -> bool {
+        self.live.contains(&id)
     }
 
     fn has(&self, comp: &str, id: u64) -> bool {
@@ -81,6 +109,20 @@ impl World {
             .or_default()
             .insert(id, value);
     }
+}
+
+/// One `&mut T` binding of an open query loop, and the row it stands for.
+///
+/// Identified by SCOPE DEPTH as well as name: `for p in query<&mut Pos>` whose
+/// body opens a block with its own `let p` must not have that inner `p` written
+/// into the world. The depth is the scope the loop itself pushed, so a shadowing
+/// binding lives in a different one and never matches.
+struct CompAlias {
+    /// Index into `Interp::scopes` of the scope the loop pushed.
+    scope: usize,
+    name: String,
+    comp: String,
+    id: u64,
 }
 
 /// Control-flow signals that unwind expression evaluation.
@@ -127,12 +169,36 @@ struct Interp<'a> {
     systems: Vec<&'a SystemDecl>,
     /// Enum name -> set of its variant names (for constructing/matching).
     enums: HashMap<String, HashSet<String>>,
+    /// Struct/component name -> its declared field DEFAULTS, in declaration
+    /// order. A default is the reason typeck does not raise E0302 for the field
+    /// being absent from a literal, so a backend that does not evaluate it turns
+    /// `hp: i64 = 100` into "no field `hp`" (here) or a silent zero (natively).
+    struct_defaults: HashMap<String, Vec<(String, &'a Expr)>>,
+    /// Enum name -> its variants IN DECLARATION ORDER. `?` needs the order:
+    /// variant 0 is the success variant, which is the same rule the compiled
+    /// backend's `tr_try` applies (tag 0 is `Ok`/`Some`).
+    enum_order: HashMap<String, Vec<String>>,
     /// (type name, method name) -> method, from `impl` blocks.
     methods: HashMap<(String, String), &'a FnDecl>,
     consts: Vec<(&'a str, &'a Expr)>,
     globals: HashMap<String, Value>,
     scopes: Vec<HashMap<String, Value>>,
     world: World,
+    /// The `&mut` component bindings of every query loop currently RUNNING.
+    ///
+    /// A compiled `&mut T` binding IS the component's storage - the loop is
+    /// handed the row's address - so a write through it is visible immediately,
+    /// to the rest of the body, to a nested query over the same component, and
+    /// to anything that reads the component back. The interpreter binds a COPY,
+    /// so this records which copy aliases which row and `assign` writes through.
+    ///
+    /// It replaced a write-back after the body, which was wrong three ways: it
+    /// re-created components on an entity the body had despawned, an outer
+    /// loop's write-back clobbered a nested loop's writes, and a read of the
+    /// component inside the body saw the old value. The interpreter is a live
+    /// backend through `aurora-net`'s client-side prediction, so each of those
+    /// was a way for the prediction and the server to disagree.
+    aliases: Vec<CompAlias>,
     /// Software framebuffer for the builtin graphics commands.
     gfx: Option<aurora_gfx::Framebuffer>,
     pub output: String,
@@ -143,6 +209,8 @@ impl<'a> Interp<'a> {
         let mut fns = HashMap::new();
         let mut systems = Vec::new();
         let mut enums = HashMap::new();
+        let mut enum_order: HashMap<String, Vec<String>> = HashMap::new();
+        let mut struct_defaults: HashMap<String, Vec<(String, &'a Expr)>> = HashMap::new();
         let mut methods = HashMap::new();
         let mut consts = Vec::new();
         for item in &module.items {
@@ -151,9 +219,22 @@ impl<'a> Interp<'a> {
                     fns.insert(f.name.name.clone(), f);
                 }
                 ItemKind::System(s) => systems.push(s),
+                ItemKind::Struct(st) | ItemKind::Component(st) => {
+                    if let aurora_ast::StructBody::Named(fs) = &st.body {
+                        let defs: Vec<(String, &'a Expr)> = fs
+                            .iter()
+                            .filter_map(|f| f.default.as_ref().map(|d| (f.name.name.clone(), d)))
+                            .collect();
+                        if !defs.is_empty() {
+                            struct_defaults.insert(st.name.name.clone(), defs);
+                        }
+                    }
+                }
                 ItemKind::Enum(e) => {
-                    let variants = e.variants.iter().map(|v| v.name.name.clone()).collect();
-                    enums.insert(e.name.name.clone(), variants);
+                    let ordered: Vec<String> =
+                        e.variants.iter().map(|v| v.name.name.clone()).collect();
+                    enums.insert(e.name.name.clone(), ordered.iter().cloned().collect());
+                    enum_order.insert(e.name.name.clone(), ordered);
                 }
                 ItemKind::Impl(i) => {
                     if let TypeKind::Path(p) = &i.self_ty.kind {
@@ -175,11 +256,14 @@ impl<'a> Interp<'a> {
             fns,
             systems,
             enums,
+            enum_order,
+            struct_defaults,
             methods,
             consts,
             globals: HashMap::new(),
             scopes: Vec::new(),
             world: World::default(),
+            aliases: Vec::new(),
             gfx: None,
             output: String::new(),
         }
@@ -197,6 +281,30 @@ impl<'a> Interp<'a> {
     }
 
     // --- function calls ------------------------------------------------------
+
+    /// Run `f` in a fresh call frame: the callee's own scope stack, and none of
+    /// the caller's open component aliases.
+    ///
+    /// ONE place, because the two have to move together. A fresh stack restarts
+    /// scope depths at zero, so a caller's `&mut` query binding at depth 3 and a
+    /// callee's local at depth 3 are indistinguishable by depth alone - a swap
+    /// that moved only the scopes would write the callee's local into the
+    /// caller's component row, under its name. A callee cannot legitimately
+    /// write through one anyway: an aggregate is a VALUE, so a component handed
+    /// to a function is a copy, and the function's own query loops push their
+    /// own aliases.
+    ///
+    /// Four call paths swap a frame - a function, a method, a closure and a
+    /// system - and each doing it by hand is four chances to forget the half
+    /// that was added last.
+    fn in_frame<R>(&mut self, frame: HashMap<String, Value>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![frame]);
+        let saved_aliases = std::mem::take(&mut self.aliases);
+        let r = f(self);
+        self.scopes = saved_scopes;
+        self.aliases = saved_aliases;
+        r
+    }
 
     fn call_named(&mut self, name: &str, args: Vec<Value>) -> EvalResult {
         let f = *self
@@ -218,9 +326,7 @@ impl<'a> Interp<'a> {
         }
 
         // Functions don't close over caller locals; swap in a fresh stack.
-        let saved = std::mem::replace(&mut self.scopes, vec![frame]);
-        let result = self.eval_block(body);
-        self.scopes = saved;
+        let result = self.in_frame(frame, |me| me.eval_block(body));
 
         match result {
             Ok(v) => Ok(v),
@@ -240,6 +346,20 @@ impl<'a> Interp<'a> {
     }
 
     fn bind(&mut self, name: &str, v: Value) {
+        // A NAME REBOUND IS NO LONGER THE ROW'S ALIAS.
+        //
+        // The body of a query loop gets no scope of its own, so `let a = ..`
+        // inside `for a in query<&mut A>` replaces the binding rather than
+        // shadowing it in a nested scope - and the local it now names has
+        // nothing to do with the component. Writing through it would put an
+        // unrelated value into the world. Dropped here, in the one place a name
+        // is bound, rather than at each of the places a `let` can appear.
+        //
+        // The loop itself binds and THEN records the alias, so its own binding
+        // is unaffected.
+        let depth = self.scopes.len() - 1;
+        self.aliases
+            .retain(|a| !(a.scope == depth && a.name == name));
         self.scopes.last_mut().unwrap().insert(name.to_string(), v);
     }
 
@@ -267,6 +387,25 @@ impl<'a> Interp<'a> {
     }
 
     fn eval_block_inner(&mut self, block: &Block) -> EvalResult {
+        // `defer <expr>` runs when the SCOPE exits, LIFO, on every path out -
+        // including a `return`, a `break` and an error. This used to evaluate it
+        // where it was WRITTEN, which is what a plain expression statement does
+        // and is the one thing `defer` is defined not to be.
+        let mut defers: Vec<&Expr> = Vec::new();
+        let mut result = self.eval_stmts(block, &mut defers);
+        for e in defers.iter().rev() {
+            if let Err(sig) = self.eval(e) {
+                // A failing cleanup replaces a successful result and never
+                // masks a failure that was already on its way out.
+                if result.is_ok() {
+                    result = Err(sig);
+                }
+            }
+        }
+        result
+    }
+
+    fn eval_stmts<'b>(&mut self, block: &'b Block, defers: &mut Vec<&'b Expr>) -> EvalResult {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let(l) => {
@@ -276,7 +415,8 @@ impl<'a> Interp<'a> {
                     };
                     self.bind_pat(&l.pat, v)?;
                 }
-                Stmt::Defer(e) | Stmt::Expr(e) => {
+                Stmt::Defer(e) => defers.push(e),
+                Stmt::Expr(e) => {
                     self.eval(e)?;
                 }
             }
@@ -514,6 +654,61 @@ impl<'a> Interp<'a> {
                 }
                 Ok(Value::Unit)
             }
+            // `x as T`. Matches the compiled backend exactly: a float-to-int
+            // cast SATURATES (Cranelift's `fcvt_to_sint_sat`) rather than
+            // wrapping or trapping, and every integer width is the same i64
+            // because neither backend honours narrower ones yet.
+            ExprKind::Cast(inner, ty) => {
+                let v = self.eval(inner)?;
+                let target = type_name_of(&ty.kind);
+                Ok(match (target.as_str(), v) {
+                    ("f64" | "f32", v) => Value::Float(cast_to_f64(&v)?),
+                    ("bool", v) => Value::Bool(cast_to_i64(&v)? != 0),
+                    ("char", v) => Value::Char(
+                        u32::try_from(cast_to_i64(&v)?)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or('\u{fffd}'),
+                    ),
+                    ("str" | "String", v) => Value::Str(v.to_string()),
+                    (_, v) => Value::Int(cast_to_i64(&v)? as i128),
+                })
+            }
+            // `e?`: the success payload, or an early return of the whole value.
+            // Variant index 0 is the success variant, which is the rule the
+            // compiled backend's `tr_try` applies to the same enums.
+            ExprKind::Try(inner) => {
+                let v = self.eval(inner)?;
+                let Value::Enum {
+                    enm,
+                    variant,
+                    payload,
+                } = v
+                else {
+                    return Err(Signal::Error(format!(
+                        "`?` applies only to enum (Result/Option) values, got {}",
+                        v.type_name()
+                    )));
+                };
+                let ok = self
+                    .enum_order
+                    .get(&enm)
+                    .and_then(|vs| vs.first())
+                    .map(|first| first == &variant)
+                    .ok_or_else(|| Signal::Error(format!("`?` on unknown enum `{enm}`")))?;
+                if !ok {
+                    return Err(Signal::Return(Value::Enum {
+                        enm,
+                        variant,
+                        payload,
+                    }));
+                }
+                Ok(match payload {
+                    Payload::Tuple(mut items) if !items.is_empty() => items.remove(0),
+                    Payload::Struct(map) => map.into_values().next().unwrap_or(Value::Unit),
+                    _ => Value::Unit,
+                })
+            }
             other => Err(Signal::Error(format!(
                 "unsupported expression: {}",
                 describe(other)
@@ -634,9 +829,32 @@ impl<'a> Interp<'a> {
             .collect();
 
         let filter = q.filter.clone();
+        let alias_base = self.aliases.len();
 
         for id in matches {
+            // AN ENTITY THAT HAS STOPPED QUALIFYING SINCE THE LOOP OPENED IS
+            // SKIPPED, exactly as the compiled loop's liveness byte makes it
+            // skip.
+            //
+            // The match set is fixed when the loop opens - that is what makes
+            // spawning during iteration harmless - but LOSING qualification is
+            // not symmetric. Without this the body's own `despawn(e)` left the
+            // loop still visiting the corpse, and the write-back below then
+            // re-created its components: an entity that had been killed came
+            // back with one component and no others.
+            //
+            // Three ways to stop qualifying, and all three are checked here
+            // because all three are checked natively: the entity is gone, it
+            // has lost a required component, or it has GAINED an excluded one.
+            if !self.world.alive(id)
+                || !required.iter().all(|c| self.world.has(c, id))
+                || excluded.iter().any(|c| self.world.has(c, id))
+            {
+                continue;
+            }
+
             self.scopes.push(HashMap::new());
+            let depth = self.scopes.len() - 1;
             // Bind each data term to its pattern position.
             for (i, term) in data.iter().enumerate() {
                 let value = match &term.comp {
@@ -645,6 +863,18 @@ impl<'a> Interp<'a> {
                 };
                 if let Some(Some(name)) = bindings.get(i) {
                     self.bind(name, value);
+                    // A `&mut T` binding stands for the row itself, so every
+                    // assignment through it goes into the world as it happens.
+                    if term.write {
+                        if let Some(c) = &term.comp {
+                            self.aliases.push(CompAlias {
+                                scope: depth,
+                                name: name.clone(),
+                                comp: c.clone(),
+                                id,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -654,6 +884,7 @@ impl<'a> Interp<'a> {
                     Ok(v) => v.truthy().unwrap_or(true),
                     Err(e) => {
                         self.scopes.pop();
+                        self.aliases.truncate(alias_base);
                         return Err(e);
                     }
                 },
@@ -665,18 +896,9 @@ impl<'a> Interp<'a> {
                 flow = self.eval_block_inner(body);
             }
 
-            // Write back mutated components (only for `&mut` terms with a name).
-            for (i, term) in data.iter().enumerate() {
-                if !term.write {
-                    continue;
-                }
-                if let (Some(c), Some(Some(name))) = (&term.comp, bindings.get(i)) {
-                    if let Some(v) = self.lookup(name) {
-                        self.world.set(c, id, v);
-                    }
-                }
-            }
             self.scopes.pop();
+            // This iteration's aliases die with the scope that held them.
+            self.aliases.truncate(alias_base);
 
             match flow {
                 Ok(_) => {}
@@ -779,11 +1001,14 @@ impl<'a> Interp<'a> {
                 }
                 Ok(Value::Unit)
             }
-            "assert" => match argv.first() {
+            "assert" | "debug_assert" => match argv.first() {
                 Some(Value::Bool(true)) => Ok(Value::Unit),
                 Some(Value::Bool(false)) => Err(Signal::Error("assertion failed".into())),
                 _ => Err(Signal::Error("assert expects a bool".into())),
             },
+            // This backend is a tool, not a build: it has no cranelift flags to
+            // set and no overflow trapping, so it answers what it actually is.
+            "is_debug" => Ok(Value::Bool(false)),
             // ECS builtins. `spawn`/`despawn` are ordinary call syntax in the
             // surface language (not keywords), so they're dispatched here.
             "spawn" => Ok(Value::Entity(self.world.spawn(argv))),
@@ -800,11 +1025,7 @@ impl<'a> Interp<'a> {
                 }
             }
             "entity_alive" => match argv.into_iter().next() {
-                Some(Value::Entity(id)) => Ok(Value::Int(if self.world.entities.contains(&id) {
-                    1
-                } else {
-                    0
-                })),
+                Some(Value::Entity(id)) => Ok(Value::Int(if self.world.alive(id) { 1 } else { 0 })),
                 _ => Err(Signal::Error("entity_alive expects an entity".into())),
             },
             "despawn" => match argv.into_iter().next() {
@@ -919,8 +1140,9 @@ impl<'a> Interp<'a> {
             // round-half-to-even, matching the native backend's `nearest`.
             "round" => Ok(Value::Float(f64_arg(&argv, 0).round_ties_even())),
             "pow" => Ok(Value::Float(f64_arg(&argv, 0).powf(f64_arg(&argv, 1)))),
+            // Same i64 truncation as `-x`: `abs(i64::MIN)` is i64::MIN.
             "abs" => Ok(match argv.first() {
-                Some(Value::Int(n)) => Value::Int(n.abs()),
+                Some(Value::Int(n)) => Value::Int((*n as i64).wrapping_abs() as i128),
                 v => Value::Float(v.map(|v| as_f64(v).abs()).unwrap_or(0.0)),
             }),
             "min" | "max" => {
@@ -935,10 +1157,18 @@ impl<'a> Interp<'a> {
                     }
                 })
             }
-            "clamp" => {
-                let (v, lo, hi) = (f64_arg(&argv, 0), f64_arg(&argv, 1), f64_arg(&argv, 2));
-                Ok(Value::Float(v.clamp(lo, hi)))
-            }
+            // Integral in, integral out - the same rule `min`/`max` follow two
+            // arms above. This one asked `f64_arg` for all three and always
+            // answered a float, so `clamp(9,0,5)` was 5.0 here and 5 natively.
+            "clamp" => Ok(match (argv.first(), argv.get(1), argv.get(2)) {
+                (Some(Value::Int(v)), Some(Value::Int(lo)), Some(Value::Int(hi))) => {
+                    Value::Int(*v.max(lo).min(hi))
+                }
+                _ => {
+                    let (v, lo, hi) = (f64_arg(&argv, 0), f64_arg(&argv, 1), f64_arg(&argv, 2));
+                    Value::Float(v.clamp(lo, hi))
+                }
+            }),
             // Integer bitwise ops (the native backend has these; the bundled
             // stdlib `rgb`/`red`/... call them, so the interpreter needs them too).
             "band" | "bor" | "bxor" | "shl" | "shr" => {
@@ -957,18 +1187,19 @@ impl<'a> Interp<'a> {
             "str" => Ok(Value::Str(
                 argv.first().map(|v| v.to_string()).unwrap_or_default(),
             )),
+            // BYTES, not chars. The two backends disagreed (`len("héllo")` was 6
+            // natively and 5 here) and the doc row said neither; bytes is what
+            // the compiled backend, `json_len` and `char_at`/`substr` all already
+            // mean, so it is the one that makes the rest consistent. Now stated
+            // in docs/04-stdlib-and-builtins.md.
             "len" => Ok(Value::Int(match argv.first() {
                 Some(Value::Array(v)) | Some(Value::Tuple(v)) => v.len() as i128,
-                Some(Value::Str(s)) => s.chars().count() as i128,
+                Some(Value::Str(s)) => s.len() as i128,
                 _ => 0,
             })),
             "entity_count" => Ok(Value::Int(self.world.entities.len() as i128)),
-            // Ids keep counting up, matching the compiled runtime: an id held
-            // from before the clear must name nothing rather than name whatever
-            // entity later takes its number.
             "world_clear" => {
-                self.world.entities.clear();
-                self.world.comps.clear();
+                self.world.clear();
                 Ok(Value::Unit)
             }
             _ => {
@@ -1000,9 +1231,7 @@ impl<'a> Interp<'a> {
                 frame.insert(name.name.clone(), ai.next().unwrap_or(Value::Unit));
             }
         }
-        let saved = std::mem::replace(&mut self.scopes, vec![frame]);
-        let result = self.eval_block(body);
-        self.scopes = saved;
+        let result = self.in_frame(frame, |me| me.eval_block(body));
         match result {
             Ok(v) | Err(Signal::Return(v)) => Ok(v),
             Err(other) => Err(other),
@@ -1021,9 +1250,7 @@ impl<'a> Interp<'a> {
         for (p, v) in params.iter().zip(argv) {
             frame.insert(p.clone(), v);
         }
-        let saved = std::mem::replace(&mut self.scopes, vec![frame]);
-        let result = self.eval(&body);
-        self.scopes = saved;
+        let result = self.in_frame(frame, |me| me.eval(&body));
         match result {
             Ok(v) | Err(Signal::Return(v)) => Ok(v),
             Err(other) => Err(other),
@@ -1037,9 +1264,7 @@ impl<'a> Interp<'a> {
         for p in &sys.params {
             frame.insert(p.name.name.clone(), Value::Unit);
         }
-        let saved = std::mem::replace(&mut self.scopes, vec![frame]);
-        let result = self.eval_block(&sys.body);
-        self.scopes = saved;
+        let result = self.in_frame(frame, |me| me.eval_block(&sys.body));
         match result {
             Ok(_) | Err(Signal::Return(_)) => Ok(()),
             Err(other) => Err(other),
@@ -1072,6 +1297,16 @@ impl<'a> Interp<'a> {
                     .ok_or_else(|| Signal::Error(format!("unknown name `{}`", f.name.name)))?,
             };
             map.insert(f.name.name.clone(), v);
+        }
+        // Declared defaults fill whatever is still missing - after the literal's
+        // own fields and after `..base`, because both are more specific than a
+        // default written on the declaration.
+        let defaults = self.struct_defaults.get(&name).cloned().unwrap_or_default();
+        for (fname, dexpr) in defaults {
+            if let std::collections::btree_map::Entry::Vacant(slot) = map.entry(fname) {
+                let v = self.eval(dexpr)?;
+                slot.insert(v);
+            }
         }
         match enum_variant {
             Some((enm, variant)) => Ok(Value::Enum {
@@ -1209,7 +1444,44 @@ impl<'a> Interp<'a> {
             };
         }
         *cur = newv;
+        self.write_through(&root);
         Ok(())
+    }
+
+    /// If `root` names a `&mut T` binding of an open query loop, put the value
+    /// it now holds back into the component row it stands for.
+    ///
+    /// The compiled loop needs no such step: its binding IS the row's address.
+    /// This is what makes the two backends agree about when a write lands -
+    /// immediately, rather than after the body has finished.
+    ///
+    /// It writes only into a row that still EXISTS. A body that despawns the
+    /// entity and then assigns through the binding is writing to storage that
+    /// belongs to nobody; natively that lands in a vacated row and is never read
+    /// again, and re-creating the component here instead would resurrect part of
+    /// an entity the program deliberately killed.
+    fn write_through(&mut self, root: &str) {
+        // The scope the assignment actually landed in - `var_mut` takes the
+        // innermost binding of that name, and so must this.
+        let Some(scope) = self.scopes.iter().rposition(|s| s.contains_key(root)) else {
+            return;
+        };
+        let Some(a) = self
+            .aliases
+            .iter()
+            .rev()
+            .find(|a| a.scope == scope && a.name == root)
+        else {
+            return;
+        };
+        let (comp, id) = (a.comp.clone(), a.id);
+        if !self.world.has(&comp, id) {
+            return;
+        }
+        let Some(v) = self.scopes[scope].get(root).cloned() else {
+            return;
+        };
+        self.world.set(&comp, id, v);
     }
 
     fn place(&mut self, e: &Expr) -> Result<(String, Vec<Acc>), Signal> {
@@ -1242,7 +1514,11 @@ impl<'a> Interp<'a> {
 
     fn unary(&mut self, op: UnOp, v: Value) -> EvalResult {
         match (op, v) {
-            (UnOp::Neg, Value::Int(n)) => Ok(Value::Int(-n)),
+            // Wrap at i64, exactly as `apply_arith` does two screens below and
+            // as the native backend does. Held as i128, `-i64::MIN` was
+            // 9223372036854775808 here and -9223372036854775808 there - a value
+            // no i64 can hold, from the same source.
+            (UnOp::Neg, Value::Int(n)) => Ok(Value::Int((n as i64).wrapping_neg() as i128)),
             (UnOp::Neg, Value::Float(x)) => Ok(Value::Float(-x)),
             (UnOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
             (op, v) => Err(Signal::Error(format!(
@@ -1475,3 +1751,57 @@ fn describe(kind: &ExprKind) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+/// The name a cast's target type is written with (`i64`, `f64`, `bool`, ..).
+fn type_name_of(kind: &TypeKind) -> String {
+    match kind {
+        TypeKind::Path(p) => p
+            .segments
+            .last()
+            .map(|s| s.ident.name.clone())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// A cast source as an `i64`, with the compiled backend's saturating
+/// float-to-int rule (`fcvt_to_sint_sat`): out-of-range floats clamp to
+/// i64::MIN/MAX and NaN becomes 0, rather than wrapping or trapping.
+fn cast_to_i64(v: &Value) -> Result<i64, Signal> {
+    Ok(match v {
+        Value::Int(n) => *n as i64,
+        Value::Bool(b) => i64::from(*b),
+        Value::Char(c) => *c as u32 as i64,
+        Value::Float(x) => {
+            if x.is_nan() {
+                0
+            } else {
+                // `as` on f64 -> i64 in Rust is already saturating, which is the
+                // same rule Cranelift's `_sat` conversion follows.
+                *x as i64
+            }
+        }
+        other => {
+            return Err(Signal::Error(format!(
+                "cannot cast {} to an integer",
+                other.type_name()
+            )))
+        }
+    })
+}
+
+/// A cast source as an `f64`.
+fn cast_to_f64(v: &Value) -> Result<f64, Signal> {
+    Ok(match v {
+        Value::Float(x) => *x,
+        Value::Int(n) => *n as i64 as f64,
+        Value::Bool(b) => f64::from(u8::from(*b)),
+        Value::Char(c) => *c as u32 as f64,
+        other => {
+            return Err(Signal::Error(format!(
+                "cannot cast {} to a float",
+                other.type_name()
+            )))
+        }
+    })
+}

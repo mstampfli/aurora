@@ -36,6 +36,73 @@ fn main() -> ExitCode {
     }
 }
 
+/// How a subcommand's arguments split: the COMPILER's flags, the source path,
+/// and everything the PROGRAM gets.
+///
+/// Cargo's rule, because it is the one every user already knows: flags written
+/// BEFORE the path belong to the compiler, the first argument that is not a
+/// flag is the path, and everything after it belongs to the program.
+///
+/// What this replaces was a one-line filter -
+/// `args.get(1).filter(|a| !a.starts_with('-'))` - that treated "the first
+/// argument is a flag" as "there is no path at all". So `aurorac run --release
+/// game.aur` DISCARDED game.aur, fell back to the `entry` of whatever
+/// `aurora.toml` happened to be in the current directory, ran a DIFFERENT
+/// PROGRAM and exited 0. A compiler that silently compiles a file you did not
+/// name is the worst failure a driver has.
+struct Argv {
+    /// Flags before the path, in order. The compiler's.
+    flags: Vec<String>,
+    /// The source path, if one was written. `None` means "use the manifest".
+    path: Option<String>,
+    /// Everything after the path. The program's, verbatim.
+    rest: Vec<String>,
+}
+
+fn split_argv(args: &[String]) -> Argv {
+    let mut flags = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        // A bare `--` ends the compiler's flags: what follows is the path (or,
+        // with no path, the program's arguments).
+        if args[i] == "--" {
+            i += 1;
+            break;
+        }
+        if args[i].starts_with('-') {
+            flags.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let path = args.get(i).cloned();
+    let rest = if path.is_some() {
+        args[i + 1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    Argv { flags, path, rest }
+}
+
+/// Read `--debug` / `--release` out of the compiler's flags.
+///
+/// `aurorac run` was an UNOPTIMIZED build that nothing called a debug build and
+/// `aurorac build` an optimized one with no way to ask for the other; the
+/// profile is now something you say, and it says the same thing to the JIT and
+/// to the object path.
+fn build_opts_from(flags: &[String]) -> Result<aurora_codegen::BuildOpts, String> {
+    let mut opts = aurora_codegen::BuildOpts::release();
+    for f in flags {
+        match f.as_str() {
+            "--release" => opts.profile = aurora_codegen::Profile::Release,
+            "--debug" => opts.profile = aurora_codegen::Profile::Debug,
+            other => return Err(format!("unknown option `{other}`")),
+        }
+    }
+    Ok(opts)
+}
+
 fn run_cli() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -79,15 +146,17 @@ fn run_cli() -> ExitCode {
             }
         },
         Some("run") => {
-            // First positional arg may be the file, or omitted to use the
-            // manifest; everything after it belongs to the PROGRAM, not to us.
-            let explicit = args
-                .get(1)
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str);
-            let rest_start = if explicit.is_some() { 2 } else { 1 };
-            match resolve_entry(explicit) {
-                Ok(path) => cmd_run(&path, &args[rest_start..]),
+            let av = split_argv(&args[1..]);
+            let opts = match build_opts_from(&av.flags) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("run: {e}");
+                    eprintln!("usage: aurorac run [--debug|--release] <file> [args...]");
+                    return ExitCode::from(2);
+                }
+            };
+            match resolve_entry(av.path.as_deref()) {
+                Ok(path) => cmd_run(&path, &av.rest, &opts),
                 Err(e) => {
                     eprintln!("{e}");
                     ExitCode::from(2)
@@ -109,14 +178,11 @@ fn run_cli() -> ExitCode {
             }
         },
         Some("build") => {
-            // First positional arg may be a file, or omitted to use the manifest.
-            let explicit = args
-                .get(1)
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str);
-            let rest_start = if explicit.is_some() { 2 } else { 1 };
-            match resolve_entry(explicit) {
-                Ok(path) => cmd_build(&path, &args[rest_start..]),
+            // `-o <out>` is the compiler's, so it may be written on either side
+            // of the path; the profile flags are read the same way `run` does.
+            let av = split_argv(&args[1..]);
+            match resolve_entry(av.path.as_deref()) {
+                Ok(path) => cmd_build(&path, &av.flags, &av.rest),
                 Err(e) => {
                     eprintln!("{e}");
                     ExitCode::from(2)
@@ -192,12 +258,19 @@ fn run_cli() -> ExitCode {
             println!("  aurorac lex <file>      tokenize a source file");
             println!("  aurorac parse <file>    parse a source file to an AST");
             println!("  aurorac check <file>    parse and run static checks");
-            println!("  aurorac run <file> [args...]  check, compile `main` to native code & run");
-            println!("                          (args after the file go to the PROGRAM: sys_arg)");
+            println!(
+                "  aurorac run [--debug|--release] <file> [args...]  check, compile `main` & run"
+            );
+            println!("                          (flags BEFORE the file are the compiler's;");
+            println!("                           args AFTER it go to the PROGRAM: sys_arg)");
             println!(
                 "  aurorac native <file>   compile `main` to native code & run (no interpreter)"
             );
-            println!("  aurorac build <file> [-o <out>] compile to a standalone native executable");
+            println!(
+                "  aurorac build [--debug|--release] <file> [-o <out>]  standalone executable"
+            );
+            println!("                          --release (default): optimized, arithmetic wraps");
+            println!("                          --debug: unoptimized, verified, overflow aborts");
             println!("  aurorac jit <file> <fn> [args]  compile a fn to native code & run");
             println!("  aurorac render <out.ppm>        render a demo scene (CPU rasterizer)");
             println!("  aurorac wgsl <file>             lower @vertex/@fragment fns to WGSL");
@@ -854,6 +927,30 @@ fn cmd_new(name: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Parse and statically check exactly the program `run`/`build` compile: the
+/// user's source plus the standard prelude. Returns the checked module and the
+/// `SourceFile` its spans belong to.
+///
+/// `cmd_wgsl`, `cmd_gpu` and `cmd_jit` used to parse the source WITHOUT the
+/// prelude and without running `aurora_check`/`aurora_typeck` at all, so
+/// `aurorac gpu` would take a shader `aurorac check` had called clean straight
+/// into wgpu and panic there. One function, so a new command cannot join them.
+fn checked_program(path: &str, verb: &str) -> Option<(aurora_parser::ast::Module, SourceFile)> {
+    let src = read_program(path)?;
+    let file = SourceFile::new(path, aurora_std::with_std(&src));
+    let (module, mut diags) = aurora_parser::parse_str(&file.src);
+    diags.extend(aurora_check::check(&module));
+    diags.extend(aurora_typeck::check_types(&module));
+    if diags.iter().any(|d| d.is_error()) {
+        for d in &diags {
+            eprintln!("{}", d.render(&file));
+        }
+        eprintln!("{verb}: refusing to continue - the program does not check");
+        return None;
+    }
+    Some((module, file))
+}
+
 fn cmd_lex(path: &str) -> ExitCode {
     let src = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -883,6 +980,13 @@ fn cmd_lex(path: &str) -> ExitCode {
 }
 
 fn cmd_wgsl(path: &str) -> ExitCode {
+    // Checked WITH the prelude, like every other command; lowered from the
+    // user's own module, because the prelude's structs (`[i64; 1024]` fields,
+    // generics) are not WGSL and emitting them would produce a shader no
+    // driver accepts.
+    if checked_program(path, "wgsl").is_none() {
+        return ExitCode::FAILURE;
+    }
     let Some(src) = read_program(path) else {
         return ExitCode::FAILURE;
     };
@@ -924,6 +1028,10 @@ fn cmd_gpu(path: &str, rest: &[String]) -> ExitCode {
         }
     }
 
+    // Same rule as `wgsl`: check the whole program, lower the user's module.
+    if checked_program(path, "gpu").is_none() {
+        return ExitCode::FAILURE;
+    }
     let Some(src) = read_program(path) else {
         return ExitCode::FAILURE;
     };
@@ -1148,22 +1256,32 @@ impl Drop for LinkLock {
 /// → link it with the `aurora-runtime` host functions and an entry shim by
 /// `cargo build`ing the `aurora-exe` crate with `AURORA_OBJ` pointing at the
 /// object → copy the resulting binary to the output path.
-fn cmd_build(path: &str, rest: &[String]) -> ExitCode {
+fn cmd_build(path: &str, flags: &[String], rest: &[String]) -> ExitCode {
     use std::path::{Path, PathBuf};
 
-    // Parse `-o <out>`.
+    // The compiler's own options, from either side of the path.
     let mut out: Option<String> = None;
+    let mut opts = aurora_codegen::BuildOpts::release();
+    let all: Vec<String> = flags.iter().chain(rest.iter()).cloned().collect();
     let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
+    while i < all.len() {
+        match all[i].as_str() {
             "-o" | "--output" => {
-                if let Some(v) = rest.get(i + 1) {
+                if let Some(v) = all.get(i + 1) {
                     out = Some(v.clone());
                     i += 2;
                     continue;
                 }
-                eprintln!("usage: aurorac build <file> [-o <out>]");
+                eprintln!("usage: aurorac build [--debug|--release] <file> [-o <out>]");
                 return ExitCode::from(2);
+            }
+            "--release" => {
+                opts.profile = aurora_codegen::Profile::Release;
+                i += 1;
+            }
+            "--debug" => {
+                opts.profile = aurora_codegen::Profile::Debug;
+                i += 1;
             }
             other => {
                 eprintln!("build: unexpected argument `{other}`");
@@ -1189,7 +1307,7 @@ fn cmd_build(path: &str, rest: &[String]) -> ExitCode {
     }
 
     // Emit the native object file.
-    let (obj, failed) = match aurora_codegen::build_object(&module) {
+    let (obj, failed) = match aurora_codegen::build_object_with(&module, &opts) {
         Ok(out) => out,
         Err(e) => {
             eprintln!("build error: {e}");
@@ -1448,6 +1566,7 @@ fn cmd_watch(path: &str) -> ExitCode {
             let exe = std::env::current_exe().unwrap_or_else(|_| "aurorac".into());
             let _ = std::process::Command::new(exe)
                 .arg("run")
+                .arg("--debug")
                 .arg(path)
                 .status();
         }
@@ -1466,17 +1585,11 @@ fn cmd_jit(path: &str, rest: &[String]) -> ExitCode {
     let raw = &rest[1..];
     let is_float = raw.iter().any(|a| a.contains('.'));
 
-    let Some(src) = read_program(path) else {
+    // The prelude, and the same checks `run` does: this command COMPILES and
+    // EXECUTES a function, so it must compile the same program `check` checked.
+    let Some((module, _file)) = checked_program(path, "jit") else {
         return ExitCode::FAILURE;
     };
-    let file = SourceFile::new(path, src);
-    let (module, diags) = aurora_parser::parse_str(&file.src);
-    if diags.iter().any(|d| d.is_error()) {
-        for d in &diags {
-            eprintln!("{}", d.render(&file));
-        }
-        return ExitCode::FAILURE;
-    }
 
     // Float entries take/return f64; integer entries take/return i64.
     let result = if is_float {
@@ -1511,7 +1624,7 @@ fn cmd_jit(path: &str, rest: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_run(path: &str, args: &[String]) -> ExitCode {
+fn cmd_run(path: &str, args: &[String], opts: &aurora_codegen::BuildOpts) -> ExitCode {
     set_program_args(path, args);
     let Some(src) = read_program(path) else {
         return ExitCode::FAILURE;
@@ -1534,7 +1647,7 @@ fn cmd_run(path: &str, args: &[String]) -> ExitCode {
 
     // Aurora is a compiled language: always lower `main` to native machine code
     // and run it. No interpreter fallback.
-    match aurora_codegen::build(&module) {
+    match aurora_codegen::build_with(&module, opts) {
         Ok(jit) => {
             // Every stubbed function, not only `main`: running a program whose
             // helper was replaced by `return 0` produces plausible-looking output
@@ -1630,20 +1743,29 @@ fn cmd_parse(path: &str) -> ExitCode {
     let file = SourceFile::new(path, src);
     let (module, diags) = aurora_parser::parse_str(&file.src);
 
+    // The AST is what this command is FOR, and a parse error is exactly when
+    // somebody needs to see what the parser recovered. It used to print the
+    // diagnostics INSTEAD, so the one command that shows the tree showed nothing
+    // in the one case you would run it. Both, always: tree on stdout,
+    // diagnostics on stderr, so `aurorac parse f.aur > tree.txt` still works.
+    println!("{module:#?}");
     let errors = diags.iter().filter(|d| d.is_error()).count();
     if diags.is_empty() {
-        println!("{:#?}", module);
         println!("\nparsed {} item(s), no diagnostics", module.items.len());
-        ExitCode::SUCCESS
-    } else {
-        for d in &diags {
-            eprintln!("{}", d.render(&file));
-        }
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "\nparsed {} item(s), {} diagnostic(s)",
+        module.items.len(),
+        diags.len()
+    );
+    for d in &diags {
+        eprintln!("{}", d.render(&file));
+    }
+    if errors > 0 {
         eprintln!("{errors} error(s)");
-        if errors > 0 {
-            ExitCode::FAILURE
-        } else {
-            ExitCode::SUCCESS
-        }
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }

@@ -214,10 +214,21 @@ const NAVMESH: NavMeshSlot = NavMeshSlot;
 /// Build a navmesh from `vcount*3` vertex floats and `icount` triangle indices.
 /// Triangles sharing an edge (two vertices) become neighbors.
 ///
+/// Every triangle index is checked against `vcount` BEFORE any vertex is read.
+/// An index that does not name a vertex is a program error and stops the
+/// program through [`crate::fatal`], naming the triangle, the corner, the index
+/// and the vertex count.
+///
 /// # Safety
 /// `verts` must point to `vcount * 3` initialized `f64`s and `indices` to
-/// `icount` initialized `i64`s. a null `verts` or `indices` is rejected
-/// rather than dereferenced.
+/// `icount` initialized `i64`s. A null `verts` or `indices` is rejected rather
+/// than dereferenced.
+///
+/// The CONTENTS of `indices` carry no obligation for the caller: they are
+/// caller-supplied values used as indices, so this function validates them
+/// itself. It used to promise only pointer validity while indexing `verts` with
+/// whatever the program passed - a nine-vertex mesh with index 999 aborted the
+/// process with `failed to initiate panic, error 5` and no message.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_navmesh_build(
     verts: *const f64,
@@ -230,7 +241,11 @@ pub unsafe extern "C" fn aurora_navmesh_build(
     }
     let vs = unsafe { std::slice::from_raw_parts(verts, (vcount * 3) as usize) };
     let is = unsafe { std::slice::from_raw_parts(indices, icount as usize) };
+    crate::bounds::check_triangle_indices("navmesh_build", is, vcount);
     let vert = |i: i64| -> V3 {
+        // In range by construction: `check_triangle_indices` refused the whole
+        // call otherwise, and `shared` below only ever holds indices that came
+        // out of `is`.
         let i = i.max(0) as usize;
         [vs[i * 3], vs[i * 3 + 1], vs[i * 3 + 2]]
     };

@@ -31,6 +31,30 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+// Telling AddressSanitizer where a hand-rolled bump allocator's memory is live.
+// One primitive, used by `Arena` below, `vstack` and the ECS `Store`; compiles
+// to nothing without `-Zsanitizer=address`.
+mod asan;
+
+// Bounds checking at the `extern "C"` boundary: a caller-supplied index goes
+// through `fatal()`, not through a Rust slice index that cannot unwind.
+mod bounds;
+
+/// Whether this build told AddressSanitizer where the bump allocators' memory
+/// is (the `sanitizer` feature - see [`asan`] and `tools/asan.sh`).
+///
+/// Test-facing, and it earns its place. A check that proves `region_release`
+/// released something by READING the released bytes and finding `0xDE` is
+/// itself a use-after-poison once the arena is instrumented - the first ASan run
+/// after the instrumentation landed reported exactly that, in
+/// `crates/aurora-runtime/tests/region_arena.rs`, which is the instrument doing
+/// its job on its own author. A test therefore asks this and proves the release
+/// by ADDRESS (the next allocation comes back at the mark) when the sanitiser is
+/// watching, and by the poison bytes when it is not.
+pub const fn asan_visible() -> bool {
+    asan::enabled()
+}
+
 // 3D physics (Rapier 3D) and 3D pathfinding (voxel grid + navmesh) builtins.
 mod nav3d;
 mod phys3d;
@@ -58,9 +82,150 @@ pub use vstack::*;
 
 // --- printing --------------------------------------------------------------
 
+/// Where every byte a compiled program prints goes.
+///
+/// Normally straight to stdout. When a capture is running it is collected
+/// instead, which is what the differential backend suite reads: it has to see
+/// what the COMPILED program printed, and redirecting fd 1 would be
+/// process-global and would swallow every other test in the same binary. The
+/// capture belongs where the printing is, not around it.
+///
+/// Off costs one relaxed atomic load, against a `print!` that already takes a
+/// lock.
+fn emit(s: &str) {
+    if CAPTURING.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(mut buf) = CAPTURED.lock() {
+            buf.push_str(s);
+            return;
+        }
+    }
+    print!("{s}");
+}
+
+static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CAPTURED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Begin collecting program output instead of printing it.
+///
+/// Returns `false` if a capture is already running - they cannot nest, because
+/// the second caller would take the first one's bytes. A caller that gets
+/// `false` must serialize against whoever is already capturing.
+pub fn capture_start() -> bool {
+    use std::sync::atomic::Ordering;
+    if CAPTURING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    if let Ok(mut buf) = CAPTURED.lock() {
+        buf.clear();
+    }
+    true
+}
+
+/// End the capture and take what was collected, or `None` if none was running.
+pub fn capture_take() -> Option<String> {
+    use std::sync::atomic::Ordering;
+    if !CAPTURING.swap(false, Ordering::SeqCst) {
+        return None;
+    }
+    let mut buf = CAPTURED.lock().ok()?;
+    Some(std::mem::take(&mut *buf))
+}
+
 #[no_mangle]
 pub extern "C" fn aurora_print_i64(n: i64) {
-    print!("{n}");
+    emit(&n.to_string());
+}
+
+/// `true` / `false`, not `1` / `0`.
+///
+/// A `bool` is not an `i64` with a small range: it is a different type with a
+/// different rendering. `aurora-abi` - the single source of truth - had no row
+/// for printing one, so the compiled backend lowered a bool through
+/// `print_i64` and `println(1 == 1)` said `1` in a compiled program and `true`
+/// in every other tool. One row, one function, one answer.
+#[no_mangle]
+pub extern "C" fn aurora_print_bool(b: i64) {
+    emit(if b != 0 { "true" } else { "false" });
+}
+
+/// # Safety
+/// `out` must point to two writable `i64` slots (the string's `[ptr, len]`).
+#[no_mangle]
+pub unsafe extern "C" fn aurora_bool_to_str(out: *mut i64, b: i64) {
+    let s = if b != 0 { "true" } else { "false" };
+    unsafe { write_str(out, s.as_bytes().to_vec()) };
+}
+
+/// A `char` is a Unicode scalar value, and it prints as the CHARACTER. A code
+/// point that is not one (only reachable through a cast) renders as U+FFFD
+/// rather than aborting - it is a display, not a validator.
+#[no_mangle]
+pub extern "C" fn aurora_print_char(c: i64) {
+    let mut buf = [0u8; 4];
+    emit(char_of(c).encode_utf8(&mut buf));
+}
+
+/// # Safety
+/// `out` must point to two writable `i64` slots.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_char_to_str(out: *mut i64, c: i64) {
+    unsafe { write_str(out, char_of(c).to_string().into_bytes()) };
+}
+
+fn char_of(c: i64) -> char {
+    u32::try_from(c)
+        .ok()
+        .and_then(char::from_u32)
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// Byte-lexicographic ordering of two strings: -1, 0 or 1.
+///
+/// `<`, `<=`, `>` and `>=` on `str` typecheck and the tree-walking backend
+/// answers them, so the compiled backend refusing to lower them was a hole. Byte
+/// order, matching `len`, `char_at` and `substr`, all of which are byte-indexed.
+///
+/// # Safety
+/// `ap` must point to `al` initialized bytes and `cp` to `cl`.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_str_cmp(ap: *const u8, al: i64, cp: *const u8, cl: i64) -> i64 {
+    let a = unsafe { std::slice::from_raw_parts(ap, al.max(0) as usize) };
+    let c = unsafe { std::slice::from_raw_parts(cp, cl.max(0) as usize) };
+    match a.cmp(c) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+/// A `match` that matched nothing.
+///
+/// The compiled backend used to define the result as zero and CARRY ON, which is
+/// the dangerous half of the missing exhaustiveness check: the program keeps
+/// running on a value nobody wrote. The tree-walking backend already raised "no
+/// match arm matched the value". This is the compiled side of the same answer.
+#[no_mangle]
+pub extern "C" fn aurora_no_match() {
+    fatal(format_args!(
+        "no match arm matched the value (non-exhaustive `match`)"
+    ));
+}
+
+/// Signed integer overflow, in a Debug build only.
+///
+/// Release wraps - that is the documented two's-complement semantics and the
+/// only behaviour a profile is allowed to change. Debug stops here, because a
+/// build whose job is to find bugs should not carry on with a wrong number.
+///
+/// # Safety
+/// `ptr` must point to `len` initialized bytes naming the operator.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_overflow(ptr: *const u8, len: i64) {
+    let op = unsafe { std::slice::from_raw_parts(ptr, len.max(0) as usize) };
+    fatal(format_args!(
+        "signed integer overflow in `{}` (a Debug build stops here; a Release build wraps)",
+        String::from_utf8_lossy(op)
+    ));
 }
 /// Format an `f64` for display. Whole-valued finite floats get a trailing `.0`
 /// (`7.0` not `7`) so floats are visually distinct from ints - Aurora is a
@@ -77,18 +242,18 @@ fn fmt_f64(x: f64) -> String {
 
 #[no_mangle]
 pub extern "C" fn aurora_print_f64(x: f64) {
-    print!("{}", fmt_f64(x));
+    emit(&fmt_f64(x));
 }
 /// # Safety
 /// `ptr` must point to `len` initialized bytes.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_print_str(ptr: *const u8, len: i64) {
     let s = unsafe { std::slice::from_raw_parts(ptr, len.max(0) as usize) };
-    print!("{}", String::from_utf8_lossy(s));
+    emit(&String::from_utf8_lossy(s));
 }
 #[no_mangle]
 pub extern "C" fn aurora_print_nl() {
-    println!();
+    emit("\n");
 }
 
 /// Flush buffered stdout - called from the AOT entry shim before exit, since the
@@ -264,6 +429,55 @@ pub extern "C" fn aurora_assert(cond: i64) {
         return;
     }
     fatal(format_args!("assertion failed"));
+}
+
+/// The bytes of an Aurora `str` argument, as text.
+///
+/// Lossy on purpose: this is used on the way to [`fatal`], and a diagnostic that
+/// refused to print because the message was not UTF-8 would be the second
+/// failure hiding the first.
+///
+/// # Safety
+/// `ptr` must point to `len` initialized bytes, which is what codegen's `Str`
+/// argument lowering passes and what interning guarantees stays live.
+unsafe fn message(ptr: *const u8, len: i64) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let s = unsafe { std::slice::from_raw_parts(ptr, len.max(0) as usize) };
+    String::from_utf8_lossy(s).into_owned()
+}
+
+/// `assert_msg(cond, msg)`: abort with `msg` unless `cond` holds.
+///
+/// `assert(cond)` can only ever say "assertion failed", which names neither the
+/// invariant nor the value that broke it - so a library detecting a caller error
+/// had the choice between a useless message and reading past the end and
+/// returning a plausible number. This carries the sentence.
+///
+/// # Safety
+/// `msg` must point to `len` initialized bytes (an Aurora `str`), or be null.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_assert_msg(cond: i64, msg: *const u8, len: i64) {
+    if cond != 0 {
+        return;
+    }
+    fatal(format_args!("{}", unsafe { message(msg, len) }));
+}
+
+/// `fatal(msg)`: stop the program now, with `msg`.
+///
+/// The Aurora-visible spelling of the runtime's own [`fatal`] - flush stdout
+/// (buffered, where stderr is not, so the message would otherwise arrive before
+/// the output it refers to), one line on stderr, exit 101. There is one way to
+/// die and this is it; a `panic!` cannot cross `extern "C"` and aborts with no
+/// message at all.
+///
+/// # Safety
+/// `msg` must point to `len` initialized bytes (an Aurora `str`), or be null.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_fatal(msg: *const u8, len: i64) {
+    fatal(format_args!("{}", unsafe { message(msg, len) }));
 }
 
 /// Clean panic for integer division/remainder by zero, in place of a raw CPU
@@ -489,50 +703,145 @@ pub unsafe extern "C" fn aurora_save_png(ptr: *const u8, len: i64) {
 
 const CHUNK: usize = 1 << 20; // 1 MiB per chunk
 
-struct Arena {
-    chunks: Vec<Vec<u8>>,
+/// One oversized allocation: its own buffer, kept OUT of the chunk list.
+///
+/// A block larger than a chunk cannot come out of the bump space, and the old
+/// design put it in the chunk list anyway - which is what broke marks. Held
+/// separately and tagged with the arena's allocation sequence number, it is
+/// freed exactly when the mark it was made under is released, and it cannot
+/// disturb the position of anything else.
+struct Big {
+    /// The arena's allocation sequence number when this block was handed out.
+    seq: u64,
+    buf: Vec<u8>,
+}
+
+/// What `release` rewinds to. Resolved from a [`MarkId`] at RELEASE time.
+#[derive(Clone, Copy)]
+struct MarkState {
+    id: u64,
     cur: usize,
     used: usize,
 }
+
+/// A point in an arena's allocation SEQUENCE. Never a chunk index.
+///
+/// # The bug this shape exists to make impossible
+///
+/// A mark used to BE a raw `(chunk_index, offset)` pair, while `alloc`'s
+/// oversized path did `chunks.insert(self.cur, c)` - which renumbers every chunk
+/// at and above `cur`. So a mark taken before a larger-than-a-chunk allocation
+/// named a DIFFERENT chunk by the time it was released, and `release` filled a
+/// live pre-mark value with `0xDE`:
+///
+/// ```text
+/// arena tmp { let b = #frame [0.0; 200000] }   // 1.6 MB
+/// ```
+///
+/// silently destroyed a `#frame` value allocated before the block and left the
+/// bump pointer in the wrong chunk. Codegen lowers `arena` to exactly this
+/// mark/release pair (`tr_expr`'s `Arena` arm and `release_arenas`), so it was
+/// reachable from ordinary source, and no sanitiser could see it: the arena is
+/// one large `Vec<u8>`, so writing over a live slot is a write inside a live
+/// object.
+///
+/// An id drawn from a monotonic counter is not derived from any physical
+/// position, so no later allocation of any size can change what it means.
+/// `release` resolves it against the arena's own mark stack, which is also what
+/// makes a stale or foreign id DETECTABLE - it is not found, and gives nothing
+/// back - where the old comparison could only guess from two integers.
+type MarkId = u64;
+
+struct Arena {
+    /// Normal chunks, in allocation order. APPEND-ONLY: nothing is ever
+    /// inserted, so an index, once assigned, means the same chunk forever.
+    chunks: Vec<Vec<u8>>,
+    /// Index of the chunk the bump pointer is in.
+    cur: usize,
+    /// Bump offset within `chunks[cur]`.
+    used: usize,
+    /// Oversized blocks, in allocation order - a stack, like the marks.
+    big: Vec<Big>,
+    /// Bytes held by `big`, maintained incrementally so `used_bytes` stays O(1).
+    big_bytes: usize,
+    /// Live marks, innermost last. `arena` blocks nest, so a stack is the
+    /// correct structure and `release` normally matches its top.
+    marks: Vec<MarkState>,
+    /// Monotonic allocation sequence. Never reused, never renumbered; the only
+    /// ordering fact in here.
+    seq: u64,
+}
 impl Arena {
     fn new() -> Arena {
+        let chunks = vec![vec![0u8; CHUNK]];
+        // Born dead: reserve, not storage. See `crate::asan`.
+        asan::poison_slice(&chunks[0]);
         Arena {
-            chunks: vec![vec![0u8; CHUNK]],
+            chunks,
             cur: 0,
             used: 0,
+            big: Vec::new(),
+            big_bytes: 0,
+            marks: Vec::new(),
+            seq: 0,
         }
     }
+
     /// Bump-allocate `n` 8-aligned bytes; returns a stable pointer (chunks never
-    /// move once allocated). Oversized requests get their own chunk.
+    /// move once allocated). A request larger than a chunk gets its own buffer,
+    /// held in `big` rather than spliced into the chunk list.
     fn alloc(&mut self, n: usize) -> *mut u8 {
         let n = (n + 7) & !7;
+        self.seq += 1;
         if n > CHUNK {
-            let mut c = vec![0u8; n];
-            let p = c.as_mut_ptr();
-            // Park oversized chunks before the active one so `cur` stays valid.
-            self.chunks.insert(self.cur, c);
-            self.cur += 1;
+            let mut buf = vec![0u8; n];
+            let p = buf.as_mut_ptr();
+            self.big_bytes += n;
+            self.big.push(Big { seq: self.seq, buf });
             return p;
         }
         if self.used + n > self.chunks[self.cur].len() {
             self.cur += 1;
             if self.cur >= self.chunks.len() {
                 self.chunks.push(vec![0u8; CHUNK]);
+                asan::poison_slice(&self.chunks[self.cur]);
             }
             self.used = 0;
         }
         let p = unsafe { self.chunks[self.cur].as_mut_ptr().add(self.used) };
+        asan::unpoison(p, n);
         self.used += n;
         p
     }
-    /// Where the bump pointer is now, as an opaque mark.
+
+    /// Bytes currently handed out, oversized blocks included.
     ///
-    /// What a LEXICAL arena rewinds to. `arena tmp { .. }` takes a mark on
-    /// entry and releases to it on exit, which is O(1), nests by construction,
-    /// and mints no ids - a scoped arena that allocated a fresh region per block
-    /// entry would grow one per iteration of any loop containing it.
-    fn mark(&self) -> (usize, usize) {
-        (self.cur, self.used)
+    /// Chunks before `cur` may be partly unused, so this is a growth signal
+    /// rather than an exact total - but it must SEE an oversized block, because
+    /// `region_used` is the only handle a program has on whether an arena block
+    /// took space and gave it back, and an allocation it cannot see is one those
+    /// tests pass through blind.
+    fn used_bytes(&self) -> usize {
+        self.cur * CHUNK + self.used + self.big_bytes
+    }
+
+    /// Take a mark for a lexical `arena name { .. }` to rewind to.
+    ///
+    /// O(1), nests by construction, and mints no REGION - a scoped arena that
+    /// allocated a fresh region per block entry would grow one per iteration of
+    /// any loop containing it. It does push one 32-byte frame per LIVE mark,
+    /// popped by the matching `release`; codegen emits a release on every exit
+    /// from an arena block, including `return` and `break` (`release_arenas`),
+    /// so the stack is bounded by lexical nesting and recursion depth.
+    fn mark(&mut self) -> MarkId {
+        self.seq += 1;
+        let id = self.seq;
+        self.marks.push(MarkState {
+            id,
+            cur: self.cur,
+            used: self.used,
+        });
+        id
     }
 
     /// Rewind to a mark, poisoning what is given back.
@@ -540,26 +849,65 @@ impl Arena {
     /// Poisoned for the same reason `reset` poisons: a pointer into released
     /// space must read as obvious rubbish every time rather than as the right
     /// answer until something else allocates over it.
-    fn release(&mut self, (cur, used): (usize, usize)) {
-        if cur > self.cur || (cur == self.cur && used > self.used) {
-            return; // not a mark from this arena's past; nothing to give back
+    ///
+    /// An id that is not on the mark stack - stale, foreign, or from before a
+    /// `reset` - gives NOTHING back. Rewinding on a guess is how a release
+    /// destroys live data, which is the failure this whole type exists to stop.
+    fn release(&mut self, id: MarkId) {
+        // Resolved at release time, innermost first: arena blocks nest, so the
+        // match is normally the top of the stack.
+        let Some(at) = self.marks.iter().rposition(|m| m.id == id) else {
+            return;
+        };
+        let m = self.marks[at];
+        // This mark and every mark taken inside it are spent.
+        self.marks.truncate(at);
+
+        // Oversized blocks handed out after the mark. Dropping them returns the
+        // memory to the allocator, which is why they are NOT filled with 0xDE
+        // first: a read through a stale pointer is then a genuine
+        // use-after-free that a sanitiser reports, rather than a read of arena
+        // space that is still mapped and still ours. Filling multiple megabytes
+        // we are about to free would also fault in every page of it.
+        while let Some(b) = self.big.last() {
+            // BY SEQUENCE NUMBER, not by a stored count: `big` is in allocation
+            // order and `seq` is monotonic, so "handed out after the mark" is
+            // one comparison and there is no second number that has to agree
+            // with the first. Two numbers that must agree to be correct are one
+            // number that has not been written yet - which is exactly what the
+            // old chunk-index mark got wrong.
+            if b.seq <= m.id {
+                break;
+            }
+            self.big_bytes -= b.buf.len();
+            self.big.pop();
         }
-        for i in cur..=self.cur.min(self.chunks.len().saturating_sub(1)) {
-            let from = if i == cur { used } else { 0 };
-            let to = if i == self.cur {
+
+        // `cur` only moves forward between a mark and its release, and a mark
+        // taken before a `reset` is no longer on the stack, so `m.cur <= cur`
+        // holds - clamped anyway rather than trusted.
+        let cur = self.cur.min(self.chunks.len().saturating_sub(1));
+        for i in m.cur.min(cur)..=cur {
+            let from = if i == m.cur { m.used } else { 0 };
+            let to = if i == cur {
                 self.used
             } else {
                 self.chunks[i].len()
             };
             if to > from {
-                self.chunks[i][from..to].fill(0xDE);
+                let seg = &mut self.chunks[i][from..to];
+                // Unpoison BEFORE writing: filling ASan-poisoned memory is
+                // itself a diagnosable write, and it would be ours.
+                asan::unpoison(seg.as_ptr(), seg.len());
+                seg.fill(0xDE);
+                asan::poison(seg.as_ptr(), seg.len());
             }
         }
-        self.cur = cur;
-        self.used = used;
+        self.cur = m.cur;
+        self.used = m.used;
     }
 
-    /// Free everything (reuse the first chunk; retain capacity for next frame).
+    /// Free everything, retaining exactly the capacity this cycle used.
     fn reset(&mut self) {
         // POISONED, not just rewound.
         //
@@ -574,11 +922,36 @@ impl Arena {
         // The cost is a memset of what was actually used - a few hundred bytes a
         // frame for a HUD - not of the reserve.
         let live = self.cur.min(self.chunks.len().saturating_sub(1));
-        for (i, c) in self.chunks.iter_mut().enumerate().take(live + 1) {
-            let n = if i < live { c.len() } else { self.used };
-            c[..n].fill(0xDE);
+        for i in 0..=live {
+            let n = if i < live {
+                self.chunks[i].len()
+            } else {
+                self.used
+            };
+            let seg = &mut self.chunks[i][..n];
+            asan::unpoison(seg.as_ptr(), seg.len());
+            seg.fill(0xDE);
+            asan::poison(seg.as_ptr(), seg.len());
         }
-        self.chunks.truncate(1);
+        // Chunks about to be dropped go back to the allocator unpoisoned.
+        for c in &self.chunks[live + 1..] {
+            asan::unpoison_slice(c);
+        }
+        // RETAIN WHAT THIS CYCLE USED, not one chunk.
+        //
+        // This was `truncate(1)`, which contradicted the sentence above it -
+        // "retain capacity for next frame" - by handing every chunk but the
+        // first back to the allocator, so a frame that legitimately uses three
+        // chunks paid two allocations again on every single frame. Keeping
+        // `live + 1` means a steady-state loop allocates nothing at all, while a
+        // one-off spike is still released: the NEXT reset sees a small `live`
+        // and truncates to it.
+        self.chunks.truncate(live + 1);
+        // Oversized blocks are one-offs by definition; give them back.
+        self.big.clear();
+        self.big_bytes = 0;
+        // Every outstanding mark named a position that no longer exists.
+        self.marks.clear();
         self.cur = 0;
         self.used = 0;
     }
@@ -679,7 +1052,7 @@ pub extern "C" fn aurora_region_reset(r: i64) {
 /// Bytes currently allocated in a region.
 #[no_mangle]
 pub extern "C" fn aurora_region_used(r: i64) -> i64 {
-    with_region(r, |reg| (reg.arena.cur * CHUNK + reg.arena.used) as i64).unwrap_or(-1)
+    with_region(r, |reg| reg.arena.used_bytes() as i64).unwrap_or(-1)
 }
 
 /// Declare a named arena whose reset follows `parent`. Returns its region id.
@@ -720,6 +1093,18 @@ pub extern "C" fn aurora_region_named(site: i64, parent: i64) -> i64 {
     SITES.with(|t| {
         let mut t = t.borrow_mut();
         if t.len() <= i {
+            // A site index is assigned by codegen and counts the arena BLOCKS
+            // in the program, so it is small. A huge one means the argument is
+            // not a site at all, and `Vec::resize` answers that with a
+            // `capacity overflow` panic - which cannot cross `extern "C"` and
+            // aborts the process with `panic in a function that cannot unwind`
+            // and no sentence naming the mistake. There is one way to die here.
+            const MAX_SITES: usize = 1 << 20;
+            if i >= MAX_SITES {
+                fatal(format_args!(
+                    "arena site {site} is not a site (a program has at most {MAX_SITES} arena sites)"
+                ))
+            }
             t.resize(i + 1, -1);
         }
         if t[i] < 0 {
@@ -730,12 +1115,15 @@ pub extern "C" fn aurora_region_named(site: i64, parent: i64) -> i64 {
 }
 
 /// Take a mark, for a lexical `arena name { .. }` to rewind to.
+///
+/// The returned value is an OPAQUE id from the region's monotonic allocation
+/// sequence. It used to be `(chunk_index << 32) | offset`, which an oversized
+/// allocation could invalidate by renumbering the chunks - see [`MarkId`]. A
+/// caller may only pass it back to `region_release`; nothing else in it means
+/// anything.
 #[no_mangle]
 pub extern "C" fn aurora_region_mark(r: i64) -> i64 {
-    match with_region(r, |reg| {
-        let (c, u) = reg.arena.mark();
-        ((c as i64) << 32) | u as i64
-    }) {
+    match with_region(r, |reg| reg.arena.mark() as i64) {
         Some(m) => m,
         None => fatal(format_args!(
             "region_mark in region {r}, which does not exist"
@@ -744,13 +1132,13 @@ pub extern "C" fn aurora_region_mark(r: i64) -> i64 {
 }
 
 /// Rewind a region to a mark taken earlier in the same scope.
+///
+/// A mark that is not outstanding in this region - already released, from
+/// another region, or from before a `region_reset` - gives nothing back rather
+/// than rewinding over live data.
 #[no_mangle]
 pub extern "C" fn aurora_region_release(r: i64, mark: i64) {
-    let m = (
-        ((mark as u64) >> 32) as usize,
-        (mark as u64 & 0xFFFF_FFFF) as usize,
-    );
-    if with_region(r, |reg| reg.arena.release(m)).is_none() {
+    if with_region(r, |reg| reg.arena.release(mark as u64)).is_none() {
         fatal(format_args!(
             "region_release in region {r}, which does not exist"
         ))
@@ -981,21 +1369,63 @@ pub unsafe extern "C" fn aurora_load_image(ptr: *const u8, len: i64) -> i64 {
 // looking at a file, which is why capture scripts tend to assert nothing. These
 // are the primitives that let a check make a claim about pixels.
 //
-// Handles are indices into a push-only table, like sounds. Every accessor
-// answers a NEGATIVE number for a bad handle or an out-of-range region rather
-// than a plausible one - a black pixel and "no such image" must not be the same
-// answer, or a check reads zero and calls it a dark frame.
+// A HANDLE IS A GENERATIONAL KEY, and the two failures it can have are answered
+// differently ON PURPOSE:
+//
+//   * a question about the PICTURE - a point outside it, a region that does not
+//     fit - answers -1 / -1.0. That is a real answer to a real question, and a
+//     check is entitled to ask it. A black pixel and "outside the image" must
+//     still not be the same number, or a check reads zero and calls it a dark
+//     frame; hence the negative rather than 0.
+//
+//   * a question asked THROUGH A HANDLE THAT NAMES NO IMAGE aborts. It used to
+//     answer -1 as well, from every accessor, and the program ran on: a freed
+//     handle and a made-up one were indistinguishable from an unlucky rectangle,
+//     and -1 is a number every caller already handles. The same mistake on an
+//     entity has aborted with a diagnostic since AUDIT item 4, and this is that
+//     rule reaching the last two tables that did not have it. `image_alive(img)`
+//     is the escape hatch, exactly as `entity_alive` and `f32_blob_alive` are.
+//
+// The table used to be push-only, and liveness was encoded as "width > 0" - so a
+// freed image was a 0x0 tombstone that stayed in the Vec forever (measured: ~26
+// bytes per open/free cycle, growing without bound). A slot map reuses the slot
+// AND bumps its generation, which keeps the promise the old comment made - a
+// stale handle never names a different live image - without the leak.
+
+pub(crate) type ImageId = aurora_slot::Key<image::RgbaImage>;
 
 thread_local! {
-    static IMAGES: RefCell<Vec<image::RgbaImage>> = const { RefCell::new(Vec::new()) };
+    static IMAGES: RefCell<aurora_slot::SlotMap<image::RgbaImage>> =
+        const { RefCell::new(aurora_slot::SlotMap::new()) };
 }
 
-/// Read the pixels of `img` for `f`, or `None` if the handle is not live.
-fn with_image<T>(img: i64, f: impl FnOnce(&image::RgbaImage) -> T) -> Option<T> {
+/// An image access through a handle that names no image. Aborts, for the same
+/// reason `blob_fault` and `stale` do: every sentinel this could return is a
+/// number some caller already handles.
+fn image_fault(img: i64, what: &str) -> ! {
+    fatal(format_args!(
+        "{what} on image {img}, which names no image.\n\
+         \x20 Either it has been freed, or it never named one - `image_open`\n\
+         \x20 answers -1 for a file it could not read, and a zeroed or\n\
+         \x20 default-initialized field is not a handle either.\n\
+         \x20 `image_alive(img)` says whether the handle still names an image."
+    ))
+}
+
+/// Read the pixels of `img` for `f`, or ABORT naming the handle.
+///
+/// Every accessor goes through this, so "what a dead handle does" is one fact in
+/// one place rather than one `unwrap_or(-1)` per builtin.
+fn with_image<T>(img: i64, what: &str, f: impl FnOnce(&image::RgbaImage) -> T) -> T {
+    let Some(key) = ImageId::from_i64(img) else {
+        image_fault(img, what)
+    };
     IMAGES.with(|s| {
         let v = s.borrow();
-        let i = usize::try_from(img).ok()?;
-        v.get(i).filter(|im| im.width() > 0).map(f)
+        let Some(im) = v.get(key) else {
+            image_fault(img, what)
+        };
+        f(im)
     })
 }
 
@@ -1026,6 +1456,128 @@ fn luma(p: &image::Rgba<u8>) -> f64 {
     0.2126 * p.0[0] as f64 + 0.7152 * p.0[1] as f64 + 0.0722 * p.0[2] as f64
 }
 
+/// The set of points a region and a stride actually name on an image.
+///
+/// Every batch reduction over an image is the same walk - clip a rectangle,
+/// stride it, look at each pixel - and it was written out three times, so the
+/// region rule, the stride rule and the "what does an empty set answer" rule had
+/// three chances to disagree. This is that walk, once.
+///
+/// The samples are `x + k*step` and `y + j*step`, and CLIPPING KEEPS THE PHASE:
+/// the result is the subset of that set which lands on the image, never a set
+/// restarted at 0. Snapping the origin would sample DIFFERENT pixels, so every
+/// threshold a game already tuned against its own per-pixel loop would move, and
+/// nothing would say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Samples {
+    x0: u32,
+    y0: u32,
+    nx: u32,
+    ny: u32,
+    step: u32,
+}
+
+impl Samples {
+    /// How many pixels the walk visits.
+    fn count(&self) -> u64 {
+        self.nx as u64 * self.ny as u64
+    }
+}
+
+/// Clip one axis of a sampled span to `0 .. extent`, preserving phase.
+///
+/// Answers `(first sampled coordinate, how many samples)`. `None` when nothing
+/// in the span lands inside - which is a real outcome (a marker box entirely off
+/// the frame), not an error, and the caller decides what to say about it.
+fn clip_axis(start: i64, len: i64, step: i64, extent: i64) -> Option<(u32, u32)> {
+    debug_assert!(step > 0 && len > 0 && extent >= 0);
+    // Samples are start + k*step for k in 0..k_max.
+    let k_max = (len - 1) / step + 1;
+    // First k whose coordinate is >= 0.
+    let k_lo = if start >= 0 {
+        0
+    } else {
+        // ceil(-start / step)
+        ((-start) + step - 1) / step
+    };
+    // First k whose coordinate is >= extent, i.e. one past the last usable.
+    let k_hi = if start >= extent {
+        0
+    } else {
+        // ceil((extent - start) / step)
+        (extent - start + step - 1) / step
+    };
+    let hi = k_hi.min(k_max);
+    if hi <= k_lo {
+        return None;
+    }
+    let x0 = start + k_lo * step;
+    Some((x0 as u32, (hi - k_lo) as u32))
+}
+
+/// The sampled set of `(x, y, w, h)` at `step`, CLIPPED to the image.
+///
+/// `None` for a degenerate rectangle or stride, or when the clip leaves nothing.
+/// Used by the COUNTING builtins; the MEAN builtins go through [`image_region`]
+/// instead and reject a rectangle that does not fit - see the two builtins for
+/// why the two rules are different rather than one.
+fn image_samples_of(
+    im: &image::RgbaImage,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    step: i64,
+) -> Option<Samples> {
+    if w <= 0 || h <= 0 || step <= 0 {
+        return None;
+    }
+    // A rectangle whose far edge overflows i64 is a caller bug, not a rectangle.
+    x.checked_add(w)?;
+    y.checked_add(h)?;
+    let (x0, nx) = clip_axis(x, w, step, im.width() as i64)?;
+    let (y0, ny) = clip_axis(y, h, step, im.height() as i64)?;
+    Some(Samples {
+        x0,
+        y0,
+        nx,
+        ny,
+        step: step as u32,
+    })
+}
+
+/// A whole region at stride 1, or `None` if it does not lie inside the image.
+///
+/// The MEAN builtins' form of [`image_samples_of`]: same traversal, but the
+/// rectangle must fit, because a mean over a clipped rectangle is a mean with a
+/// silently different denominator.
+fn image_region_samples(im: &image::RgbaImage, x: i64, y: i64, w: i64, h: i64) -> Option<Samples> {
+    let (x, y, w, h) = image_region(im, x, y, w, h)?;
+    Some(Samples {
+        x0: x,
+        y0: y,
+        nx: w,
+        ny: h,
+        step: 1,
+    })
+}
+
+/// Walk a sampled set in row order, handing each point to `f`.
+///
+/// THE one place a region and a stride become pixel coordinates. `image_pixel`
+/// in a loop is what this replaces, and the win is removing the host call, not
+/// the indexing: measured, a row-slice traversal is 0.754 ms against 0.768 ms
+/// indexed over 921,600 pixels, so the bounds check is predicted away and there
+/// is nothing to buy there.
+fn for_each_sample(s: Samples, mut f: impl FnMut(u32, u32)) {
+    for j in 0..s.ny {
+        let py = s.y0 + j * s.step;
+        for k in 0..s.nx {
+            f(s.x0 + k * s.step, py);
+        }
+    }
+}
+
 /// Open a PNG/JPEG at `path` for measurement. Returns a handle, or -1.
 ///
 /// Touches no drawing state, unlike `load_image`.
@@ -1039,119 +1591,203 @@ pub unsafe extern "C" fn aurora_image_open(ptr: *const u8, len: i64) -> i64 {
         String::from_utf8_lossy(s).into_owned()
     };
     match image::open(&path) {
-        Ok(img) => IMAGES.with(|s| {
-            let mut v = s.borrow_mut();
-            v.push(img.to_rgba8());
-            (v.len() - 1) as i64
-        }),
+        Ok(img) => IMAGES.with(|s| s.borrow_mut().insert(img.to_rgba8()).to_i64()),
         Err(_) => -1,
     }
 }
 
-/// Width of `img` in pixels, or -1 for a handle that is not live.
+/// Does this handle still name an image?
+///
+/// The escape hatch, matching `entity_alive` and `f32_blob_alive`: a question you
+/// have to ask, not a default. Liveness used to be readable only as
+/// `image_width(img) > 0`, which is the same shape as the answer for a rectangle
+/// that did not fit - so a program could not tell "no such image" from "that
+/// question has no answer", and neither could a check.
+#[no_mangle]
+pub extern "C" fn aurora_image_alive(img: i64) -> i64 {
+    match ImageId::from_i64(img) {
+        Some(key) => IMAGES.with(|s| i64::from(s.borrow().contains(key))),
+        None => 0,
+    }
+}
+
+/// Width of `img` in pixels. Aborts if the handle names no image.
 #[no_mangle]
 pub extern "C" fn aurora_image_width(img: i64) -> i64 {
-    with_image(img, |im| im.width() as i64).unwrap_or(-1)
+    with_image(img, "asking the width", |im| im.width() as i64)
 }
 
-/// Height of `img` in pixels, or -1 for a handle that is not live.
+/// Height of `img` in pixels. Aborts if the handle names no image.
 #[no_mangle]
 pub extern "C" fn aurora_image_height(img: i64) -> i64 {
-    with_image(img, |im| im.height() as i64).unwrap_or(-1)
+    with_image(img, "asking the height", |im| im.height() as i64)
 }
 
-/// The pixel at `(x, y)` packed `0xRRGGBB`, or -1 if the handle is not live or
-/// the point is outside the image.
+/// The pixel at `(x, y)` packed `0xRRGGBB`, or -1 if the point is outside the
+/// image. Aborts if the handle names no image.
+///
+/// The two failures are different on purpose: a point outside the picture is a
+/// question with a legitimate answer ("nothing there"), and a handle naming no
+/// picture is a broken program.
 ///
 /// Packed the same way `fb_get` packs, because two conventions for a colour is
 /// one more than a program can keep straight.
 #[no_mangle]
 pub extern "C" fn aurora_image_pixel(img: i64, x: i64, y: i64) -> i64 {
-    with_image(img, |im| {
+    with_image(img, "reading a pixel", |im| {
         if x < 0 || y < 0 || x >= im.width() as i64 || y >= im.height() as i64 {
             return -1;
         }
         let p = im.get_pixel(x as u32, y as u32);
         ((p.0[0] as i64) << 16) | ((p.0[1] as i64) << 8) | p.0[2] as i64
     })
-    .unwrap_or(-1)
 }
 
-/// Mean Rec.709 luminance over a region of `img`, 0..255, or -1 if the handle is
-/// not live or the region is not wholly inside the image.
+/// How many pixels `(x, y, w, h)` at `step` actually names on `img`, or -1 for a
+/// degenerate rectangle or stride. Aborts if the handle names no image.
+///
+/// The DENOMINATOR of `image_count_where`, and the guard a hand-rolled counting
+/// loop forgets: a count of 0 out of 0 samples means the box was off the frame,
+/// and a count of 0 out of 2401 means the thing being looked for is not there.
+/// A game's marker check read the first as the second and concluded the marker
+/// was not drawn.
+///
+/// O(1) arithmetic - it is the size of the clipped set, not a walk of it.
+#[no_mangle]
+pub extern "C" fn aurora_image_samples(img: i64, x: i64, y: i64, w: i64, h: i64, step: i64) -> i64 {
+    with_image(img, "counting samples", |im| {
+        image_samples_of(im, x, y, w, h, step).map_or(-1, |s| s.count() as i64)
+    })
+}
+
+/// How many sampled pixels of `(x, y, w, h)` at `step` satisfy EVERY half-plane
+/// in `planes`. Aborts if the handle names no image.
+///
+/// `planes` is a flat array of `(wr, wg, wb, t)` quads; a pixel counts when
+/// `wr*r + wg*g + wb*b > t` holds for every quad. One data-driven predicate
+/// rather than a named builtin per question: measured at hitflash's own stride,
+/// the general form costs 0.148 ms against 0.146 ms for a hand-specialised one,
+/// so the predicate becomes DATA that one traversal reads instead of a second
+/// mechanism inside a shared loop.
+///
+/// -1 means "I could not answer": a degenerate rectangle or stride, a plane
+/// array whose length is not a positive multiple of 4, or a region nothing was
+/// sampled from. 0 means "I looked and found none". Those must not be the same
+/// number, or a caller that skips `image_samples` reads a miss as a zero.
+///
+/// COUNTS CLIP, MEANS REJECT. A marker box hangs off the edge of the frame on
+/// purpose and the loop it replaces counts the part that is on (measured: 625 of
+/// the 2401 samples the loop visits, for a 49x49 box centred at the corner);
+/// `image_mean_luma` over a clipped rectangle would be a mean with a silently
+/// different denominator, so that one still refuses. Both rules are on their own
+/// builtin with the reason, because two region rules in one module is otherwise
+/// a trap.
+///
+/// # Safety
+/// `planes` must point to `n` initialized `i64`s.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_image_count_where(
+    img: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    step: i64,
+    planes: *const i64,
+    n: i64,
+) -> i64 {
+    if planes.is_null() || n <= 0 || n % 4 != 0 {
+        return -1;
+    }
+    let planes = unsafe { std::slice::from_raw_parts(planes, n as usize) };
+    with_image(img, "counting pixels", |im| {
+        let Some(s) = image_samples_of(im, x, y, w, h, step) else {
+            return -1;
+        };
+        let mut hits = 0i64;
+        for_each_sample(s, |px, py| {
+            let p = im.get_pixel(px, py).0;
+            let (r, g, b) = (p[0] as i64, p[1] as i64, p[2] as i64);
+            let all = planes
+                .chunks_exact(4)
+                .all(|q| q[0] * r + q[1] * g + q[2] * b > q[3]);
+            hits += i64::from(all);
+        });
+        hits
+    })
+}
+
+/// Mean Rec.709 luminance over a region of `img`, 0..255, or -1 if the region is
+/// not wholly inside the image. Aborts if the handle names no image.
 ///
 /// One call rather than a loop of `image_pixel` over hundreds of thousands of
 /// pixels: the question "how bright is this part of the frame" is asked by every
 /// visual check there is, and answering it a pixel at a time across the FFI
 /// boundary would make the checks too slow to keep.
+///
+/// REJECTS a region that does not fit rather than clipping it - see
+/// `image_count_where` for why the counting form does the opposite.
 #[no_mangle]
 pub extern "C" fn aurora_image_mean_luma(img: i64, x: i64, y: i64, w: i64, h: i64) -> f64 {
-    with_image(img, |im| {
-        let Some((x, y, w, h)) = image_region(im, x, y, w, h) else {
+    with_image(img, "measuring brightness", |im| {
+        let Some(s) = image_region_samples(im, x, y, w, h) else {
             return -1.0;
         };
         let mut total = 0.0;
-        for py in y..y + h {
-            for px in x..x + w {
-                total += luma(im.get_pixel(px, py));
-            }
-        }
-        total / (w as f64 * h as f64)
+        for_each_sample(s, |px, py| total += luma(im.get_pixel(px, py)));
+        total / s.count() as f64
     })
-    .unwrap_or(-1.0)
 }
 
 /// Mean absolute per-channel difference between the same region of two images,
-/// 0..255, or -1 if either handle is not live or the region does not fit BOTH.
+/// 0..255, or -1 if the region does not fit BOTH. Aborts if either handle names
+/// no image.
 ///
 /// The direct answer to "are these two frames the same picture", which is the
 /// question a capture script has to be able to ask before it can claim anything
 /// about what changed between them.
 #[no_mangle]
 pub extern "C" fn aurora_image_diff(a: i64, b: i64, x: i64, y: i64, w: i64, h: i64) -> f64 {
-    let Some(pixels) = with_image(a, |ia| {
-        with_image(b, |ib| {
-            let ra = image_region(ia, x, y, w, h);
-            let rb = image_region(ib, x, y, w, h);
-            match (ra, rb) {
-                (Some((x, y, w, h)), Some(_)) => {
-                    let mut total = 0.0;
-                    for py in y..y + h {
-                        for px in x..x + w {
-                            let pa = ia.get_pixel(px, py).0;
-                            let pb = ib.get_pixel(px, py).0;
-                            for c in 0..3 {
-                                total += (pa[c] as f64 - pb[c] as f64).abs();
-                            }
-                        }
-                    }
-                    total / (w as f64 * h as f64 * 3.0)
+    with_image(a, "comparing images", |ia| {
+        with_image(b, "comparing images", |ib| {
+            // BOTH must fit: the traversal is one region walked over two images,
+            // so a rectangle that fits only the larger one is not a comparison.
+            let (Some(s), Some(_)) = (
+                image_region_samples(ia, x, y, w, h),
+                image_region_samples(ib, x, y, w, h),
+            ) else {
+                return -1.0;
+            };
+            let mut total = 0.0;
+            for_each_sample(s, |px, py| {
+                let pa = ia.get_pixel(px, py).0;
+                let pb = ib.get_pixel(px, py).0;
+                for c in 0..3 {
+                    total += (pa[c] as f64 - pb[c] as f64).abs();
                 }
-                _ => -1.0,
-            }
+            });
+            total / (s.count() as f64 * 3.0)
         })
-    }) else {
-        return -1.0;
-    };
-    pixels.unwrap_or(-1.0)
+    })
 }
 
 /// Release `img`. Answers 1 if it was live, 0 if it was not.
 ///
-/// The handle is not reused, so a stale one keeps reading as dead rather than
-/// silently naming somebody else's image.
+/// Tolerant of a handle that names nothing, exactly as `f32_blob_free` is: a
+/// double free is a QUESTION with an answer ("it was already gone"), not a memory
+/// error, and answering it is what lets a caller clean up without first proving
+/// it has not already.
+///
+/// The slot is reused, and its generation bumped, so a stale handle keeps reading
+/// as dead rather than naming somebody else's image - the promise the old
+/// push-only table made by never reusing a slot at all, kept without the leak
+/// that came with it.
 #[no_mangle]
 pub extern "C" fn aurora_image_free(img: i64) -> i64 {
-    IMAGES.with(|s| {
-        let mut v = s.borrow_mut();
-        match usize::try_from(img).ok().and_then(|i| v.get_mut(i)) {
-            Some(slot) if slot.width() > 0 => {
-                *slot = image::RgbaImage::new(0, 0);
-                1
-            }
-            _ => 0,
-        }
-    })
+    let Some(key) = ImageId::from_i64(img) else {
+        return 0;
+    };
+    IMAGES.with(|s| i64::from(s.borrow_mut().remove(key).is_some()))
 }
 
 // --- text rendering (TrueType via fontdue) ----------------------------------
@@ -1359,8 +1995,8 @@ impl PhysSlot {
         if batch.is_null() {
             return PHYS_OWN.with(f);
         }
-        // SAFETY: as for the world - the owner is blocked in `thread::scope`
-        // until this worker joins, so its cell is alive and untouched.
+        // SAFETY: as for the world - the owner is blocked in `Latch::wait`
+        // until this job reports done, so its cell is alive and untouched.
         unsafe {
             with_par_cell(
                 batch,
@@ -1656,7 +2292,7 @@ impl NavSlot {
             return NAV_OWN.with(f);
         }
         // SAFETY: the pointer came from `aurora_run_parallel` on the owner
-        // thread, which is blocked in `thread::scope` until this worker joins.
+        // thread, which is blocked in `Latch::wait` until this job reports done.
         unsafe {
             with_par_cell(
                 batch,
@@ -1976,6 +2612,29 @@ impl Store {
         while self.chunks.len() * ROWS_PER_CHUNK < rows {
             self.chunks
                 .push(vec![0u8; ROWS_PER_CHUNK * self.size].into_boxed_slice());
+            // A fresh chunk is 256 rows nobody owns. Marking it dead is what
+            // lets a sanitiser see a read of a row this store never handed out:
+            // to the allocator the chunk is one live object, so without this
+            // every byte of it is legal to touch. See `crate::asan`.
+            if let Some(c) = self.chunks.last() {
+                asan::poison_slice(c);
+            }
+        }
+    }
+
+    /// Mark one row LIVE. Called where a row acquires an owner.
+    fn unpoison_row(&self, row: usize) {
+        if asan::enabled() {
+            asan::unpoison(self.row_ptr(row), self.size);
+        }
+    }
+
+    /// Mark one row DEAD. Called where a row is vacated, so that reading a
+    /// despawned entity's component through a pointer a query handed out is a
+    /// report rather than the last tenant's bytes.
+    fn poison_row(&self, row: usize) {
+        if asan::enabled() {
+            asan::poison(self.row_ptr(row), self.size);
         }
     }
 
@@ -1997,6 +2656,9 @@ impl Store {
                     Some(f) => {
                         let f = f as usize;
                         self.owner[f] = idx;
+                        // Live again BEFORE it is written to: the zeroing below
+                        // is a write, and a poisoned row would report it.
+                        self.unpoison_row(f);
                         // A reused row still holds the last tenant's bytes, and
                         // `put` only copies what it was given - a smaller value
                         // would leave the rest of them showing through.
@@ -2007,6 +2669,8 @@ impl Store {
                         let r = self.owner.len();
                         self.owner.push(idx);
                         self.grow_to(r + 1);
+                        // A brand-new row out of a freshly poisoned chunk.
+                        self.unpoison_row(r);
                         r
                     }
                 };
@@ -2046,7 +2710,34 @@ impl Store {
         self.free_rows.push(r as u32);
         self.row_of[idx as usize] = NO_ROW;
         self.live -= 1;
+        // The row is a hole now. A `&mut` component binding handed out before
+        // the despawn still points at it, and reading through one is the defect
+        // item 23 is about - so say the bytes are dead.
+        self.poison_row(r);
         true
+    }
+
+    /// `(row, owner)` for every row that currently belongs to an entity.
+    ///
+    /// `owner` HAS HOLES. `remove` vacates a row in place rather than swapping
+    /// the last one into it, because moving a row moves it out from under a
+    /// pointer some open loop is holding - so a vacated row stays where it is,
+    /// marked `NO_OWNER`, until `put` reuses it.
+    ///
+    /// Every walk of `owner` therefore has to skip them, and one of the two did
+    /// not: `scene_save` walked it raw and looked up `gen[NO_OWNER]`, i.e.
+    /// `gen[4294967295]`. Saving a world that had ever despawned anything was an
+    /// index-out-of-bounds panic - and that panic crosses `extern "C"`, so what
+    /// the user saw was `failed to initiate panic, error 5, aborting` with the
+    /// message gone.
+    ///
+    /// One iterator both callers use, so neither can forget the filter.
+    fn live_rows(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.owner
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, idx)| idx != NO_OWNER)
     }
 }
 
@@ -2080,10 +2771,15 @@ struct World {
     /// SHARED world rather than the calling thread's own. Without an identity in
     /// the key, a thread holding a frame built against one world could be handed
     /// it back for another world that happened to reach the same structure
-    /// count, and that frame's pointers name the wrong storage. Today's scoped
-    /// workers are spawned fresh per batch, so it cannot happen - but that is a
-    /// property of how the batch is implemented, not of the cache, and this
-    /// makes it a property of the cache.
+    /// count, and that frame's pointers name the wrong storage.
+    ///
+    /// THIS NOW CARRIES REAL WEIGHT. It was written when workers were spawned
+    /// fresh for every batch, so a worker's cache could not outlive one world -
+    /// "a property of how the batch is implemented, not of the cache". The pool
+    /// makes workers persist for the process, so a worker's retired frames DO
+    /// outlive a `world_clear` or a `scene_load` on the owner thread, and the id
+    /// (plus the structure count, which both of those bump) is the only thing
+    /// standing between a cache hit and a pointer into freed storage.
     id: u64,
     /// Bumped whenever the MATCH SET of some query could have changed: a spawn,
     /// a despawn, a component row created or removed. NOT bumped by writing a
@@ -2279,23 +2975,49 @@ thread_local! {
 
 const NO_POS: u32 = u32::MAX;
 
+/// WHY an entity has stopped being a legitimate target of the loops that are
+/// running.
+///
+/// Three ways, and which loops care depends on which one it is. Spelled out as a
+/// type rather than passed as `Option<component>`, because the two component
+/// cases are not the same question: one asks which loops REQUIRED it, the other
+/// which loops EXCLUDED it, and an `Option` has nowhere to put that.
+#[derive(Clone, Copy)]
+enum Disqualified {
+    /// The entity is gone. Every open loop must stop visiting it.
+    Despawned,
+    /// It lost a component. Only loops that selected ON that component care.
+    LostRequired(i64),
+    /// It GAINED a component. Only loops that excluded that component care -
+    /// and it stops qualifying for those exactly as surely as losing a required
+    /// one does.
+    GainedExcluded(i64),
+}
+
 /// Stop every OPEN query loop from visiting an entity that has just stopped
 /// qualifying for it.
 ///
-/// `tid` is `None` for a despawn - which disqualifies the entity everywhere -
-/// and `Some(component)` for a detach, which only matters to loops that
-/// selected on that component.
-///
 /// Nothing is ever ADDED to an open frame. A query's match set is fixed when it
 /// opens, so an entity that newly qualifies mid-loop is picked up by the next
-/// pass, and only loss of qualification needs handling.
-fn query_forget(idx: u32, tid: Option<i64>) {
+/// pass, and only LOSS of qualification needs handling.
+///
+/// "Loss of qualification" was read as "loss of a component", and it is not: an
+/// entity that gains a component the loop wrote `!T` about has stopped
+/// qualifying just as completely. Measured before this: five entities matched
+/// `query<Entity, &A, !Dead>`, the body attached `Dead` to four of them from the
+/// first iteration, and the loop visited all five. The symmetric case - the body
+/// DETACHING `A` - was handled correctly, so the half that was missing was
+/// exactly the half nobody had written a test for.
+fn query_forget(idx: u32, why: Disqualified) {
     QUERY.with(|q| {
         for f in q.borrow_mut().iter_mut() {
-            if let Some(t) = tid {
-                if !f.required.contains(&t) {
-                    continue;
-                }
+            let concerns_this_loop = match why {
+                Disqualified::Despawned => true,
+                Disqualified::LostRequired(t) => f.required.contains(&t),
+                Disqualified::GainedExcluded(t) => f.excluded.contains(&t),
+            };
+            if !concerns_this_loop {
+                continue;
             }
             if let Some(&p) = f.pos.get(idx as usize) {
                 if p != NO_POS {
@@ -2345,10 +3067,11 @@ thread_local! {
 // its save/restore would be racy across threads (leaving a pointer to a dead
 // stack frame behind).
 //
-// Lifetime: the pointer is only ever observed by threads created inside the
-// `thread::scope` that owns the `ParWorld`, and `thread::scope` joins them all
-// before that owner's frame returns. So a live `PAR_WORLD` always points at a
-// live `ParWorld`, by construction, with no save/restore protocol at all.
+// Lifetime: the pointer is observed only by a pool worker executing a job of
+// that batch, and the owner is blocked in `Latch::wait` until every job of the
+// layer has reported done - which each does only AFTER clearing its own
+// `PAR_WORLD`. So a non-null `PAR_WORLD` always points at a live `ParWorld`,
+// with no save/restore protocol at all.
 //
 // SAFETY also rests on the section 6.2 data-race-freedom theorem the compiler
 // already enforces: two systems run concurrently only when their component
@@ -2402,12 +3125,22 @@ pub(crate) const CELL_RNG: usize = 5;
 pub(crate) const CELL_FIXED_DT: usize = 6;
 pub(crate) const CELL_VIRTUAL_TIME: usize = 7;
 pub(crate) const CELL_FIXED: usize = 8;
-pub(crate) const ROUTED_CELLS: usize = 9;
+pub(crate) const CELL_BINDINGS: usize = 9;
+pub(crate) const CELL_INPUT_SUPPRESS: usize = 10;
+pub(crate) const CELL_INPUT_PREV: usize = 11;
+/// The gamepads. `aurora-window` sits BELOW this crate, so `pad.rs` cannot ask
+/// the scheduler which cell to read - it exposes `own_cell()` and `route()`, and
+/// the scheduler hands the owner's cell to each worker for the duration of a
+/// job. Without it `pad_connected` answers 0 and every stick answers 0.0 to
+/// every system in a parallel layer: legal values that every caller handles.
+pub(crate) const CELL_PADS: usize = 12;
+pub(crate) const ROUTED_CELLS: usize = 13;
 
-/// A `*const ParWorld` that may be moved into a scoped worker thread.
+/// A `*const ParWorld` that may be sent to a pool worker.
 ///
-/// SAFETY: the pointee is only reached through `ParWorld`'s own `Mutex`, and
-/// `thread::scope` joins every holder before the pointee's frame ends.
+/// SAFETY: the pointee is only reached through `ParWorld`'s own `Mutex`, and the
+/// dispatcher blocks in `Latch::wait` until every job holding one has cleared it
+/// and reported done, so no holder outlives the pointee's frame.
 #[derive(Clone, Copy)]
 struct ParWorldPtr(*const ParWorld);
 unsafe impl Send for ParWorldPtr {}
@@ -2441,8 +3174,9 @@ pub(crate) fn par_batch() -> *const ParWorld {
 ///
 /// SAFETY: `p` must be `ParWorld::nav` or `ParWorld::phys3` from `par_batch()`,
 /// cast back to the type that module put in. Both were taken from the owner's
-/// own `thread_local!`, and `thread::scope` cannot return until every worker is
-/// joined, so the owner - blocked in that join - keeps them alive and untouched.
+/// own `thread_local!`, and the dispatcher cannot return until every job of the
+/// layer has reported done, so the owner - blocked in `Latch::wait` - keeps them
+/// alive and untouched.
 pub(crate) unsafe fn with_par_cell<T, R>(
     p: *const ParWorld,
     cell: *const T,
@@ -2463,10 +3197,10 @@ fn with_world<R>(f: impl FnOnce(&mut World) -> R) -> R {
     if p.is_null() {
         WORLD.with(|w| f(&mut w.borrow_mut()))
     } else {
-        // SAFETY: `p` was installed by `run_batch` on this very thread and the
-        // owning `thread::scope` cannot return until this thread is joined, so
-        // the `ParWorld` and its world are still alive. The lock guards
-        // concurrent structural access to the shared world.
+        // SAFETY: `p` was installed by `run_job` on this very thread and the
+        // dispatcher cannot return until this job reports done, so the
+        // `ParWorld` and its world are still alive. The lock guards concurrent
+        // structural access to the shared world.
         let par = unsafe { &*p };
         let _guard = par.lock.lock().unwrap();
         f(unsafe { &mut *par.world })
@@ -2484,7 +3218,7 @@ pub extern "C" fn aurora_despawn(e: i64) {
     // inside the loop that found it is the most ordinary line in a game, and
     // without this the body went on running for a corpse - reading and writing
     // component bytes that no longer belong to anyone.
-    query_forget(ent_index(e), None);
+    query_forget(ent_index(e), Disqualified::Despawned);
 }
 
 /// A use of a handle whose entity is gone.
@@ -2536,7 +3270,7 @@ pub extern "C" fn aurora_entity_alive(e: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn aurora_store_component(e: i64, tid: i64, ptr: *const u8, size: i64) {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, size.max(0) as usize) };
-    with_world(|w| {
+    let created = with_world(|w| {
         if !w.alive(e) {
             stale(e, "attaching a component")
         }
@@ -2544,10 +3278,24 @@ pub unsafe extern "C" fn aurora_store_component(e: i64, tid: i64, ptr: *const u8
         // Only a CREATED row is a membership change. Overwriting a value moves
         // no row and changes no query's answer, and counting it as structural
         // would invalidate every cached query every time anything moved.
-        if w.stores.entry(tid).or_default().put(idx, bytes) {
+        let created = w.stores.entry(tid).or_default().put(idx, bytes);
+        if created {
             w.structure += 1;
         }
+        created
     });
+    // A loop that wrote `!T` about this component must stop visiting this
+    // entity: it now carries the thing the loop selected AGAINST, so it is no
+    // more a legitimate target than one that lost a required component.
+    //
+    // Only when a row was CREATED. Overwriting a component the entity already
+    // had changes no membership - it was already excluded from those loops and
+    // is not in their match sets - and walking the open frames on every
+    // component write would put back a per-write cost the batched columns exist
+    // to remove.
+    if created {
+        query_forget(ent_index(e), Disqualified::GainedExcluded(tid));
+    }
 }
 
 /// Take one component off an entity that goes on existing.
@@ -2567,7 +3315,7 @@ pub extern "C" fn aurora_drop_component(e: i64, tid: i64) {
     // Any loop that selected on this component must stop visiting this entity:
     // it no longer matches, and its pointer for that column now names a row
     // that belongs to nobody.
-    query_forget(ent_index(e), Some(tid));
+    query_forget(ent_index(e), Disqualified::LostRequired(tid));
 }
 
 /// A pointer to the component's bytes, or null when this entity does not carry
@@ -2655,13 +3403,12 @@ pub unsafe extern "C" fn aurora_query_begin(
             return Vec::new();
         };
         driver
-            .owner
-            .iter()
-            .copied()
             // A vacated row belongs to nobody. Removal leaves the row in place
             // rather than swapping the last one into it, because moving a row
-            // moves it out from under a pointer some open loop is holding.
-            .filter(|&idx| idx != NO_OWNER)
+            // moves it out from under a pointer some open loop is holding - so
+            // `owner` has holes, and `live_rows` is the one place that knows it.
+            .live_rows()
+            .map(|(_, idx)| idx)
             .filter(|&idx| {
                 ids.iter()
                     .all(|t| *t == drive || w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
@@ -2784,6 +3531,12 @@ pub extern "C" fn aurora_query_end() {
                 "query_end with no query open: the loop stack is unbalanced"
             ));
         };
+        if q.is_empty() {
+            // The last loop is closing, so nothing holds a pointer into the
+            // columns a `world_clear` or `scene_load` parked while it ran. See
+            // `replace_world`.
+            GRAVEYARD.with(|g| g.borrow_mut().clear());
+        }
         frame
     });
     // Retire it into the pool, so the next loop of the same shape can have it
@@ -2852,16 +3605,85 @@ pub extern "C" fn aurora_entity_count() -> i64 {
 /// actually what happens.
 #[no_mangle]
 pub extern "C" fn aurora_world_clear() {
-    with_world(|w| w.clear());
-    QUERY.with(|q| {
-        for f in q.borrow_mut().iter_mut() {
+    replace_world(|w| w.clear());
+}
+
+/// Destroy the world's component storage wholesale, safely.
+///
+/// TWO builtins do this - `world_clear` empties the world in place, and
+/// `scene_load` replaces it outright - and both invalidate every pointer any
+/// open query loop is holding. That makes them one operation with two callers,
+/// and while they were two pieces of code they did not agree: `world_clear`
+/// zeroed the open frames' liveness bytes and dropped the retired ones, and
+/// `scene_load` did neither. `scene_load` from inside a query loop was therefore
+/// a use-after-free - measured, 3 runs of 3 aborting with "corrupted
+/// double-linked list", one of them first printing a sum read out of freed
+/// chunks. A comment in `world_clear` saying "and `scene_load` must do this too"
+/// would have been an admission that nothing made it.
+///
+/// Order matters and is the reason this is a function rather than a rule:
+///
+/// 1. Every OPEN frame's liveness bytes go to zero, so each remaining iteration
+///    of every running loop SKIPS instead of reading a row that is about to stop
+///    existing. The frames themselves stay - the compiled loop holds pointers
+///    into them, so dropping one is the very use-after-free being prevented.
+/// 2. The retired frames (`QCACHE`) are dropped. They hold addresses into stores
+///    that are about to go away. The `structure`/`id` check alone would stop one
+///    ever being handed out again, but a level transition is exactly when
+///    keeping dead addresses around buys nothing.
+/// 3. ONLY THEN is the old world dropped, by `destroy`.
+///
+/// This is per-THREAD, and deliberately so: `QUERY` and `QCACHE` belong to the
+/// calling thread, and reaching into another worker's liveness bytes would race
+/// with that worker's compiled loop reading them. Race freedom here is a
+/// compile-time property - a system that reaches `world_clear` or `scene_load`
+/// writes every component, so section 6.2 refuses to put it in a layer beside
+/// anything that touches one.
+fn replace_world(destroy: impl FnOnce(&mut World)) {
+    let open = QUERY.with(|q| {
+        let mut q = q.borrow_mut();
+        for f in q.iter_mut() {
             f.live.fill(0);
         }
+        !q.is_empty()
     });
-    // Retired frames hold pointers into stores that have just been dropped. The
-    // version bump alone would stop them ever being handed out, but a level
-    // transition is exactly when keeping dead addresses around buys nothing.
     QCACHE.with(|c| c.borrow_mut().clear());
+    with_world(|w| {
+        // AND THE STORAGE OUTLIVES THE LOOP THAT IS STILL POINTING AT IT.
+        //
+        // Marking the matches dead stops the NEXT iteration. It cannot stop the
+        // REST OF THIS ONE: the compiled loop tests the liveness byte once, at
+        // the top of the body, so a body that calls `world_clear()` and then
+        // touches its own `&mut` binding is holding a pointer into a chunk this
+        // call is about to free. Measured before this: 20000 entities, a loop
+        // whose first iteration calls `scene_load` and then does `p.x += 1`,
+        // aborted with glibc "corrupted double-linked list" in 3 runs of 5 and
+        // printed a sum read out of freed chunks in the other 2 - WITH the
+        // liveness bytes already zeroed.
+        //
+        // A liveness test per statement would be the other answer, and it is the
+        // wrong one: it puts the cost of the check on every write in the
+        // language to make one exotic line safe. Keeping the columns alive is
+        // free until it happens, and chunks never move, so the write lands in
+        // storage that belongs to nobody and is read by nothing - which is
+        // exactly what "this entity no longer exists" should mean.
+        //
+        // Only while a loop is open, so an ordinary level transition frees
+        // immediately; and released by `query_end` when the last one closes, so
+        // it is one world's columns at a time, not a leak.
+        if open {
+            let parked = std::mem::take(&mut w.stores);
+            GRAVEYARD.with(|g| g.borrow_mut().push(parked));
+        }
+        destroy(w);
+    });
+}
+
+thread_local! {
+    /// Component storage that a query loop may still be writing into, kept alive
+    /// until the last open loop closes. See `replace_world`.
+    static GRAVEYARD: RefCell<Vec<std::collections::HashMap<i64, Store>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// The systems in a layer whose run conditions say yes, in order.
@@ -2877,8 +3699,13 @@ pub extern "C" fn aurora_world_clear() {
 /// # Safety
 /// Both slices must be the same length, and every non-zero entry of `conds` must
 /// be a live `extern "C" fn() -> i64`.
-unsafe fn enabled(fns: &[usize], conds: &[usize]) -> Vec<usize> {
+/// Each survivor keeps its SLOT - its position in the layer as the compiler laid
+/// it out - because that is what decides which worker runs it, and a system that
+/// changed worker whenever an unrelated system's condition flipped would arrive
+/// at a cold query cache.
+unsafe fn enabled(fns: &[usize], conds: &[usize]) -> Vec<(usize, usize)> {
     fns.iter()
+        .enumerate()
         .zip(conds)
         .filter(|(_, &c)| {
             c == 0 || {
@@ -2886,7 +3713,7 @@ unsafe fn enabled(fns: &[usize], conds: &[usize]) -> Vec<usize> {
                 cond() != 0
             }
         })
-        .map(|(&f, _)| f)
+        .map(|((slot, &f), _)| (slot, f))
         .collect()
 }
 
@@ -2906,7 +3733,7 @@ pub unsafe extern "C" fn aurora_run_parallel(fns: *const usize, conds: *const us
     if n == 0 {
         return;
     }
-    let addrs: Vec<usize> = unsafe {
+    let addrs: Vec<(usize, usize)> = unsafe {
         enabled(
             std::slice::from_raw_parts(fns, n),
             std::slice::from_raw_parts(conds, n),
@@ -2918,7 +3745,7 @@ pub unsafe extern "C" fn aurora_run_parallel(fns: *const usize, conds: *const us
     }
     if n == 1 {
         // One system in the layer: run it inline, no threads or routing needed.
-        let f: extern "C" fn() = unsafe { std::mem::transmute(addrs[0]) };
+        let f: extern "C" fn() = unsafe { std::mem::transmute(addrs[0].1) };
         f();
         return;
     }
@@ -2934,7 +3761,7 @@ pub unsafe extern "C" fn aurora_run_parallel(fns: *const usize, conds: *const us
     WORLD.with(|w| {
         // `as_ptr` yields `*mut World` without taking a RefCell borrow, so the
         // worker threads (which route through `PAR_WORLD` + lock) are the only
-        // accessors during the scope; this thread just blocks in the join.
+        // accessors while the layer runs; this thread just blocks on the latch.
         //
         // The other subsystems are handed over the same way and for the same
         // reason: a worker that cannot see them answers every question about
@@ -3144,11 +3971,6 @@ pub unsafe extern "C" fn aurora_run_fixed(
     steps
 }
 
-/// Run `addrs` concurrently, each worker bound to `par` for the duration.
-///
-/// The binding is installed on the worker threads only, so no thread outside
-/// this scope can ever observe it, and `thread::scope` guarantees every worker
-/// is joined before `par`'s frame goes away.
 /// Every routed subsystem's cell on THIS thread, for handing to workers.
 ///
 /// One line per subsystem, in one place. A subsystem missing from here is a
@@ -3166,22 +3988,202 @@ fn routed_cells() -> [*const (); ROUTED_CELLS] {
     c[CELL_FIXED_DT] = crate::data::own_fixed_dt();
     c[CELL_VIRTUAL_TIME] = crate::data::own_virtual_time();
     c[CELL_FIXED] = FIXED_OWN.with(|c| c as *const _ as *const ());
+    c[CELL_BINDINGS] = BINDINGS_OWN.with(|b| b as *const _ as *const ());
+    c[CELL_INPUT_SUPPRESS] = INPUT_SUPPRESS_OWN.with(|b| b as *const _ as *const ());
+    c[CELL_INPUT_PREV] = INPUT_PREV_OWN.with(|b| b as *const _ as *const ());
+    c[CELL_PADS] = aurora_window::pad::own_cell();
     c
 }
 
-fn run_batch(par: ParWorldPtr, addrs: &[usize]) {
-    std::thread::scope(|scope| {
-        for &a in addrs {
-            scope.spawn(move || {
-                PAR_WORLD.with(|c| c.set(par.get()));
-                // SAFETY: `a` is a finalized native function address; `usize` is
-                // `Send`. System bodies access the world only through the
-                // routing layer above.
-                let f: extern "C" fn() = unsafe { std::mem::transmute(a) };
-                f();
-            });
+// --- the worker pool -------------------------------------------------------
+//
+// A layer used to be `thread::scope` with one `spawn` per system, EVERY LAYER OF
+// EVERY FRAME. Two costs, and the second is far the larger:
+//
+//   - creating and joining the threads. Measured with four NO-OP systems in one
+//     layer: 68 us a frame, all of it thread lifecycle;
+//   - a fresh thread has an EMPTY `QCACHE`. A query in a parallel layer
+//     therefore did the whole match walk and pointer build every single frame,
+//     while the same systems run sequentially on the owner thread hit the cache
+//     and did none of it. Measured at 5000 entities with four disjoint systems:
+//     one parallel layer of four, 809 us a frame; the same four as four
+//     sequential layers, 10.6 us. Parallel was 76x SLOWER, and it lost at every
+//     size tried - 100, 1000 and 5000 entities.
+//
+// Workers that OUTLIVE the batch fix both at once: the threads are created once
+// for the process, and next frame a worker's cache is still warm. A system keeps
+// the same worker frame to frame, by its slot in the layer, so "warm" means the
+// frames for that system's own queries.
+
+/// Counts one layer's jobs down to zero.
+///
+/// Not a `Barrier`: that needs every party to arrive, and a layer hands out as
+/// many jobs as it has systems, which is not the number of workers.
+struct Latch {
+    left: std::sync::Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+impl Latch {
+    fn new(n: usize) -> Latch {
+        Latch {
+            left: std::sync::Mutex::new(n),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    fn finish_one(&self) {
+        let mut left = self.left.lock().unwrap();
+        *left -= 1;
+        if *left == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        let mut left = self.left.lock().unwrap();
+        while *left > 0 {
+            left = self.done.wait(left).unwrap();
+        }
+    }
+}
+
+/// One system to run, the batch it belongs to, and the layer it is part of.
+struct Job {
+    addr: usize,
+    par: ParWorldPtr,
+    latch: std::sync::Arc<Latch>,
+}
+
+thread_local! {
+    /// Set on a pool worker and nowhere else.
+    ///
+    /// A batch dispatched from INSIDE a batch must not queue jobs and wait for
+    /// them: with every worker already busy inside such a batch, nobody would be
+    /// left to run them. It runs them inline instead - always legal, because
+    /// section 6.2 has already proved the systems in a layer independent, so any
+    /// order of them produces the same world.
+    static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This dispatching thread's workers, one per SLOT in a layer.
+///
+/// PER DISPATCHING THREAD, and that is not a detail. A layer's systems must all
+/// be running AT THE SAME TIME: section 6.2 proves them independent, so nothing
+/// in a correct program makes one wait for another - but "at most N at once" is
+/// a weaker promise than the one `thread::scope` used to make, and anything that
+/// does rendezvous inside a layer deadlocks under it. A shared process-wide pool
+/// broke exactly that: two threads each running a two-system batch, with all
+/// four systems meeting at a `Barrier`, mapped both batches onto the same two
+/// workers and hung forever - and a third test then failed by timing out waiting
+/// for workers those two were holding.
+///
+/// So the pool is thread-local and GROWS to the widest layer this thread has
+/// dispatched: slot `k` always gets worker `k`, every system of a layer has a
+/// worker of its own, and two threads' batches never share one. The bound is the
+/// number of systems in the program, and the workers exit when the dispatching
+/// thread drops its senders.
+///
+/// Slot rather than "whoever is free" is the other half: a system that moved
+/// between workers would find an empty query cache there, which is the whole
+/// cost this pool exists to remove.
+fn with_pool<R>(need: usize, f: impl FnOnce(&[std::sync::mpsc::SyncSender<Job>]) -> R) -> R {
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        while p.len() < need {
+            let i = p.len();
+            // One job per worker per layer, so a bound of one is enough for the
+            // steady state and a slow worker still cannot make the dispatcher
+            // block before it has handed out the rest.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(4);
+            p.push(tx);
+            std::thread::Builder::new()
+                .name(format!("aurora-system-{i}"))
+                .spawn(move || {
+                    IN_POOL.with(|f| f.set(true));
+                    // Ends when the dispatching thread drops its senders.
+                    while let Ok(job) = rx.recv() {
+                        run_job(&job);
+                        // AFTER the routing is torn down, never before: the
+                        // dispatcher's `ParWorld` is on its stack and dies as
+                        // soon as this releases it.
+                        job.latch.finish_one();
+                    }
+                })
+                .expect("spawning an Aurora system worker");
+        }
+        f(&p[..])
+    })
+}
+
+thread_local! {
+    /// See `with_pool`. Empty on a thread that has never dispatched a layer.
+    static POOL: RefCell<Vec<std::sync::mpsc::SyncSender<Job>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Run one system with the batch owner's state routed to this thread.
+fn run_job(job: &Job) {
+    PAR_WORLD.with(|c| c.set(job.par.get()));
+    // SAFETY: the dispatcher is blocked in `Latch::wait` until this job reports
+    // done, so the owner's pad cell is alive and no other thread is inside it.
+    // The guard restores the previous routing even if the body unwinds.
+    let pads = unsafe { aurora_window::pad::route(par_cell(job.par.get(), CELL_PADS)) };
+    let addr = job.addr;
+    let outcome = std::panic::catch_unwind(move || {
+        // SAFETY: `addr` is a finalized native system address, kept alive by the
+        // caller for the whole call. System bodies reach the world only through
+        // the routing installed above.
+        let f: extern "C" fn() = unsafe { std::mem::transmute(addr) };
+        f();
+    });
+    // Torn down BEFORE the latch is released, so a persistent worker never holds
+    // a pointer into a dispatcher's dead stack frame.
+    drop(pads);
+    PAR_WORLD.with(|c| c.set(std::ptr::null()));
+    if outcome.is_err() {
+        // A worker that unwound out of a system would leave its latch undropped
+        // and the whole program blocked in `wait` with no message. `fatal`
+        // prints and exits, like every other unrecoverable runtime state.
+        fatal(format_args!(
+            "a system panicked on a worker thread; the layer cannot be completed"
+        ));
+    }
+}
+
+/// Run one layer: hand each system to its worker, and wait for the layer.
+fn run_batch(par: ParWorldPtr, addrs: &[(usize, usize)]) {
+    if IN_POOL.with(|f| f.get()) {
+        // Nested inside a batch: run them here rather than queueing behind
+        // workers that are all inside this same batch. See `IN_POOL`.
+        for &(_, a) in addrs {
+            // SAFETY: as in `run_job`; this thread is already routed to `par`.
+            let f: extern "C" fn() = unsafe { std::mem::transmute(a) };
+            f();
+        }
+        return;
+    }
+    let latch = std::sync::Arc::new(Latch::new(addrs.len()));
+    // Slots within one layer are distinct, so `max + 1` workers gives every
+    // system of this layer one of its own - which is what makes a layer
+    // genuinely concurrent rather than merely eventually-run.
+    let need = addrs.iter().map(|&(slot, _)| slot).max().unwrap_or(0) + 1;
+    with_pool(need, |txs| {
+        for &(slot, addr) in addrs {
+            let job = Job {
+                addr,
+                par,
+                latch: std::sync::Arc::clone(&latch),
+            };
+            if txs[slot].send(job).is_err() {
+                fatal(format_args!(
+                    "an Aurora system worker has died; the layer cannot be run"
+                ));
+            }
         }
     });
+    // OUTSIDE `with_pool`, so the thread-local borrow is not held across a wait.
+    latch.wait();
 }
 
 // --- scene system: persist/restore the ECS world ---------------------------
@@ -3226,9 +4228,35 @@ pub unsafe extern "C" fn aurora_scene_save(ptr: *const u8, len: i64) -> i64 {
         }
         let mut triples: Vec<(i64, i64, Vec<u8>)> = Vec::new();
         for (&tid, st) in &w.stores {
-            for (r, &idx) in st.owner.iter().enumerate() {
+            // LIVE ROWS ONLY, through the same iterator the query walk uses.
+            //
+            // `owner` has HOLES: item 23 made `remove` vacate a row in place
+            // rather than swap-remove it, and a vacated row's owner is
+            // `NO_OWNER == u32::MAX`. This loop read `w.gen[idx as usize]` for
+            // every row, so `spawn` + `despawn` + `scene_save` - three lines,
+            // and what a save button does - aborted the process with
+            // `index out of bounds: the len is 1 but the index is 4294967295`
+            // through `panic_cannot_unwind`, which prints no message at all.
+            // Saving a hole would also be wrong on its own terms: it names an
+            // entity that is not in the `live` list above.
+            //
+            // `live_rows()` rather than a `continue` written here, because the
+            // query walk needs exactly the same filter and a second copy of a
+            // rule is a second place for it to go missing.
+            for (r, idx) in st.live_rows() {
+                let Some(&g) = w.gen.get(idx as usize) else {
+                    // A row owned by an entity index the world has no generation
+                    // for is a corrupt store, not a hole. LOUD, and through
+                    // `fatal` rather than an index panic: this is `extern "C"`,
+                    // where a panic aborts with the message thrown away.
+                    fatal(format_args!(
+                        "scene_save: component {tid} row {r} is owned by entity index {idx}, \
+                         which the world has no generation for ({} slots)",
+                        w.gen.len()
+                    ));
+                };
                 let bytes = unsafe { std::slice::from_raw_parts(st.row_ptr(r), st.size) }.to_vec();
-                triples.push((ent_id(idx, w.gen[idx as usize]), tid, bytes));
+                triples.push((ent_id(idx, g), tid, bytes));
             }
         }
         put_i64(&mut b, triples.len() as i64);
@@ -3293,7 +4321,18 @@ pub unsafe extern "C" fn aurora_scene_load(ptr: *const u8, len: i64) -> i64 {
     };
     match parse() {
         Some(w) => {
-            with_world(|world| *world = w);
+            // THE SAME PRIMITIVE `world_clear` USES.
+            //
+            // This dropped every column out from under any open query loop -
+            // the loop's cached pointers named freed chunks and it went on
+            // reading and writing through them. Measured: 3 of 3 runs aborted
+            // with "corrupted double-linked list", and one printed a garbage sum
+            // read out of the freed storage before it died.
+            //
+            // The parse happens FIRST and completely: a file that turns out to
+            // be malformed must leave the world it failed to replace intact, so
+            // nothing is invalidated until there is a world to install.
+            replace_world(|world| *world = w);
             1
         }
         None => 0,
@@ -3417,6 +4456,14 @@ thread_local! {
 // missing file and every play function treats that as a no-op, so the silent
 // build is exactly the one that reports zero plays - which is the failure a
 // check needs to be able to see.
+//
+// AND NEITHER DOES A HANDLE THAT NAMES NOTHING. These counters used to move
+// before the handle was looked up, so `play_sound_handle(9999, 100)` counted a
+// play and `play_music(4242, 100)` set `music_now()` to 4242 for a bed that was
+// never loaded. A check built on that agrees with the exact failure it exists to
+// catch: "the assets were never staged" reads as "twenty-six sounds played".
+// Every play function resolves first now, and a handle other than -1 that
+// resolves to nothing aborts rather than being counted.
 thread_local! {
     static SOUND_PLAYS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static SOUND_LAST: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
@@ -4904,12 +5951,12 @@ thread_local! {
     // between the two, or a second parallel binding table beside this one,
     // which is the same fact in two places and the defect this project has the
     // most history with.
-    static BINDINGS: RefCell<std::collections::HashMap<i64, Vec<i64>>> =
+    static BINDINGS_OWN: RefCell<std::collections::HashMap<i64, Vec<i64>>> =
         RefCell::new(std::collections::HashMap::new());
     // When set, the bind-layer reads (input_down / input_axis) all report "not held",
     // so a game can freeze player actions in one call (e.g. a pause overlay) without
     // touching the raw mouse used by menus.
-    static INPUT_SUPPRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INPUT_SUPPRESS_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Which input codes were held at the last frame boundary, one bit each, so
     // `input_pressed` and `input_released` answer about the EDGE and not the
     // level.
@@ -4925,9 +5972,84 @@ thread_local! {
     // the space past 128, so the width is DERIVED from the code space now -
     // a snapshot narrower than the codes it must hold would silently stop
     // reporting edges for everything above the cut.
-    static INPUT_PREV: std::cell::Cell<[u64; INPUT_WORDS]> =
+    static INPUT_PREV_OWN: std::cell::Cell<[u64; INPUT_WORDS]> =
         const { std::cell::Cell::new([0; INPUT_WORDS]) };
 }
+
+// --- the input layer is the batch owner's, like every other simulation state --
+//
+// INPUT WAS NOT ROUTED, and the failure was the silent one `routed_cells`'
+// own comment warns about. Measured on a worker thread: `input_binding(ACT)`
+// answered -1 and `input_down(ACT)` answered 0, for an action that WAS bound and
+// WAS held. Both are legal values every caller already handles - "no key bound to
+// that action" and "not pressed" - so a system that reads input inside a parallel
+// layer read a dead controller and nothing anywhere said so.
+//
+// Each shim has `LocalKey`'s shape, so every call site below is unchanged. They
+// were never wrong; what they reached for was.
+
+struct BindingsSlot;
+impl BindingsSlot {
+    fn with<R>(
+        &self,
+        f: impl FnOnce(&RefCell<std::collections::HashMap<i64, Vec<i64>>>) -> R,
+    ) -> R {
+        let batch = par_batch();
+        if batch.is_null() {
+            return BINDINGS_OWN.with(f);
+        }
+        // SAFETY: as for the world - `par_batch()` was installed on this thread
+        // by the batch, whose owner is blocked until every worker is done, so
+        // its cell is alive; `with_par_cell` takes the batch lock around it.
+        unsafe {
+            with_par_cell(
+                batch,
+                par_cell(batch, CELL_BINDINGS)
+                    as *const RefCell<std::collections::HashMap<i64, Vec<i64>>>,
+                f,
+            )
+        }
+    }
+}
+const BINDINGS: BindingsSlot = BindingsSlot;
+
+struct SuppressSlot;
+impl SuppressSlot {
+    fn with<R>(&self, f: impl FnOnce(&std::cell::Cell<bool>) -> R) -> R {
+        let batch = par_batch();
+        if batch.is_null() {
+            return INPUT_SUPPRESS_OWN.with(f);
+        }
+        // SAFETY: see `BindingsSlot::with`.
+        unsafe {
+            with_par_cell(
+                batch,
+                par_cell(batch, CELL_INPUT_SUPPRESS) as *const std::cell::Cell<bool>,
+                f,
+            )
+        }
+    }
+}
+const INPUT_SUPPRESS: SuppressSlot = SuppressSlot;
+
+struct InputPrevSlot;
+impl InputPrevSlot {
+    fn with<R>(&self, f: impl FnOnce(&std::cell::Cell<[u64; INPUT_WORDS]>) -> R) -> R {
+        let batch = par_batch();
+        if batch.is_null() {
+            return INPUT_PREV_OWN.with(f);
+        }
+        // SAFETY: see `BindingsSlot::with`.
+        unsafe {
+            with_par_cell(
+                batch,
+                par_cell(batch, CELL_INPUT_PREV) as *const std::cell::Cell<[u64; INPUT_WORDS]>,
+                f,
+            )
+        }
+    }
+}
+const INPUT_PREV: InputPrevSlot = InputPrevSlot;
 
 /// How many 64-bit words the edge snapshot needs to cover every input code.
 const INPUT_WORDS: usize = (INPUT_CODE_MAX as usize).div_ceil(64);
@@ -5629,57 +6751,209 @@ thread_local! {
 
 /// A blob access that cannot be served. Aborts, for the same reason `stale` does:
 /// every sentinel this could return is a number some caller already handles.
-fn blob_fault(h: i64, i: i64, what: &str) -> ! {
+///
+/// `n` is how many floats the access wanted, so a single element and a bulk span
+/// report through the SAME diagnostic rather than through two that can drift.
+fn blob_fault(h: i64, at: i64, n: i64, what: &str) -> ! {
+    // A one-float access is an INDEX; anything else is a range. Same function,
+    // so the two can never disagree about what a blob fault says.
+    let span = if n == 1 {
+        format!("index {at}")
+    } else {
+        format!("floats {at}..{} ({n} of them)", at.saturating_add(n))
+    };
     fatal(format_args!(
-        "{what} on f32 blob {h}, index {i}.\n\
+        "{what} on f32 blob {h}, {span}.\n\
          \x20 Either that blob has been freed, or it never named one, or the\n\
-         \x20 index is past its length.\n\
+         \x20 range is not wholly inside its length.\n\
          \x20 `f32_blob_len(b)` gives the length; `f32_blob_alive(b)` says\n\
          \x20 whether the handle still names a blob."
     ))
 }
 
-/// Resolve a handle and an index to an address, or abort saying which failed.
-fn blob_at(h: i64, i: i64, what: &str) -> *mut f32 {
+/// Resolve a handle and the span `at .. at + n` to its base address, or abort
+/// saying which part failed.
+///
+/// THE one resolution-and-bounds point for every blob access, single or bulk.
+/// A negative `at` or `n` is REFUSED, never clamped: the netcode's own per-float
+/// accessors clamped with `.max(0) as usize`, so a write to index -1 landed on
+/// element 0 and the two halves of one job disagreed about the same input.
+///
+/// A range that runs past the end is refused rather than TRUNCATED. A short read
+/// that silently answers fewer floats is how a game reads half a state and
+/// believes it - the caller cannot tell a 32-float state from the first 5 floats
+/// of one, because both come back as "success".
+///
+/// `n == 0` is legal, including at `at == len`: an empty move is a no-op, not an
+/// error, so a loop that happens to have nothing left to copy does not have to
+/// special-case its last iteration.
+fn blob_span(h: i64, at: i64, n: i64, what: &str) -> *mut f32 {
     let Some(key) = BlobId::from_i64(h) else {
-        blob_fault(h, i, what)
+        blob_fault(h, at, n, what)
     };
-    if i < 0 {
-        blob_fault(h, i, what);
+    if at < 0 || n < 0 {
+        blob_fault(h, at, n, what);
     }
     BLOBS.with(|b| {
         let b = b.borrow();
         let Some(blob) = b.get(key) else {
-            blob_fault(h, i, what)
+            blob_fault(h, at, n, what)
         };
         let (ptr, len) = blob.parts();
-        if i as usize >= len {
-            blob_fault(h, i, what);
+        // Both are non-negative i64, so the sum cannot overflow u64 and this is
+        // the whole bound: `at + n <= len`.
+        if (at as u64) + (n as u64) > len as u64 {
+            blob_fault(h, at, n, what);
         }
-        unsafe { ptr.add(i as usize) }
+        unsafe { ptr.add(at as usize) }
     })
 }
 
 /// Read the `i`-th `f32` of a blob, widened to `f64`.
 #[no_mangle]
 pub extern "C" fn aurora_f32_load(h: i64, i: i64) -> f64 {
-    unsafe { *blob_at(h, i, "reading") as f64 }
+    unsafe { *blob_span(h, i, 1, "reading") as f64 }
 }
 
 /// Write `v` (narrowed to `f32`) as the `i`-th `f32` of a blob.
 #[no_mangle]
 pub extern "C" fn aurora_f32_store(h: i64, i: i64, v: f64) {
-    unsafe { *blob_at(h, i, "writing") = v as f32 };
+    unsafe { *blob_span(h, i, 1, "writing") = v as f32 };
 }
 
 /// Allocate a zeroed `f32` blob of `len` floats.
 ///
 /// How a game gives a non-networked actor - a bot - its own persistent sim
 /// state, so the SAME `sim_step` that moves players can move it too.
+///
+/// A length this machine cannot allocate is a DIAGNOSTIC, not a crash. It used
+/// to be `vec![0.0f32; n]`, which panics on capacity overflow and aborts on a
+/// failed allocation - and a `panic!` cannot cross `extern "C"`, so
+/// `f32_blob(9223372036854775807)` died with SIGABRT, a core dump and a Rust
+/// backtrace naming `raw_vec/mod.rs` rather than the program's own call. That is
+/// exactly the class AUDIT item 10 closed, and this was the one place still
+/// breaking it. `try_reserve_exact` reports BOTH failures as a value, so the
+/// runtime's one way to die (`fatal`) handles them.
+///
+/// A NEGATIVE length aborts too, rather than quietly yielding an empty blob:
+/// every other blob entry point refuses a negative rather than clamping it, and
+/// a caller who computed `-1` floats has a bug that an empty blob hides until
+/// the first read of it faults somewhere else.
 #[no_mangle]
 pub extern "C" fn aurora_f32_blob(len: i64) -> i64 {
-    let n = if len < 0 { 0 } else { len as usize };
-    BLOBS.with(|b| b.borrow_mut().insert(Blob::Owned(vec![0.0f32; n])).to_i64())
+    if len < 0 {
+        fatal(format_args!(
+            "f32_blob({len}): a blob cannot hold a negative number of floats.\n\
+             \x20 The length was computed as {len}; a blob of no floats is `f32_blob(0)`."
+        ));
+    }
+    let n = len as usize;
+    let mut v: Vec<f32> = Vec::new();
+    if v.try_reserve_exact(n).is_err() {
+        fatal(format_args!(
+            "f32_blob({len}) could not be allocated: {} floats is {} bytes.\n\
+             \x20 Either the length is wrong, or this machine cannot hold it.",
+            len,
+            (len as i128) * 4
+        ));
+    }
+    // Cannot reallocate: the capacity is already there.
+    v.resize(n, 0.0);
+    BLOBS.with(|b| b.borrow_mut().insert(Blob::Owned(v)).to_i64())
+}
+
+/// Set `n` floats of `b` starting at `at` to `v`. Answers how many were written.
+///
+/// The bulk sibling of `f32_store`, resolving through the same `blob_span`, so a
+/// fill and a single write agree about every bound. `n == 0` writes nothing and
+/// answers 0; anything out of range aborts rather than filling the part that fits.
+#[no_mangle]
+pub extern "C" fn aurora_f32_fill(h: i64, at: i64, n: i64, v: f64) -> i64 {
+    let p = blob_span(h, at, n, "filling");
+    let x = v as f32;
+    for i in 0..n as usize {
+        unsafe { *p.add(i) = x };
+    }
+    n
+}
+
+/// Copy `n` floats from `src[src_at..]` into `dst[dst_at..]`. Answers `n`.
+///
+/// The SAME blob is allowed for both, and an overlapping move is correct in
+/// either direction: `ptr::copy` is `memmove`, and an overlapping move is exactly
+/// what shifting a ring buffer or scrolling a history window does. Two `&mut`
+/// into one `Vec` cannot be expressed safely, which is why this is one host
+/// function rather than a loop of `f32_load`/`f32_store` in the program.
+///
+/// Answers `n` rather than a possibly-smaller count: a range that does not fit
+/// is REFUSED by `blob_span`, so a short copy never happens and a caller reading
+/// the result can only ever see the number it asked for. Netcode's bulk
+/// accessors, which bound against a channel as well as a blob, are the ones that
+/// answer less than they were asked.
+#[no_mangle]
+pub extern "C" fn aurora_f32_copy(dst: i64, dst_at: i64, src: i64, src_at: i64, n: i64) -> i64 {
+    // Resolve BOTH before writing either: a fault half way through a copy would
+    // leave the destination holding a mixture of old and new floats.
+    let s = blob_span(src, src_at, n, "copying from");
+    let d = blob_span(dst, dst_at, n, "copying into");
+    unsafe { std::ptr::copy(s, d, n as usize) };
+    n
+}
+
+/// Read `out.len()` floats of `b` starting at `at` into an Aurora `[f64; n]`,
+/// widening each. Answers how many were read.
+///
+/// The count comes from the ARRAY's own type, not from a second argument, so a
+/// caller cannot ask for more floats than the destination holds - the shape of
+/// bug that a `(ptr, len)` pair invites and that nothing on the blob side could
+/// have caught.
+///
+/// # Safety
+/// `out` must point to `n` writable `f64`s. The backend passes an Aurora array's
+/// address and its compile-time length, so this holds by construction at every
+/// call site the table lowers.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_f32_read(h: i64, at: i64, out: *mut f64, n: i64) -> i64 {
+    let p = blob_span(h, at, n, "reading");
+    for i in 0..n as usize {
+        unsafe { *out.add(i) = *p.add(i) as f64 };
+    }
+    n
+}
+
+/// Write an Aurora `[f64; n]` into `b` starting at `at`, narrowing each to `f32`.
+/// Answers how many were written.
+///
+/// The missing half of the composition AUDIT item 18 names: `net_send_input`
+/// takes an ARRAY and `net_set_bot_state` takes a BLOB, and nothing converted
+/// between them, so every game closed the gap with a hand-rolled per-float loop -
+/// which is precisely the loop a clamped negative index is dangerous inside.
+///
+/// # Safety
+/// `src` must point to `n` initialized `f64`s; see [`aurora_f32_read`].
+#[no_mangle]
+pub unsafe extern "C" fn aurora_f32_write(h: i64, at: i64, src: *const f64, n: i64) -> i64 {
+    let p = blob_span(h, at, n, "writing");
+    for i in 0..n as usize {
+        unsafe { *p.add(i) = *src.add(i) as f32 };
+    }
+    n
+}
+
+/// Allocate a blob holding exactly the floats of an Aurora `[f64; n]`.
+///
+/// `f32_blob(n)` then `f32_write(b, 0, xs)` in one call, and the only way to get
+/// an initialized blob without a window in which it is zeroed. Aborts on a length
+/// this machine cannot allocate, exactly as `f32_blob` does - the check is that
+/// function's, not a second copy of it.
+///
+/// # Safety
+/// `src` must point to `n` initialized `f64`s; see [`aurora_f32_read`].
+#[no_mangle]
+pub unsafe extern "C" fn aurora_f32_blob_of(src: *const f64, n: i64) -> i64 {
+    let h = aurora_f32_blob(n);
+    unsafe { aurora_f32_write(h, 0, src, n) };
+    h
 }
 
 /// How many floats a blob holds, or -1 if the handle names none.
@@ -6037,10 +7311,83 @@ pub unsafe extern "C" fn aurora_play_wav(ptr: *const u8, len: i64) -> i64 {
     1
 }
 
+/// A decoded sound: mono `f32` samples resampled ONCE to the device rate, shared
+/// by `Arc` so every later play is copy-free (no per-shot resample or alloc).
+type Sound = std::sync::Arc<Vec<f32>>;
+
+pub(crate) type SoundId = aurora_slot::Key<Sound>;
+
 thread_local! {
-    // Decoded sound cache: mono f32 samples RESAMPLED to the device rate, shared by Arc so every
-    // later play is copy-free (no per-shot resample/alloc). Indexed by handle.
-    static SOUNDS: RefCell<Vec<std::sync::Arc<Vec<f32>>>> = const { RefCell::new(Vec::new()) };
+    // A generational slot map, like every other resource table. It used to be a
+    // push-only `Vec` with NO deallocator at all - the only resource in the
+    // builtin table a program could not give back - so a game that reloaded its
+    // bank leaked the previous one: measured at 85.8 KB per load of one 44 KB
+    // wav, exactly linear over 1200 loads, and 54.1 MB per reload of a real
+    // 34-file bank. Ordinary game code reached it every frame.
+    static SOUNDS: RefCell<aurora_slot::SlotMap<Sound>> =
+        const { RefCell::new(aurora_slot::SlotMap::new()) };
+}
+
+/// A sound access through a handle that names no sound. Aborts, like
+/// `image_fault` and `blob_fault`.
+fn sound_fault(handle: i64, what: &str) -> ! {
+    fatal(format_args!(
+        "{what} with sound {handle}, which names no sound.\n\
+         \x20 Either it has been freed, or it never named one. -1 is the ONE\n\
+         \x20 handle that is a silent no-op, because `load_sound` answers -1 for\n\
+         \x20 a file it could not read and a game may keep an unloaded slot at\n\
+         \x20 -1 on purpose; every other value is a bug.\n\
+         \x20 `sound_alive(s)` says whether the handle still names a sound."
+    ))
+}
+
+/// Resolve a sound handle to its samples, or ABORT naming the handle.
+///
+/// -1 never reaches here: it is the single documented silent no-op and every
+/// caller filters it first, so this function has exactly one behaviour for a
+/// handle that does not resolve.
+fn sound_of(handle: i64, what: &str) -> Sound {
+    let Some(key) = SoundId::from_i64(handle) else {
+        sound_fault(handle, what)
+    };
+    match SOUNDS.with(|s| s.borrow().get(key).cloned()) {
+        Some(arc) => arc,
+        None => sound_fault(handle, what),
+    }
+}
+
+/// Does this handle still name a sound? The escape hatch, matching
+/// `image_alive`, `entity_alive` and `f32_blob_alive`.
+#[no_mangle]
+pub extern "C" fn aurora_sound_alive(handle: i64) -> i64 {
+    match SoundId::from_i64(handle) {
+        Some(key) => SOUNDS.with(|s| i64::from(s.borrow().contains(key))),
+        None => 0,
+    }
+}
+
+/// Give a decoded sound back. Answers 1 if it was live, 0 if it was not.
+///
+/// The release `load_sound` never had. Deliberately NOT a dedup on the path
+/// instead: two loads of one file that returned the same handle would mean
+/// freeing either kills both, which is the aliasing this whole table just stopped
+/// having. A game loads what it needs and frees it, exactly as it does with
+/// `image_free` and `f32_blob_free`.
+///
+/// Safe while the sound is playing: the mixer holds its own `Arc`, so the samples
+/// outlive the handle and the voice finishes. What does NOT survive is the claim
+/// `music_now()` makes about it - freeing the current bed clears it, or that
+/// query would keep naming a handle that resolves to nothing.
+#[no_mangle]
+pub extern "C" fn aurora_sound_free(handle: i64) -> i64 {
+    let Some(key) = SoundId::from_i64(handle) else {
+        return 0;
+    };
+    let freed = SOUNDS.with(|s| s.borrow_mut().remove(key).is_some());
+    if freed && MUSIC_NOW.with(|c| c.get()) == handle {
+        MUSIC_NOW.with(|c| c.set(-1));
+    }
+    i64::from(freed)
 }
 
 /// Linear-resample a mono buffer to a new rate, done ONCE at load so playback never re-resamples.
@@ -6222,11 +7569,7 @@ pub unsafe extern "C" fn aurora_load_sound(ptr: *const u8, len: i64) -> i64 {
     if buf.is_empty() {
         return -1;
     }
-    SOUNDS.with(|s| {
-        let mut v = s.borrow_mut();
-        v.push(std::sync::Arc::new(buf));
-        (v.len() - 1) as i64
-    })
+    SOUNDS.with(|s| s.borrow_mut().insert(std::sync::Arc::new(buf)).to_i64())
 }
 
 /// Play a cached sound (a load_sound handle) NON-positionally at `gain_pct` (0..200, 100 = unity).
@@ -6236,15 +7579,17 @@ pub extern "C" fn aurora_play_sound_handle(handle: i64, gain_pct: i64) {
     if handle < 0 {
         return;
     }
+    // RESOLVE FIRST, then count. It used to count first and only filter `handle
+    // < 0`, so `play_sound_handle(9999, 100)` took `audio_plays()` from 1 to 2
+    // and `audio_last_sound()` to 9999 for a buffer that was never loaded - the
+    // headless audio check agreed with the exact bug it exists to catch.
+    let arc = sound_of(handle, "playing a sound");
     record_sound_play(handle);
     if headless_audio() {
         return;
     }
-    let arc = SOUNDS.with(|s| s.borrow().get(handle as usize).cloned());
-    if let Some(a) = arc {
-        let g = 0.7 * (gain_pct.max(0) as f32) / 100.0;
-        aurora_audio::play_mixed_arc(a, false, g, 0.0);
-    }
+    let g = 0.7 * (gain_pct.max(0) as f32) / 100.0;
+    aurora_audio::play_mixed_arc(arc, false, g, 0.0);
 }
 
 /// Play a cached sound (a load_sound handle) SPATIALIZED at a world position:
@@ -6255,6 +7600,11 @@ pub extern "C" fn aurora_play_sound_handle_at(handle: i64, gain_pct: i64, x: f64
     if handle < 0 {
         return;
     }
+    let arc = sound_of(handle, "playing a sound");
+    // Counted before the distance cull, on purpose: `audio_plays` counts what the
+    // engine ACCEPTED, and a sound the mixer culls for being far away is a sound
+    // the game asked for. What it must not count is a handle naming nothing,
+    // which is why the resolution above comes first.
     record_sound_play(handle);
     if headless_audio() {
         return;
@@ -6263,11 +7613,8 @@ pub extern "C" fn aurora_play_sound_handle_at(handle: i64, gain_pct: i64, x: f64
     if sgain <= 0.001 {
         return;
     }
-    let arc = SOUNDS.with(|s| s.borrow().get(handle as usize).cloned());
-    if let Some(a) = arc {
-        let g = sgain * (gain_pct.max(0) as f32) / 100.0;
-        aurora_audio::play_mixed_arc(a, false, g, pan);
-    }
+    let g = sgain * (gain_pct.max(0) as f32) / 100.0;
+    aurora_audio::play_mixed_arc(arc, false, g, pan);
 }
 
 /// Set the master audio volume from a 0..=100 percentage.
@@ -6290,16 +7637,18 @@ pub extern "C" fn aurora_play_music(handle: i64, gain_pct: i64) {
     if handle < 0 {
         return;
     }
+    // The bed is looked up BEFORE `music_now`/`music_starts` move, so those two
+    // are claims about what the engine actually served. They used to be set from
+    // the argument: `play_music(4242, 100)` on a bed that was never loaded gave
+    // `music_now() = 4242` and `music_starts() = 1`.
+    let arc = sound_of(handle, "starting music");
     MUSIC_NOW.with(|c| c.set(handle));
     MUSIC_STARTS.with(|c| c.set(c.get() + 1));
     if headless_audio() {
         return;
     }
-    let arc = SOUNDS.with(|s| s.borrow().get(handle as usize).cloned());
-    if let Some(a) = arc {
-        let g = 0.7 * (gain_pct.max(0) as f32) / 100.0;
-        aurora_audio::play_music(a, g);
-    }
+    let g = 0.7 * (gain_pct.max(0) as f32) / 100.0;
+    aurora_audio::play_music(arc, g);
 }
 
 /// Set the background-music gain live from a 0..=200 percentage (a music-volume slider), without
@@ -6320,14 +7669,18 @@ pub extern "C" fn aurora_music_stop() {
 /// A second looping channel, independent of the music. Backs `play_ambience`.
 #[no_mangle]
 pub extern "C" fn aurora_play_ambience(handle: i64, gain_pct: i64) {
-    if handle < 0 || headless_audio() {
+    if handle < 0 {
         return;
     }
-    let arc = SOUNDS.with(|s| s.borrow().get(handle as usize).cloned());
-    if let Some(a) = arc {
-        let g = 0.7 * (gain_pct.max(0) as f32) / 100.0;
-        aurora_audio::play_ambience(a, g);
+    // Resolved even under headless, where there is nothing to play: a handle
+    // that names no sound is a bug in the program, and a check that only ever
+    // runs headless must be able to see it.
+    let arc = sound_of(handle, "starting ambience");
+    if headless_audio() {
+        return;
     }
+    let g = 0.7 * (gain_pct.max(0) as f32) / 100.0;
+    aurora_audio::play_ambience(arc, g);
 }
 
 /// Set the ambience-bed gain live from a 0..=200 percentage. Backs `ambience_volume`.
@@ -6607,7 +7960,7 @@ macro_rules! force_link_one {
 }
 
 macro_rules! gen_force_link {
-    ($([$kind:ident, $name:ident, $sym:ident, [$($p:ident),*], $ret:ident, $home:ident])*) => {
+    ($([$kind:ident, $name:ident, $sym:ident, [$($p:ident),*], $ret:ident, $home:ident $(, $world:ident)?])*) => {
         /// Touch every host symbol so the linker keeps this crate's object in an
         /// AOT link even when the Rust driver references nothing from it
         /// directly. Generated from `aurora-abi`'s builtin table, so it cannot

@@ -1,37 +1,64 @@
-// Aurora — the worked example from grammar spec §9. Lexes clean today;
-// parses & type-checks once those phases land.
+// The grammar spec's section 9 worked example, written in the Aurora that exists.
+//
+// Two systems over one component, ordered because they conflict; the FRAME draws
+// what they decided, because the window and GPU belong to the thread that owns
+// the program and a stage layer runs on workers (E0204).
+//
+// Headless: AURORA_HEADLESS=1 AURORA_MAX_FRAMES=120 aurorac run examples/spinner.aur
 
-use engine::{App, Camera, Transform, Mesh, load}
+component Angle    { a: f64 }
+component Spinner  { speed: f64 }
+component Position { x: f64, y: f64, z: f64 }
+component Velocity { x: f64, y: f64, z: f64 }
 
-component Spinner { speed: f32 = 1.0 }
-component Velocity { v: Vec3 }
+// A sixtieth of a second per tick: the systems advance by simulated time, and
+// the frame decides how many ticks it owes.
+fn tick_dt() -> f64 { 0.0166667 }
 
-system spin(dt: Time) stage(Update) {
-    for (t, s) in query<&mut Transform, &Spinner> {
-        t.rotate(Quat.y(s.speed * dt))
+system spin() stage(Update) {
+    for (ang, s) in query<&mut Angle, &Spinner> {
+        ang.a = wrapf(ang.a + s.speed * tick_dt(), 0.0, tau())
     }
 }
 
-system integrate(dt: Time) stage(Update) after(spin) {
-    for (t, vel) in query<&mut Transform, &Velocity> {
-        t.pos += vel.v * dt
+// Reads Angle while `spin` writes it, so the ordering is required: without
+// `after(spin)` the ECS data-race check reports E0202.
+system drift() stage(Update) after(spin) {
+    for (p, v) in query<&mut Position, &Velocity> {
+        p.x = p.x + v.x * tick_dt()
+        p.y = p.y + v.y * tick_dt()
+        p.z = p.z + v.z * tick_dt()
     }
 }
-
-@vertex fn vs(in: VertexIn) -> VertexOut {
-    VertexOut { clip: camera.view_proj * vec4(in.pos, 1.0), uv: in.uv }
-}
-
-@fragment fn fs(in: VertexOut) -> Color {
-    texture(albedo, in.uv)
-}
-
-pipeline standard { vs, fs, depth: .less, cull: .back }
 
 fn main() {
-    let app = App.new("demo", 1280, 720)
-    let cube: Handle<Mesh> = load("cube.glb")
-    app.spawn(Transform.identity(), cube, Spinner { speed: 1.5 })
-    app.spawn(Camera.perspective(60.0), Transform.at(0.0, 2.0, 5.0))
-    app.run()
+    window_open(960, 540)
+    r3d_sky(1, 0.30, 0.50, 0.85, 0.70, 0.80, 0.92)
+    r3d_light(0.4, 1.0, 0.3, 1.0, 0.97, 0.9, 0.25)
+
+    let cube = r3d_make_box(1.0, 1.0, 1.0)
+    let ground = r3d_make_plane(40.0, 40.0, 0.35, 0.5, 0.35)
+
+    spawn(
+        Position { x: 0.0, y: 1.0, z: 0.0 },
+        Velocity { x: 0.0, y: 0.0, z: 0.0 },
+        Angle { a: 0.0 },
+        Spinner { speed: 1.5 }
+    )
+
+    let mut frame = 0
+    while frame < 600 {
+        run_systems()
+
+        r3d_begin()
+        r3d_camera(0.0, 2.5, 6.0, 0.0, 1.0, 0.0, 60.0)
+        r3d_draw(ground, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        for (p, ang) in query<&Position, &Angle> {
+            r3d_draw(cube, p.x, p.y, p.z, 0.0, ang.a, 0.0, 1.0)
+        }
+        r3d_present()
+
+        frame = frame + 1
+    }
+    println("spun " + str(frame) + " frames")
 }

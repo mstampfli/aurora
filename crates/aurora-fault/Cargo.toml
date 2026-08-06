@@ -1,0 +1,10 @@
+[package]
+name = "aurora-fault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Dev-only: lets a test assert what a runtime ABORT does, which a test in the
+# same process cannot observe at all. See the crate docs.
+
+[dependencies]

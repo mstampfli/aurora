@@ -13,6 +13,10 @@ aurora-abi = { path = "crates/aurora-abi" }
 # Dev-only: where the licensed pack art lives for tests, and what happens when
 # it is missing. See the crate docs - eight tests were passing without running.
 aurora-fixtures = { path = "crates/aurora-fixtures" }
+# Dev-only: runs one case in a CHILD process, so a test can assert what a
+# `fatal()` abort does. Without it an abort path can only be checked by the legal
+# input not aborting, which is a check that passes by not looking.
+aurora-fault = { path = "crates/aurora-fault" }
 aurora-slot = { path = "crates/aurora-slot" }
 aurora-span = { path = "crates/aurora-span" }
 aurora-diag = { path = "crates/aurora-diag" }

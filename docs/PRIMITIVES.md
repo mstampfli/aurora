@@ -12,14 +12,94 @@ people working ON the compiler and runtime.
 
 **`aurora-slot::SlotMap<T>` is the one handle primitive.** Every Aurora resource
 a program holds as an `i64` and the runtime later takes back goes through it:
-GPU meshes and materials, 2D and 3D physics bodies, JSON nodes, models.
+GPU meshes and materials, 2D and 3D physics bodies, JSON nodes, models, float
+blobs, measured images, decoded sounds.
 
 It is generation-tagged, so a freed handle is REFUSED rather than aliased to
 whatever took its slot. That is not a nicety - a stale mesh handle that silently
 draws whichever asset loaded after it is a bug you find by looking at pixels,
 weeks later, in a scene that changed for unrelated reasons.
 
-Do not store resources in a `Vec` and hand out indices.
+Do not store resources in a `Vec` and hand out indices. The two tables that did -
+images and sounds - each cost something specific:
+
+* **a zeroed `i64` was a valid handle.** The first image opened was 0 and the
+  first sound loaded was 0, so any default-initialized field silently named it.
+  `Key::from_i64` rejects generation 0 for exactly this reason.
+* **avoiding aliasure without generations means never reusing a slot,** which is
+  a leak. The image table pushed a 0x0 tombstone per free and grew without bound,
+  measured at ~26 bytes per open/free cycle.
+* **and "is it live" ends up encoded in the payload** - it was `width > 0`, which
+  is the same shape as the answer for a rectangle that did not fit.
+
+### A handle that does not resolve is a FAULT, not a value
+
+Each table pairs its `SlotMap` with two things, and both are the point:
+
+| Want | Use |
+|---|---|
+| resolve a handle for use | `blob_span` / `with_image` / `sound_of` - they ABORT through `fatal()` naming the handle |
+| ask whether a handle is live | `f32_blob_alive` / `image_alive` / `sound_alive` / `entity_alive` |
+
+Never answer `-1` (or `0`, or `0.0`) for a handle that names nothing. Every one of
+those is a number some caller already handles, so the program runs on with a
+wrong answer - and a check written against it reads "no such image" as "a dark
+frame". A question about the CONTENT (a point outside an image, a region that
+does not fit) is different and may answer `-1`: that is a real answer.
+
+The one documented exception is a sound handle of `-1`, which is a silent no-op,
+because `load_sound` answers `-1` for a file it could not read and a game may keep
+an unloaded slot at `-1` on purpose.
+
+### One resolution-and-bounds point per table
+
+**`blob_span(h, at, n, what)`** is the only place a blob handle and a range become
+an address; `f32_load` and `f32_store` are a span of 1 through it, and every bulk
+builtin goes through it too. Nothing clamps a negative index and nothing truncates
+a range that runs past the end - the netcode's own accessors clamped with
+`.max(0) as usize`, so a write to index -1 landed on element 0 and the two halves
+of one job disagreed about the same input.
+
+**`Samples` + `clip_axis` + `for_each_sample`** is the only place an image region
+and a stride become pixel coordinates. `image_mean_luma`, `image_diff`,
+`image_samples` and `image_count_where` are all reducers over it, so the region
+rule, the stride rule and the empty-set rule are one fact rather than four copies.
+COUNTS CLIP and MEANS REJECT, and the clip preserves sample PHASE (`x0 + k*step`)
+- snapping the origin to 0 would sample a different set and move every threshold
+already tuned against a hand-written loop, with nothing saying so.
+
+## The prelude
+
+**`crates/aurora-std` is the shelf, and a game reaching for a formula should find
+it there rather than write it.** It is Aurora source appended to every program, so
+adding to it costs a program nothing it would not have paid for the same code
+written by hand - and `docs/04-stdlib-and-builtins.md` documents all 150 names
+with their contracts.
+
+| Want | Use | Never |
+|---|---|---|
+| A positive remainder | `modp(v, m)` for integers, `fmodp(a, m)` for floats | `%`, which truncates toward zero and answers NEGATIVE for a negative left operand - as an index, a frame or a cell that is a live wrong answer |
+| The shortest way between two angles | `angle_delta(from, to)` | a fold that subtracts `tau` in a loop; past 2^55 that subtraction is a no-op in f64 and the loop never exits |
+| A 2D length or distance | `len2d_sq` / `len2d` / `dist2d` / `dist2` - all one formula | `sqrt(dx*dx + dz*dz)` written out; there were five spellings agreeing by luck |
+| The smaller/larger/absolute/clamped value | the `min`/`max`/`abs`/`clamp` BUILTINS, which are polymorphic and lowered inline over both `i64` and `f64` | `if a > b { a } else { b }` - measured at 2.9x the marginal cost, and the reason the prelude's `mini`/`maxi`/`absi`/`clampi`/`minf`/`maxf`/`clampf` are one-line forwarders |
+| A bounded collection | `List<T>`, with `intlist()` / `f64list()` | a second list type per element type; there were three, with the same bounds bug in each |
+| An input key code | `input_code(name)`, or the `key_*` helpers built on it | a literal. Four copies of that table existed and one had `Space = 0` |
+| To grow an integer | `imul` / `ipow` / `factorial`, which abort naming both operands | bare `*`; Aurora wraps overflow silently, and a wrapped factorial is not a large number, it is an arbitrary one |
+
+**A contract violation calls `fatal(msg)`, and the message names the value.**
+`assert(cond)` can only ever say "assertion failed". Write the guard as
+`if bad { fatal(..) }` and NEVER as `assert_msg(ok, ..)`: the message argument is
+evaluated eagerly, so the second shape builds and interns a string on every
+passing access.
+
+**It is tested by RUNNING it.** `crates/aurora-std`'s own unit test parses the
+prelude and type-checks it, and that is exactly why `modp` shipped mirroring every
+negative input, `isqrt(i64::MAX)` shipped negative and `angle_delta` shipped able
+to hang: none of those is a type error. `crates/aurorac/tests/stdlib_behaviour.rs`
+compiles it through the real backend and asserts what came out, and each of its
+cases states the specification in a vocabulary the prelude does not own.
+`crates/aurora-std/tests/documented.rs` is the ratchet that keeps every name
+documented, in the shape of `documentation_debt_only_shrinks`.
 
 ## Aggregates in generated code
 
@@ -112,8 +192,65 @@ fails if the documented signature disagrees with the row. There is an
 
 The table's other tests are worth knowing before you write a row:
 `names_are_unique`, `symbols_follow_the_naming_convention`,
-`scalar_rows_take_only_scalars`, `text_rows_pair_each_pointer_with_a_length`,
-`str_is_only_a_text_rows_return`.
+`scalar_rows_take_only_scalars`,
+`a_string_or_array_argument_is_spelled_rather_than_encoded`,
+`only_a_text_row_returns_str`.
+
+## Bump allocators
+
+Aurora has three, and they are the same shape: one large `Vec<u8>` per chunk,
+interior pointers handed out of it, freed in bulk. The region `Arena`
+(`aurora-runtime/src/lib.rs`), the `VStack`
+(`aurora-runtime/src/vstack.rs`) and the ECS `Store`'s chunked component columns.
+
+### A mark is a SEQUENCE NUMBER, never a position
+
+`Arena::mark` returns an id from a monotonic counter, and `release` resolves it
+against the arena's own mark stack. It used to be a raw `(chunk_index, offset)`
+pair, while an oversized allocation did `chunks.insert(cur, ..)` and renumbered
+every chunk at and above `cur` - so `arena tmp { let b = #frame [0.0; 200000] }`
+filled a live `#frame` value allocated BEFORE the block with `0xDE`. Silently,
+from ordinary source, with no sanitiser able to see it.
+
+If you add a mark/rewind pair anywhere, the token must not be derived from a
+physical position that a later allocation can move. Two numbers that have to
+agree to be correct are one number that has not been written yet.
+
+Oversized blocks are held OUT of the chunk list for the same reason: the chunk
+list is append-only, so an index means the same chunk forever.
+
+### The sanitiser cannot see inside any of them
+
+To ASan a chunk is ONE live object, so an overrun from one slot into the next, a
+read of arena space `region_release` gave back, or a read of a component row a
+despawn vacated is an access inside a live object and nothing reports it. 245
+tests once produced zero reports while the region arena was destroying live data.
+
+**`aurora-runtime/src/asan.rs` is the one primitive**: `poison` / `unpoison`, no-ops
+unless the `sanitizer` feature is on. The rule for every allocator is the same -
+backing store is POISONED the moment it is created, an allocation UNPOISONS
+exactly what it hands out, and a free/pop/release/reset POISONS exactly what it
+takes back. Always `unpoison`, write, `poison`: filling released space with
+`0xDE` is itself a write, and doing it to poisoned memory reports your own
+bookkeeping. A fourth allocator that skips this makes `tools/asan.sh` say
+"clean" about it forever.
+
+## A caller-supplied index at the `extern "C"` boundary
+
+A host function's `# Safety` section can be perfectly true about the POINTERS and
+still be wrong about the program, because the indices, lengths and sizes
+travelling beside them come from Aurora source. A Rust slice index on one of
+those is a `panic!`, and a `panic!` cannot cross `extern "C"`: the process aborts
+with `failed to initiate panic, error 5` and no message at all.
+
+**`aurora-runtime/src/bounds.rs`** is where that check lives - a PURE finder
+(`bad_triangle_index`, unit-tested directly) plus a thin wrapper that goes
+through `fatal()` naming the triangle, the corner, the index and the count. Split
+in two so the rule is testable without killing the test process.
+
+Never clamp instead. A silently clamped triangle builds a mesh the program did
+not describe, and the character that then walks through a wall is a bug report
+about the wrong subsystem.
 
 ## Running the tests
 

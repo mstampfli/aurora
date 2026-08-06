@@ -24,14 +24,166 @@
 
 use std::collections::BTreeSet;
 
+pub use aurora_abi::WorldAccess;
+
 use crate::{
     Block, Expr, ExprKind, ItemKind, Module, Path, QTerm, QueryExpr, Stmt, SysSched, SystemDecl,
 };
 
-#[derive(Default)]
-struct Access {
-    reads: BTreeSet<String>,
-    writes: BTreeSet<String>,
+/// What a system touches, for the section 6.2 race-freedom proof.
+///
+/// ONE definition, used both to decide whether a program is REFUSED
+/// (`aurora-check`) and to decide which systems are fused into one concurrent
+/// layer ([`parallel_layers`]). Those two answers must agree to be correct, and
+/// while they were separate structs with separate conflict rules they did not:
+/// the checker counted `attach`/`detach` as a write, and the layerer counted
+/// them as nothing at all. Nothing made them match, and a comment saying they
+/// must is not a mechanism.
+#[derive(Default, Clone)]
+pub struct Access {
+    /// Components read by name: a query's `&T`.
+    pub reads: BTreeSet<String>,
+    /// Components written by name: a query's `&mut T`, and the rows
+    /// `attach` / `detach` / `spawn` create or destroy.
+    pub writes: BTreeSet<String>,
+    /// A builtin this system reaches that touches component storage it does NOT
+    /// name, and what it does to it - the strongest one, with the builtin's own
+    /// name so the diagnostic can point at it.
+    ///
+    /// `despawn` removes the entity's row from every column; `world_clear` and
+    /// `scene_load` drop all of them; `scene_save` reads all of them. Which
+    /// components an entity carries is not known statically, so there is no set
+    /// of names to put in `writes` - the access is universal, and a proof over
+    /// `reads`/`writes` alone is a proof over a set that omits the largest
+    /// writes in the language.
+    pub world: Option<(String, WorldAccess)>,
+}
+
+/// Why two systems may not share a parallel layer.
+pub enum Conflict {
+    /// One writes this component while the other reads or writes it.
+    Component(String),
+    /// One reaches this builtin, which touches components nobody named.
+    Whole(String, WorldAccess),
+}
+
+impl Access {
+    /// Does this system touch component storage at all?
+    pub fn touches_components(&self) -> bool {
+        !self.reads.is_empty() || !self.writes.is_empty() || self.world.is_some()
+    }
+
+    /// Note a builtin that touches storage it does not name. The STRONGEST one
+    /// is kept: a system that both saves and clears conflicts as a writer.
+    pub fn reaches(&mut self, builtin: &str, w: WorldAccess) {
+        if w == WorldAccess::None {
+            return;
+        }
+        let stronger = match &self.world {
+            Some((_, WorldAccess::Write)) => false,
+            Some((_, WorldAccess::Read)) => w == WorldAccess::Write,
+            _ => true,
+        };
+        if stronger {
+            self.world = Some((builtin.to_string(), w));
+        }
+    }
+
+    /// The reason these two may not run concurrently, or `None`.
+    ///
+    /// Symmetric, and deliberately not a bare `bool`: the checker has to name
+    /// the thing they race on, and a rule that can only answer yes/no makes the
+    /// diagnostic guess.
+    pub fn conflict(&self, other: &Access) -> Option<Conflict> {
+        // The universal access first, because it is the bigger fact: naming one
+        // component two systems happen to share would describe a corner of a
+        // conflict that covers everything.
+        if let Some(w) = self.whole_against(other) {
+            return Some(w);
+        }
+        if let Some(w) = other.whole_against(self) {
+            return Some(w);
+        }
+        self.writes
+            .iter()
+            .find(|c| other.reads.contains(*c) || other.writes.contains(*c))
+            .or_else(|| {
+                other
+                    .writes
+                    .iter()
+                    .find(|c| self.reads.contains(*c) || self.writes.contains(*c))
+            })
+            .cloned()
+            .map(Conflict::Component)
+    }
+
+    /// This system's universal access against `other`'s, one direction.
+    ///
+    /// A universal WRITE conflicts with anything that touches a component at
+    /// all. A universal READ conflicts only with a writer - two systems that
+    /// both save the scene do not race, and saying they do would refuse a
+    /// program that cannot go wrong.
+    fn whole_against(&self, other: &Access) -> Option<Conflict> {
+        let (name, w) = self.world.as_ref()?;
+        let hits = match w {
+            WorldAccess::Write => other.touches_components(),
+            WorldAccess::Read => {
+                !other.writes.is_empty() || matches!(other.world, Some((_, WorldAccess::Write)))
+            }
+            WorldAccess::None => false,
+        };
+        hits.then(|| Conflict::Whole(name.clone(), *w))
+    }
+
+    /// Fold in one query's terms.
+    pub fn add_query(&mut self, q: &QueryExpr) {
+        for term in &q.terms {
+            match term {
+                // Joined for the same reason ordering names are: `sim::Foe` and
+                // a different module's `Foe` are different components, and the
+                // layering must not fuse or split systems on a name collision.
+                QTerm::Read(p) | QTerm::OptRead(p) => {
+                    self.reads.insert(joined(p));
+                }
+                QTerm::Write(p) | QTerm::OptWrite(p) => {
+                    self.writes.insert(joined(p));
+                }
+                // Filters / entity id are not data access.
+                QTerm::With(_) | QTerm::Without(_) | QTerm::Entity => {}
+            }
+        }
+    }
+}
+
+/// Everything one body's access set is built from, walked ONCE.
+///
+/// `access_of_body` is the only intended caller; it exists as a function so the
+/// checker and the layerer build the same set from the same walk.
+pub fn access_of_body(module: &Module, body: &Block) -> Access {
+    let found = reachable(module, body);
+    let mut a = Access::default();
+    for q in &found.queries {
+        a.add_query(q);
+    }
+    // AND THE BUILTINS THAT TOUCH STORAGE THEY DO NOT NAME.
+    //
+    // Read off the ABI table's `world` column rather than a name list here, for
+    // the same reason `is_owner_only` is: the row is the only place that says
+    // what a builtin does, and a list beside the analysis is a second one that
+    // drifts. A name that is not a builtin answers `None` and is attributed by
+    // walking its body, which `reachable` has already done.
+    for call in &found.calls {
+        a.reaches(call, aurora_abi::world_access(call));
+    }
+    // AND STRUCTURAL ACCESS, which no query declares.
+    //
+    // A WRITE, and for all three: `attach` overwrites a row a system running
+    // beside this one may be iterating, `detach` removes one out from under it,
+    // and `spawn` creates one that changes what the other's query matches.
+    for c in found.structural {
+        a.writes.insert(c);
+    }
+    a
 }
 
 struct SysInfo {
@@ -83,31 +235,6 @@ fn joined(p: &Path) -> String {
         .map(|s| s.ident.name.as_str())
         .collect::<Vec<_>>()
         .join("::")
-}
-
-/// Component read/write sets derived from every `query<...>` the system reaches,
-/// its own and those of the functions it calls.
-fn access_of(module: &Module, sys: &SystemDecl) -> Access {
-    let queries = reachable_queries(module, &sys.body);
-    let mut a = Access::default();
-    for q in queries {
-        for term in &q.terms {
-            match term {
-                // Joined for the same reason ordering names are: `sim::Foe` and
-                // a different module's `Foe` are different components, and the
-                // layering must not fuse or split systems on a name collision.
-                QTerm::Read(p) | QTerm::OptRead(p) => {
-                    a.reads.insert(joined(p));
-                }
-                QTerm::Write(p) | QTerm::OptWrite(p) => {
-                    a.writes.insert(joined(p));
-                }
-                // Filters / entity id are not data access.
-                QTerm::With(_) | QTerm::Without(_) | QTerm::Entity => {}
-            }
-        }
-    }
-    a
 }
 
 /// The two ordering sets, kept apart because direction is the whole point.
@@ -163,16 +290,6 @@ fn ranks(edges: &[BTreeSet<usize>], n: usize) -> Vec<usize> {
         }
     }
     rank
-}
-
-/// Two systems conflict when one writes a component the other reads or writes.
-fn conflict(a: &Access, b: &Access) -> bool {
-    a.writes
-        .iter()
-        .any(|c| b.reads.contains(c) || b.writes.contains(c))
-        || b.writes
-            .iter()
-            .any(|c| a.reads.contains(c) || a.writes.contains(c))
 }
 
 /// Group the module's systems (declaration order) into ordered parallel layers.
@@ -240,7 +357,7 @@ fn layers_matching(module: &Module, keep: impl Fn(&SystemDecl) -> bool) -> Vec<V
             let (after, before) = ordering_of(s);
             SysInfo {
                 name: s.name.name.clone(),
-                access: access_of(module, s),
+                access: access_of_body(module, &s.body),
                 after,
                 before,
             }
@@ -286,9 +403,12 @@ fn layers_matching(module: &Module, keep: impl Fn(&SystemDecl) -> bool) -> Vec<V
     for group in by_rank.values() {
         let mut cur: Vec<usize> = Vec::new();
         for &pos in group {
-            let joins = cur
-                .iter()
-                .all(|&other| !conflict(&infos[wanted[pos]].access, &infos[wanted[other]].access));
+            let joins = cur.iter().all(|&other| {
+                infos[wanted[pos]]
+                    .access
+                    .conflict(&infos[wanted[other]].access)
+                    .is_none()
+            });
             if !joins && !cur.is_empty() {
                 layers.push(cur.drain(..).map(|p| wanted[p]).collect());
             }
@@ -316,12 +436,20 @@ fn layers_matching(module: &Module, keep: impl Fn(&SystemDecl) -> bool) -> Vec<V
 pub struct Collected<'a> {
     pub queries: Vec<&'a QueryExpr>,
     pub calls: Vec<String>,
-    /// Components given to or taken off an entity by `attach` / `detach`.
+    /// Components given to or taken off an entity by `attach` / `detach` /
+    /// `spawn`.
     ///
     /// Component access that no query declares. `attach` overwrites a row a
-    /// concurrent system may be reading and `detach` removes one out from under
-    /// it, so both are writes as far as Â§6.2 is concerned - unlike `spawn`,
-    /// which mints an id no other system can be holding.
+    /// concurrent system may be reading, `detach` removes one out from under it,
+    /// and `spawn(Pos { .. })` CREATES one - so all three are writes as far as
+    /// Â§6.2 is concerned.
+    ///
+    /// `spawn` was left out on the grounds that it mints an id no other system
+    /// can be holding. That is true of the id and false of the component: a
+    /// system spawning `Pos` while another iterates `Pos` decides, purely by
+    /// which thread got there first, whether the new entity is in the other
+    /// one's match set this frame or the next. Which system observes the other's
+    /// write is exactly what Â§6.2 exists to make a property of the program.
     pub attaches: Vec<String>,
 }
 
@@ -340,50 +468,47 @@ pub struct Collected<'a> {
 /// Names that are not functions in this module are builtins - which is what the
 /// caller is usually looking for.
 pub fn reachable_calls(module: &Module, body: &Block) -> Vec<String> {
-    let mut bodies: std::collections::HashMap<&str, &Block> = std::collections::HashMap::new();
-    for item in &module.items {
-        if let ItemKind::Fn(f) = &item.kind {
-            if let Some(b) = &f.body {
-                bodies.insert(f.name.name.as_str(), b);
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut queue = vec![body];
-    while let Some(b) = queue.pop() {
-        let mut found = Collected::default();
-        walk_block(b, &mut found);
-        for name in found.calls {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            if let Some(next) = bodies.get(name.as_str()) {
-                queue.push(next);
-            }
-            out.push(name);
-        }
-    }
-    out
+    reachable(module, body).calls
 }
 
 pub fn reachable_queries<'a>(module: &'a Module, body: &'a Block) -> Vec<&'a QueryExpr> {
-    reachable_access(module, body).0
+    reachable(module, body).queries
 }
 
 /// Every query AND every structural component access a system can reach.
-///
-/// One traversal answering both, because they are found by the same walk over
-/// the same call graph and two walks would be two chances to disagree about
-/// which functions a system reaches.
 pub fn reachable_access<'a>(
     module: &'a Module,
     body: &'a Block,
 ) -> (Vec<&'a QueryExpr>, Vec<String>) {
+    let found = reachable(module, body);
+    (found.queries, found.structural)
+}
+
+/// Everything a body can reach: its queries, its structural component access,
+/// and the functions and builtins it calls - its own and those of everything it
+/// calls, transitively.
+pub struct Reach<'a> {
+    pub queries: Vec<&'a QueryExpr>,
+    /// Components named by an `attach` / `detach` / `spawn` anywhere in reach.
+    pub structural: Vec<String>,
+    /// Every function and builtin name reachable from here.
+    pub calls: Vec<String>,
+}
+
+/// ONE traversal answering all three, because they are found by the same walk
+/// over the same call graph and three walks would be three chances to disagree
+/// about which functions a system reaches. There were three, and they had
+/// already drifted: the layerer asked only for queries, so `attach` was a write
+/// to the checker and nothing to the scheduler.
+///
+/// Recursion terminates on the visited set; an unresolved callee (an `@extern`)
+/// contributes nothing, which is correct - it cannot run a query.
+pub fn reachable<'a>(module: &'a Module, body: &'a Block) -> Reach<'a> {
     let mut bodies: std::collections::HashMap<&str, &Block> = std::collections::HashMap::new();
     for item in &module.items {
         // A bodiless `@extern fn` has nothing to walk, and cannot run a query.
+        // Modules are already flattened by the parser, so every function in the
+        // program is one of these top-level items under its mangled name.
         if let ItemKind::Fn(f) = &item.kind {
             if let Some(body) = &f.body {
                 bodies.insert(f.name.name.as_str(), body);
@@ -391,15 +516,18 @@ pub fn reachable_access<'a>(
         }
     }
 
-    let mut out = Vec::new();
-    let mut structural: Vec<String> = Vec::new();
+    let mut out = Reach {
+        queries: Vec::new(),
+        structural: Vec::new(),
+        calls: Vec::new(),
+    };
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut queue = vec![body];
     while let Some(b) = queue.pop() {
         let mut found = Collected::default();
         walk_block(b, &mut found);
-        out.append(&mut found.queries);
-        structural.append(&mut found.attaches);
+        out.queries.append(&mut found.queries);
+        out.structural.append(&mut found.attaches);
         for name in found.calls {
             if !seen.insert(name.clone()) {
                 continue;
@@ -407,9 +535,10 @@ pub fn reachable_access<'a>(
             if let Some(next) = bodies.get(name.as_str()) {
                 queue.push(next);
             }
+            out.calls.push(name);
         }
     }
-    (out, structural)
+    out
 }
 
 fn walk_block<'a>(block: &'a Block, out: &mut Collected<'a>) {
@@ -449,8 +578,19 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Collected<'a>) {
             if let Some(name) = callee_name(callee) {
                 // Structural component access, which is not a query and so is
                 // invisible to everything else in this file.
-                if name == "attach" || name == "detach" {
-                    for arg in args.iter().skip(1) {
+                //
+                // `attach(e, C { .. })` and `detach(e, C)` name the entity
+                // first; `spawn(C { .. }, ..)` is components all the way, since
+                // it is the call that MAKES the entity.
+                //
+                // `spawn` reaches here as an ordinary call: the parser has no
+                // `spawn` form, and the backend special-cases the NAME at the
+                // call lowering. (`ExprKind::Spawn` exists in the AST and every
+                // other walker handles it, so the arm below handles it too - but
+                // nothing in the parser builds one today.)
+                let skip = usize::from(name == "attach" || name == "detach");
+                if skip == 1 || name == "spawn" {
+                    for arg in args.iter().skip(skip) {
                         if let Some(c) = structural_component(&arg.value) {
                             out.attaches.push(c);
                         }
@@ -523,7 +663,13 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Collected<'a>) {
         ExprKind::Arena { body, .. } => walk_block(body, out),
         ExprKind::Closure { body, .. } => walk_expr(body, out),
         ExprKind::Spawn(args) => {
+            // The components the new entity is born with are rows this system
+            // creates, in columns other systems iterate. Its own AST node rather
+            // than a call, so the `attach`/`detach` arm above never sees it.
             for arg in args {
+                if let Some(c) = structural_component(&arg.value) {
+                    out.attaches.push(c);
+                }
                 walk_expr(&arg.value, out);
             }
         }

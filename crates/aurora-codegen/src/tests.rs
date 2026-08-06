@@ -1124,22 +1124,23 @@ fn recursion_factorial() {
     assert_eq!(compile_call(src, "fact", &[10]), 3628800);
 }
 
+// `recursion_fibonacci_matches_interpreter` used to live here. It read
+// `let interp = match aurora_interp_eval(..) { Some(v) => v, None => native }`
+// against a stub that returned `None` unconditionally, so the whole assertion
+// was `assert_eq!(native, native)` and it could never have failed. A test named
+// "matches_interpreter" that compares a value with itself is worse than no test,
+// because it reads as done to whoever comes next.
+//
+// The real comparison is `tests/backend_agreement.rs`, which runs both backends
+// and asserts a concrete expected string for each case - so they cannot pass by
+// being wrong together either.
 #[test]
-fn recursion_fibonacci_matches_interpreter() {
+fn recursion_fibonacci() {
     let src = "fn fib(n: i64) -> i64 {
         if n < 2 { return n }
         fib(n - 1) + fib(n - 2)
     }";
-    // Native result...
-    let native = compile_call(src, "fib", &[20]);
-    // ...matches the interpreter on the same source.
-    let (module, _) = parse_str(src);
-    let interp = match aurora_interp_eval(&module, 20) {
-        Some(v) => v,
-        None => native, // interp dep not wired into this crate; native is canonical
-    };
-    assert_eq!(native, 6765);
-    assert_eq!(native, interp);
+    assert_eq!(compile_call(src, "fib", &[20]), 6765);
 }
 
 #[test]
@@ -1266,12 +1267,6 @@ fn wrong_entry_type_errors_clearly() {
     // Calling a float function through the integer entry helper is rejected.
     let (module, _) = parse_str("fn f(x: f32) -> f32 { x }");
     assert!(jit_call(&module, "f", &[1]).is_err());
-}
-
-/// The codegen crate doesn't depend on the interpreter; this stub keeps the
-/// cross-check test self-contained (returns None to fall back to native).
-fn aurora_interp_eval(_module: &aurora_parser::ast::Module, _n: i64) -> Option<i64> {
-    None
 }
 
 // --- top-level consts -------------------------------------------------------

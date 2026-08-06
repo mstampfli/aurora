@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Run `aurorac check` over every Aurora source in the repo and compare the
+# verdicts to a recorded baseline.
+#
+# WHY THIS EXISTS. Every change that makes the type checker stricter can make it
+# reject a program that is CORRECT, and that failure is invisible from inside the
+# change: the new test is green, the crate's suite is green, and a shipped
+# example silently stops compiling. It has already happened here - typing builtin
+# RETURN values turned `while r3d_present()` into a type error and broke three
+# shipped examples, and nothing in the suite noticed because nothing in the suite
+# checks the examples.
+#
+# So the rule this enforces is one-directional: a file recorded as `ok` may never
+# become `ERR`. The reverse is progress and is reported, not failed - when a file
+# that used to check clean is now correctly refused, you update the baseline in
+# the SAME change, with the reason in the commit.
+#
+#   tools/check-corpus              compare against tools/check-corpus.baseline
+#   tools/check-corpus --record     overwrite the baseline with today's verdicts
+#   tools/check-corpus --list       print verdicts, compare nothing
+#
+# The binary it measures must be the binary you changed: `aurorac` on PATH is a
+# stale June debug build and has already caused three wrong conclusions, so this
+# uses target/release/aurorac and REFUSES to report a number if any Rust source
+# is newer than it.
+set -uo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ac="$root/target/release/aurorac"
+baseline="$root/tools/check-corpus.baseline"
+mode=${1:-compare}
+
+if [ ! -x "$ac" ]; then
+    echo "check-corpus: $ac is missing - run: cargo build --release -p aurorac" >&2
+    exit 2
+fi
+
+# The build you measure must be the build you changed.
+stale=$(find "$root/crates" -name '*.rs' -newer "$ac" -print -quit)
+if [ -n "$stale" ]; then
+    echo "check-corpus: STALE BINARY - $stale is newer than target/release/aurorac" >&2
+    echo "check-corpus: rebuild first, or every verdict below is about the old compiler" >&2
+    exit 2
+fi
+
+# Every Aurora source the repo ships, excluding build output and the fleet's
+# throwaway probe directories.
+mapfile -t files < <(
+    cd "$root" && find . -name '*.aur' \
+        -not -path './target/*' \
+        -not -path './.fleet/*' \
+        -not -path './qa_tmp/*' \
+        -not -path './scratchpad/*' \
+        -printf '%P\n' | LC_ALL=C sort
+)
+
+verdicts=$(
+    cd "$root" || exit 2
+    for f in "${files[@]}"; do
+        if "$ac" check "$f" >/dev/null 2>&1; then
+            echo "ok  $f"
+        else
+            echo "ERR $f"
+        fi
+    done
+)
+
+case "$mode" in
+--list)
+    echo "$verdicts"
+    exit 0
+    ;;
+--record)
+    echo "$verdicts" >"$baseline"
+    echo "check-corpus: recorded $(grep -c '^ok ' <<<"$verdicts") ok / $(grep -c '^ERR ' <<<"$verdicts") ERR to $baseline"
+    exit 0
+    ;;
+esac
+
+if [ ! -f "$baseline" ]; then
+    echo "check-corpus: no baseline at $baseline - record one with --record" >&2
+    exit 2
+fi
+
+fail=0
+while read -r want file; do
+    [ -n "${file:-}" ] || continue
+    got=$(awk -v f="$file" '$2 == f { print $1 }' <<<"$verdicts")
+    if [ -z "$got" ]; then
+        echo "GONE      $file (in the baseline, not in the tree)"
+        fail=1
+    elif [ "$want" = "ok" ] && [ "$got" = "ERR" ]; then
+        echo "REGRESSED $file (checked clean before, refused now)"
+        fail=1
+    elif [ "$want" = "ERR" ] && [ "$got" = "ok" ]; then
+        echo "improved  $file (was refused, checks clean now - update the baseline)"
+    fi
+done <"$baseline"
+
+# A file added to the tree without a baseline entry is unguarded, which is how a
+# corpus quietly stops covering what it is supposed to cover.
+while read -r _ file; do
+    if ! awk -v f="$file" '$2 == f { found = 1 } END { exit !found }' "$baseline"; then
+        echo "NEW       $file (not in the baseline - record it)"
+        fail=1
+    fi
+done <<<"$verdicts"
+
+ok=$(grep -c '^ok ' <<<"$verdicts")
+err=$(grep -c '^ERR ' <<<"$verdicts")
+if [ "$fail" = 0 ]; then
+    echo "check-corpus: $ok ok / $err ERR, no regression against the baseline"
+else
+    echo "check-corpus: $ok ok / $err ERR, REGRESSED"
+fi
+exit "$fail"

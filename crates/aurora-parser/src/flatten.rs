@@ -501,10 +501,26 @@ fn rewrite_pat(pat: &mut Pat, cx: &Cx) {
             }
         }
         PatKind::Binding { sub: Some(s), .. } => rewrite_pat(s, cx),
-        _ => {}
+        PatKind::Binding { sub: None, .. } => {}
+        // A literal pattern can BE a name: `match x { LIMIT => .. }` reads the
+        // sibling const, which the flattener renamed to `m::LIMIT`.
+        PatKind::Lit(e) => rewrite_expr(e, cx),
+        PatKind::Wild | PatKind::Rest | PatKind::Error => {}
     }
 }
 
+/// Rewrite every name in `e` that refers to a sibling module item.
+///
+/// The scope (`cx.bound`) grows as the walk descends, so this keeps its own
+/// `match` rather than delegating to [`aurora_ast::visit::mut_visit::walk_expr`] -
+/// but it names EVERY `ExprKind` variant and has NO catch-all.
+///
+/// It was 30 of 40 + `_ => {}`, and the missing `Arena` arm was a SILENT WRONG
+/// FUNCTION CALL: mangling stopped dead at `arena t {`, so a module-private
+/// helper shadowed by a same-named top-level `fn` resolved to the top-level one
+/// inside an arena block. Measured: `m::inside_block()` printed 7 and
+/// `m::inside_arena()`, the identical body wrapped in `arena t { }`, printed 999.
+/// No error, no warning.
 fn rewrite_expr(e: &mut Expr, cx: &Cx) {
     match &mut e.kind {
         ExprKind::Path(p) => rewrite_path(p, cx),
@@ -625,7 +641,18 @@ fn rewrite_expr(e: &mut Expr, cx: &Cx) {
                 rewrite_expr(x, cx);
             }
         }
-        _ => {}
+        // AN ARENA BLOCK IS A BLOCK. Its absence here is the defect above.
+        ExprKind::Arena { body, .. } => rewrite_block(body, cx),
+        // Leaves: no name to rewrite.
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::SelfExpr
+        | ExprKind::Dot(_)
+        | ExprKind::Continue
+        | ExprKind::Error => {}
     }
 }
 
@@ -751,6 +778,65 @@ mod tests {
             seen.as_deref(),
             Some("m::N"),
             "the array length `N` was left unqualified, so its const cannot be found"
+        );
+    }
+
+    /// Name mangling must not stop at `arena t {`.
+    ///
+    /// `rewrite_expr` named 30 of 40 ExprKind variants and ended in `_ => {}`, and
+    /// `Arena` was one of the ten it dropped - so inside an arena block a
+    /// module-private helper shadowed by a same-named top-level `fn` silently
+    /// resolved to the TOP-LEVEL one. Measured before the arm existed:
+    /// `m::inside_block()` printed 7 and `m::inside_arena()` printed 999, out of
+    /// the identical body. No error, no warning.
+    #[test]
+    fn module_mangling_does_not_stop_at_an_arena_block() {
+        let src = "fn helper() -> i64 { 999 }\n\
+                   mod m {\n\
+                     fn helper() -> i64 { 7 }\n\
+                     fn inside_block() -> i64 { { helper() } }\n\
+                     fn inside_arena() -> i64 { arena t { helper() } }\n\
+                   }";
+        let (module, diags) = crate::parse_str(src);
+        assert!(
+            !diags.iter().any(|d| d.is_error()),
+            "parse errors: {diags:?}"
+        );
+        let flat = flatten_modules_tracked(module.items).0;
+
+        fn tail_call_name(items: &[Item], fn_name: &str) -> Option<String> {
+            for it in items {
+                if let ItemKind::Fn(f) = &it.kind {
+                    if f.name.name == fn_name {
+                        // The body's tail is a block-ish form; its own tail is the call.
+                        let outer = f.body.as_ref()?.tail.as_ref()?;
+                        let inner = match &outer.kind {
+                            ExprKind::Block(b) => b.tail.as_ref()?,
+                            ExprKind::Arena { body, .. } => body.tail.as_ref()?,
+                            _ => return None,
+                        };
+                        if let ExprKind::Call { callee, .. } = &inner.kind {
+                            if let ExprKind::Path(p) = &callee.kind {
+                                return Some(p.segments[0].ident.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        // The control that always worked, and the one that silently did not.
+        assert_eq!(
+            tail_call_name(&flat, "m::inside_block").as_deref(),
+            Some("m::helper"),
+            "control: a plain block must reach the module's own helper"
+        );
+        assert_eq!(
+            tail_call_name(&flat, "m::inside_arena").as_deref(),
+            Some("m::helper"),
+            "inside `arena t {{ }}` the call was left unmangled, so it resolves to the \
+             TOP-LEVEL `helper` instead of the module's own"
         );
     }
 }

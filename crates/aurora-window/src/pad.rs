@@ -113,8 +113,23 @@ impl Pad {
     }
 }
 
+/// The shared pad state, as the runtime's parallel scheduler needs to see it.
+pub type PadCell = RefCell<[Pad; PAD_MAX]>;
+
 thread_local! {
-    static PADS: RefCell<[Pad; PAD_MAX]> = const { RefCell::new([Pad::new(); PAD_MAX]) };
+    /// THIS thread's pad state.
+    static PADS_OWN: PadCell = const { RefCell::new([Pad::new(); PAD_MAX]) };
+    /// While non-null, every read and write on this thread goes HERE instead -
+    /// to the cell of the thread that owns the input, handed over by the
+    /// runtime's parallel scheduler for the duration of a layer.
+    ///
+    /// Without it a system running in a parallel layer sees NO GAMEPAD AT ALL:
+    /// `pad_connected` answers 0 and every stick answers 0.0, which are legal
+    /// values every caller already handles, so it is silent. It is the same hole
+    /// the physics world and the navigation grid already had, and it is closed
+    /// the same way - see `routed_cells` in `aurora-runtime`.
+    static PADS_ROUTED: std::cell::Cell<*const PadCell> =
+        const { std::cell::Cell::new(std::ptr::null()) };
     // NEVER DROPPED, and that is not laziness.
     //
     // gilrs runs a force-feedback server thread, and dropping the `Gilrs` blocks
@@ -128,6 +143,58 @@ thread_local! {
     // comment somebody has to find.
     static BACKEND: RefCell<Option<std::mem::ManuallyDrop<Backend>>> =
         const { RefCell::new(None) };
+}
+
+/// Reach the pad state this thread should be reading: its own, or the owner's
+/// while this thread is a worker inside a parallel layer.
+///
+/// EVERY access goes through here, which is what makes the routing a property of
+/// the state rather than of the caller that remembered.
+fn pads<R>(f: impl FnOnce(&PadCell) -> R) -> R {
+    let routed = PADS_ROUTED.with(|c| c.get());
+    if routed.is_null() {
+        return PADS_OWN.with(f);
+    }
+    // SAFETY: `routed` was installed by `route`, whose contract is that the
+    // owning thread is blocked for the whole lifetime of the guard, so the cell
+    // is alive and no other thread is inside it.
+    f(unsafe { &*routed })
+}
+
+/// This thread's own pad cell, for the runtime's `routed_cells` table.
+///
+/// THE SEAM. `aurora-window` sits BELOW `aurora-runtime`, so pad.rs cannot call
+/// the parallel scheduler and ask which cell to use; the scheduler has to hand
+/// it one. This is the half that can live down here: an opaque pointer to the
+/// owner's state, and [`route`] to install it.
+pub fn own_cell() -> *const () {
+    PADS_OWN.with(|c| c as *const _ as *const ())
+}
+
+/// Point this thread's pad reads at `cell` until the returned guard is dropped.
+///
+/// # Safety
+///
+/// `cell` must be an [`own_cell`] from a thread that is BLOCKED for the whole
+/// lifetime of the guard - which is what `std::thread::scope` guarantees for the
+/// runtime's parallel batches. Nothing else may be inside that cell meanwhile:
+/// `RefCell` would catch a same-thread overlap and cannot see another thread's.
+pub unsafe fn route(cell: *const ()) -> RouteGuard {
+    let prev = PADS_ROUTED.with(|c| c.replace(cell as *const PadCell));
+    RouteGuard { prev }
+}
+
+/// Restores the previous routing when dropped, including on unwind - a worker
+/// that panicked with a foreign cell still installed would leave every later
+/// read on that thread pointed at freed memory.
+pub struct RouteGuard {
+    prev: *const PadCell,
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        PADS_ROUTED.with(|c| c.set(self.prev));
+    }
 }
 
 /// Apply a radial deadzone to a stick and rescale the remainder to 0..1.
@@ -157,12 +224,12 @@ pub fn trigger_deadzone(v: f64) -> f64 {
 
 /// Is pad `i` connected?
 pub fn connected(i: usize) -> bool {
-    PADS.with(|p| p.borrow().get(i).map(|p| p.connected).unwrap_or(false))
+    pads(|p| p.borrow().get(i).map(|p| p.connected).unwrap_or(false))
 }
 
 /// How many pads are connected.
 pub fn count() -> usize {
-    PADS.with(|p| p.borrow().iter().filter(|p| p.connected).count())
+    pads(|p| p.borrow().iter().filter(|p| p.connected).count())
 }
 
 /// Is button `b` held on pad `i`?
@@ -170,7 +237,7 @@ pub fn button(i: usize, b: usize) -> bool {
     if b >= PAD_BUTTONS {
         return false;
     }
-    PADS.with(|p| {
+    pads(|p| {
         p.borrow()
             .get(i)
             .map(|p| p.buttons >> b & 1 == 1)
@@ -183,7 +250,7 @@ pub fn axis(i: usize, a: usize) -> f64 {
     if a >= PAD_AXES {
         return 0.0;
     }
-    PADS.with(|p| p.borrow().get(i).map(|p| p.axes[a]).unwrap_or(0.0))
+    pads(|p| p.borrow().get(i).map(|p| p.axes[a]).unwrap_or(0.0))
 }
 
 /// Is button `b` held on ANY connected pad?
@@ -224,7 +291,7 @@ pub fn inject_button(i: usize, b: usize, down: bool) {
     if b >= PAD_BUTTONS {
         return;
     }
-    PADS.with(|p| {
+    pads(|p| {
         if let Some(pad) = p.borrow_mut().get_mut(i) {
             pad.connected = true;
             if down {
@@ -243,7 +310,7 @@ pub fn inject_axis(i: usize, a: usize, v: f64) {
     if a >= PAD_AXES {
         return;
     }
-    PADS.with(|p| {
+    pads(|p| {
         if let Some(pad) = p.borrow_mut().get_mut(i) {
             pad.connected = true;
             pad.axes[a] = v.clamp(-1.0, 1.0);
@@ -253,7 +320,7 @@ pub fn inject_axis(i: usize, a: usize, v: f64) {
 
 /// Disconnect a pad and forget its state. For a test that wants "no controller".
 pub fn inject_disconnect(i: usize) {
-    PADS.with(|p| {
+    pads(|p| {
         if let Some(pad) = p.borrow_mut().get_mut(i) {
             *pad = Pad::new();
         }
@@ -387,20 +454,47 @@ fn with_backend<R>(f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
 /// outside the process can be pressing them, and they are the only pads a
 /// headless test has.
 pub fn release_hardware() {
-    let slots = with_backend(|b| {
+    let Some(had) = with_backend(|b| {
         let mut had = [false; PAD_MAX];
         for (i, s) in b.slots.iter_mut().enumerate() {
             had[i] = s.is_some();
             *s = None;
         }
         had
-    });
-    let Some(slots) = slots else { return };
-    PADS.with(|p| {
+    }) else {
+        return;
+    };
+    apply_presence(&[None; PAD_MAX], &had);
+}
+
+/// Apply one reading of device presence to the shared pad state.
+///
+/// `fresh[i]` is what the device in slot `i` is doing RIGHT NOW. `departed[i]`
+/// says slot `i` HELD a device and no longer does. A slot that is neither is
+/// left exactly as it was, which is what keeps an INJECTED pad alive on a
+/// machine with nothing plugged in - every headless test.
+///
+/// This exists because the two transitions were written twice and only one of
+/// them was right. `release_hardware` recorded which slots had held a device and
+/// reset precisely those. `poll` cleared the BACKEND slot for a device that was
+/// no longer live and then hit `let Some(fresh) = fresh else { continue }`,
+/// which is the branch an unplugged pad takes - so `PADS[i]` kept the last state
+/// the device gave. `pad_connected` went on answering 1 and the stick went on
+/// answering whatever it was giving when the cable came out: a character walking
+/// forward forever with no controller attached.
+///
+/// Forgetting a slot is ONE fact - the device binding and the state that binding
+/// was producing go together - so it is one function, and it is pure over the
+/// pad state, which is what makes both transitions testable on a machine with no
+/// gamepad at all.
+fn apply_presence(fresh: &[Option<Pad>; PAD_MAX], departed: &[bool; PAD_MAX]) {
+    pads(|p| {
         let mut pads = p.borrow_mut();
-        for (i, had) in slots.iter().enumerate() {
-            if *had {
-                pads[i] = Pad::new();
+        for i in 0..PAD_MAX {
+            match fresh[i] {
+                Some(f) => pads[i] = f,
+                None if departed[i] => pads[i] = Pad::new(),
+                None => {}
             }
         }
     });
@@ -414,16 +508,20 @@ pub fn poll() {
         while b.gilrs.next_event().is_some() {}
 
         // Assign a slot to anything new, and let go of anything unplugged.
+        // Which slots LOST a device is recorded, because that is the fact the
+        // shared pad state needs and the one this loop used to throw away.
         let live: Vec<gilrs::GamepadId> = b
             .gilrs
             .gamepads()
             .filter(|(_, g)| g.is_connected())
             .map(|(id, _)| id)
             .collect();
-        for s in b.slots.iter_mut() {
+        let mut departed = [false; PAD_MAX];
+        for (i, s) in b.slots.iter_mut().enumerate() {
             if let Some(id) = *s {
                 if !live.contains(&id) {
                     *s = None;
+                    departed[i] = true;
                 }
             }
         }
@@ -490,22 +588,11 @@ pub fn poll() {
             );
             out[i] = Some(pad);
         }
-        out
+        (out, departed)
     });
 
-    let Some(seen) = seen else { return };
-    PADS.with(|p| {
-        let mut pads = p.borrow_mut();
-        for (i, fresh) in seen.iter().enumerate() {
-            let Some(fresh) = fresh else {
-                // No physical device in this slot. The state is left ALONE
-                // rather than cleared, so an injected pad survives on a machine
-                // with nothing plugged in - which is every headless test.
-                continue;
-            };
-            pads[i] = *fresh;
-        }
-    });
+    let Some((seen, departed)) = seen else { return };
+    apply_presence(&seen, &departed);
 }
 
 #[cfg(test)]
@@ -619,6 +706,77 @@ mod tests {
 }
 
 #[cfg(test)]
+mod presence_tests {
+    use super::*;
+
+    // AN UNPLUGGED PAD MUST STOP ANSWERING.
+    //
+    // `poll` cleared the backend's slot for a device that was no longer live and
+    // then skipped `PADS[i]` entirely, so the pad state froze at whatever the
+    // device was giving when the cable came out: `pad_connected` kept answering
+    // 1 and the stick kept walking the character forward with no controller
+    // attached. `release_hardware`, twenty lines above it, did the same
+    // transition correctly, which is what two implementations of one rule looks
+    // like from the inside.
+    //
+    // This box has NO GAMEPAD (nothing under /dev/input/js*, nothing matching
+    // joystick/gamepad/controller in /proc/bus/input/devices), so the hardware
+    // transition itself cannot be produced here. That is exactly why the fix put
+    // the transition in `apply_presence`, a pure function over the pad state:
+    // "a device was here and is gone" is a value, so it can be stated without a
+    // device. The stick reading below is what a real pad leaves behind.
+    #[test]
+    fn an_unplugged_pad_stops_walking_the_character() {
+        for i in 0..PAD_MAX {
+            inject_disconnect(i);
+        }
+        let mut live = Pad::new();
+        live.connected = true;
+        live.axes[AXIS_LEFT_Y] = -1.0;
+        live.buttons = 1 << BTN_SOUTH;
+        apply_presence(&[Some(live), None, None, None], &[false; PAD_MAX]);
+        assert!(connected(0), "a polled pad is connected");
+        assert_eq!(axis(0, AXIS_LEFT_Y), -1.0);
+        assert!(button(0, BTN_SOUTH));
+
+        // The cable comes out: no fresh reading for slot 0, and the slot is
+        // reported as having lost its device.
+        apply_presence(&[None; PAD_MAX], &[true, false, false, false]);
+        assert!(!connected(0), "an unplugged pad still claims a controller");
+        assert_eq!(
+            axis(0, AXIS_LEFT_Y),
+            0.0,
+            "an unplugged pad still walks the character forward"
+        );
+        assert!(
+            !button(0, BTN_SOUTH),
+            "an unplugged pad still holds a button"
+        );
+        assert_eq!(count(), 0);
+    }
+
+    // And the slot that never had hardware is LEFT ALONE, which is the whole
+    // reason `poll` skipped it in the first place. An injected pad is the only
+    // pad a headless test has, and a poll on a machine with nothing plugged in
+    // must not erase it.
+    #[test]
+    fn a_poll_that_sees_no_hardware_keeps_an_injected_pad() {
+        for i in 0..PAD_MAX {
+            inject_disconnect(i);
+        }
+        inject_axis(1, AXIS_LEFT_X, 0.5);
+        inject_button(1, BTN_EAST, true);
+        apply_presence(&[None; PAD_MAX], &[false; PAD_MAX]);
+        assert!(connected(1), "a poll erased an injected pad");
+        assert_eq!(axis(1, AXIS_LEFT_X), 0.5);
+        assert!(button(1, BTN_EAST));
+        for i in 0..PAD_MAX {
+            inject_disconnect(i);
+        }
+    }
+}
+
+#[cfg(test)]
 mod focus_tests {
     use super::*;
 
@@ -656,5 +814,114 @@ mod focus_tests {
         inject_disconnect(0);
         assert!(!connected(0));
         assert!(!button(0, BTN_SOUTH), "unplugging clears the state too");
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    /// A cell pointer that may cross a thread boundary.
+    ///
+    /// The runtime carries its routed cells inside its own `Send` batch handle,
+    /// so the pointer never needs this in production; a test that hands one to
+    /// `thread::scope` by hand does. The safety argument is the same one
+    /// `route` documents and each use restates: the owner is blocked in `scope`
+    /// for the whole lifetime of the borrow.
+    #[derive(Clone, Copy)]
+    struct CellPtr(*const ());
+    unsafe impl Send for CellPtr {}
+    unsafe impl Sync for CellPtr {}
+
+    impl CellPtr {
+        /// Read the pointer back. A METHOD, not a field access: Rust 2021
+        /// captures closure state disjointly, so `move || .. owner.0 ..` would
+        /// capture the bare `*const ()` - which is not `Send` - and defeat the
+        /// wrapper entirely.
+        fn get(self) -> *const () {
+            self.0
+        }
+    }
+
+    // A THREAD POINTED AT ANOTHER'S CELL READS THAT CELL.
+    //
+    // The seam the runtime's `routed_cells` needs. A system running in a
+    // parallel layer runs on a worker thread, and `PADS` is thread-local, so
+    // without this it sees NO gamepad at all - `pad_connected` answers 0 and
+    // every stick answers 0.0, which are legal values every caller already
+    // handles. Silent, exactly like the physics and navigation holes that were
+    // closed the same way.
+    //
+    // Proved WITHOUT the runtime, because `aurora-window` sits below it: a
+    // second thread does by hand what the scheduler will do, and the owner
+    // blocks for the whole of it, which is the contract `route` documents.
+    #[test]
+    fn a_routed_thread_reads_the_owner_pads() {
+        for i in 0..PAD_MAX {
+            inject_disconnect(i);
+        }
+        inject_axis(0, AXIS_LEFT_X, 0.75);
+        inject_button(0, BTN_SOUTH, true);
+        let owner = CellPtr(own_cell());
+
+        // A worker with NO routing sees nothing: its own thread_local is empty.
+        // This is the defect, stated as the control for the case below.
+        let bare = std::thread::scope(|s| {
+            s.spawn(|| (connected(0), axis(0, AXIS_LEFT_X), button(0, BTN_SOUTH)))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(bare, (false, 0.0, false), "a fresh thread has its own pads");
+
+        // Routed, it sees the owner's - and can write to them.
+        let seen = std::thread::scope(|s| {
+            s.spawn(move || {
+                // SAFETY: this thread is blocked in `scope` until the worker
+                // joins, so `owner` is alive and nothing else is inside it.
+                let _g = unsafe { route(owner.get()) };
+                let seen = (connected(0), axis(0, AXIS_LEFT_X), button(0, BTN_SOUTH));
+                inject_axis(0, AXIS_LEFT_Y, -0.5);
+                seen
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(
+            seen,
+            (true, 0.75, true),
+            "a routed thread did not see the owner's pads"
+        );
+        assert_eq!(
+            axis(0, AXIS_LEFT_Y),
+            -0.5,
+            "a routed thread's write did not land in the owner's pads"
+        );
+        for i in 0..PAD_MAX {
+            inject_disconnect(i);
+        }
+    }
+
+    // AND THE ROUTING IS PUT BACK, even when the worker unwinds. A thread left
+    // pointing at a foreign cell reads freed memory on its next call.
+    #[test]
+    fn the_routing_is_restored_after_a_panic() {
+        let owner = CellPtr(own_cell());
+        let caught = std::thread::scope(|s| {
+            s.spawn(move || {
+                let out = std::panic::catch_unwind(move || {
+                    // SAFETY: as above - the owner is blocked in `scope`.
+                    let _g = unsafe { route(owner.get()) };
+                    panic!("a system panicked mid-layer");
+                });
+                (out.is_err(), PADS_ROUTED.with(|c| c.get()).is_null())
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(caught.0, "the panic did not happen, so this proves nothing");
+        assert!(
+            caught.1,
+            "a panicking worker left the pad routing installed"
+        );
     }
 }

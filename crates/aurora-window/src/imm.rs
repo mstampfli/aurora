@@ -26,8 +26,16 @@ struct ImmApp {
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
     keys: HashSet<KeyCode>,
-    /// Queue of typed character codes for text fields (Backspace pushes 8).
-    typed: Vec<u32>,
+    /// Queue of typed character codes for text fields (Backspace pushes 8), each
+    /// stamped with the frame it was queued for. See [`ImmApp::push_typed`] and
+    /// [`ImmApp::expire_typed`].
+    ///
+    /// A deque rather than a `Vec`, because the only two operations on it are
+    /// push-at-the-back and pop-at-the-front, and `Vec::remove(0)` makes the
+    /// second one O(n): draining a full 256-entry queue was 32k moves, and the
+    /// cap was enforced by `while len > 256 { remove(0) }`, which is the same
+    /// O(n) shift once per character over the cap.
+    typed: std::collections::VecDeque<(u64, u32)>,
     open: bool,
     /// Mouse position in framebuffer pixels, and button states.
     mouse: (i64, i64),
@@ -48,18 +56,15 @@ struct ImmApp {
     grab_wanted: bool,
     /// Window inner size (to map cursor coords back to framebuffer pixels).
     win_size: (f64, f64),
-    /// Speed/wind lines overlay state (intensity 0..1, animation time).
-    sl_intensity: f32,
-    sl_time: f32,
-    /// Damage overlay: low-health vignette, hit-glow intensity, hit direction.
-    dmg_vig: f32,
-    dmg_hit: f32,
-    dmg_dx: f32,
-    dmg_dy: f32,
-    /// Gold overclock tint intensity (0..1).
-    dmg_oc: f32,
-    /// Fullscreen blur radius in pixels (0 = off); used for the paused/menu backdrop.
-    blur: f32,
+    /// What the fullscreen post-process should composite: the paused/menu blur,
+    /// the speed lines, the damage vignette, the hit glow and the overclock dim.
+    ///
+    /// ONE value, held here because the game sets it before there is a GPU to
+    /// tell, and handed to the scene at the two points that render one - see
+    /// [`aurora_render3d::PostFxParams`]. It was eight loose fields whose only
+    /// consumer was the live-surface path, which is why an offscreen capture
+    /// composited none of them.
+    postfx: aurora_render3d::PostFxParams,
     /// Headless mode (AURORA_HEADLESS=1): no window, no event loop, no surface.
     /// 3D renders offscreen on demand (`r3d_capture`); input comes from the
     /// inject_* builtins or a replay tape.
@@ -128,9 +133,92 @@ impl ApplicationHandler for ImmApp {
     }
 
     fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.on_window_event(event);
+    }
+
+    fn device_event(
+        &mut self,
+        _el: &ActiveEventLoop,
+        _id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        self.on_device_event(event);
+    }
+}
+
+impl ImmApp {
+    /// Queue one typed character for the frame body that is about to run.
+    ///
+    /// THE only way a character enters the queue. It used to be two: the winit
+    /// handler capped the queue at 256 and `inject_char` - which the whole test
+    /// harness uses, and whose own comment says it writes "the SAME state real
+    /// events write" - had no cap at all. 5000 injected characters queued 5000
+    /// entries. A bound enforced at one of two writers is not a bound.
+    fn push_typed(&mut self, c: u32) {
+        self.typed.push_back((self.frame, c));
+        while self.typed.len() > MAX_TYPED {
+            self.typed.pop_front();
+        }
+    }
+
+    /// Drop typed characters that the frame body entitled to them did not read.
+    ///
+    /// A typed character is delivered to exactly ONE frame body. Nothing used to
+    /// expire them at all, so every printable key pressed during ordinary play
+    /// accumulated - measured: 30 presents with 2 characters a frame and nothing
+    /// reading them left 60 queued, first = 119 ('w') - and the first text field
+    /// the player ever opened was prefilled with their movement keys.
+    ///
+    /// Stamped rather than cleared outright, because the two writers deliver at
+    /// different moments: a real key arrives while `present` pumps events (frame
+    /// N), and `inject_char` is called from the frame body (which has already
+    /// advanced the counter to N+1). Both are input for the NEXT body, and a
+    /// blanket clear at the top of `present` would have thrown the injected ones
+    /// away - silently, in every scripted test.
+    fn expire_typed(&mut self) {
+        let now = self.frame;
+        while self.typed.front().is_some_and(|(f, _)| *f < now) {
+            self.typed.pop_front();
+        }
+    }
+
+    /// Let go of every held key and mouse button.
+    ///
+    /// Called when the window loses focus. A press arrives while focused and the
+    /// matching RELEASE goes to whatever window took focus, so it never reaches
+    /// this one: alt-tab while holding W and the character runs forever. The
+    /// gamepad path has always handled exactly this and documents why at length;
+    /// its stated reason for not doing the same for the keyboard - "winit only
+    /// delivers them to the focused window, so they need no such flag" - is
+    /// precisely what makes a HELD key stick.
+    fn release_input(&mut self) {
+        self.keys.clear();
+        self.mouse_down = false;
+        self.mouse_right = false;
+        self.mouse_middle = false;
+        self.mouse_back = false;
+        self.mouse_forward = false;
+        self.typed.clear();
+    }
+}
+
+/// The most typed characters that may be queued at once.
+///
+/// A text field drains them one at a time, so the queue only grows when nothing
+/// is reading it. The oldest go first: what a text field wants is the most
+/// recent keystrokes, not the ones from a minute ago.
+const MAX_TYPED: usize = 256;
+
+impl ImmApp {
+    fn on_window_event(&mut self, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.open = false,
-            WindowEvent::Focused(on) => self.focused = on,
+            WindowEvent::Focused(on) => {
+                self.focused = on;
+                if !on {
+                    self.release_input();
+                }
+            }
             WindowEvent::Resized(size) => {
                 self.win_size = (size.width.max(1) as f64, size.height.max(1) as f64);
                 // Track the REAL window size so the cursor mapping + surface_w()/_h()
@@ -188,7 +276,7 @@ impl ApplicationHandler for ImmApp {
                     if event.state == ElementState::Pressed {
                         self.keys.insert(code);
                         if code == KeyCode::Backspace {
-                            self.typed.push(8);
+                            self.push_typed(8);
                         }
                     } else {
                         self.keys.remove(&code);
@@ -199,14 +287,9 @@ impl ApplicationHandler for ImmApp {
                         for ch in t.chars() {
                             let c = ch as u32;
                             if (32..127).contains(&c) {
-                                self.typed.push(c);
+                                self.push_typed(c);
                             }
                         }
-                    }
-                    // Bound the queue: it's only drained by text fields, so cap it so held keys
-                    // during normal gameplay can't grow it without limit.
-                    while self.typed.len() > 256 {
-                        self.typed.remove(0);
                     }
                 }
             }
@@ -214,12 +297,7 @@ impl ApplicationHandler for ImmApp {
         }
     }
 
-    fn device_event(
-        &mut self,
-        _el: &ActiveEventLoop,
-        _id: winit::event::DeviceId,
-        event: winit::event::DeviceEvent,
-    ) {
+    fn on_device_event(&mut self, event: winit::event::DeviceEvent) {
         // Raw mouse motion: the unaccelerated delta an FPS camera wants.
         if let winit::event::DeviceEvent::MouseMotion { delta } = event {
             self.mouse_dx += delta.0;
@@ -274,13 +352,22 @@ pub fn open(width: u32, height: u32) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let tape = Tape::from_env();
-    let app = ImmApp {
+    let app = new_app(width, height, headless, max_frames, tape);
+    IMM.with(|s| *s.borrow_mut() = Some((event_loop, app)));
+}
+
+/// A fresh window state. Split out of [`open`] so a test can build one without a
+/// window, an event loop or a GPU - which is what makes the LIVE input state
+/// (this one) testable instead of only the dead `Input` type that used to sit
+/// beside it claiming to be "split from the window so it is unit-testable".
+fn new_app(width: u32, height: u32, headless: bool, max_frames: u64, tape: Tape) -> ImmApp {
+    ImmApp {
         width: width.max(1),
         height: height.max(1),
         window: None,
         gfx: None,
         keys: HashSet::new(),
-        typed: Vec::new(),
+        typed: std::collections::VecDeque::new(),
         open: true,
         mouse: (0, 0),
         mouse_down: false,
@@ -294,22 +381,14 @@ pub fn open(width: u32, height: u32) {
         grabbed: false,
         grab_wanted: false,
         win_size: (width.max(1) as f64, height.max(1) as f64),
-        sl_intensity: 0.0,
-        sl_time: 0.0,
-        dmg_vig: 0.0,
-        dmg_hit: 0.0,
-        dmg_dx: 0.0,
-        dmg_dy: 0.0,
-        dmg_oc: 0.0,
-        blur: 0.0,
+        postfx: aurora_render3d::PostFxParams::default(),
         headless,
         focused: true,
         hgfx: None,
         frame: 0,
         max_frames,
         tape,
-    };
-    IMM.with(|s| *s.borrow_mut() = Some((event_loop, app)));
+    }
 }
 
 /// The raw mouse motion accumulated this frame. Reset at the next present.
@@ -336,6 +415,7 @@ fn reset_frame_input(app: &mut ImmApp) {
     app.mouse_dx = 0.0;
     app.mouse_dy = 0.0;
     app.scroll = 0.0;
+    app.expire_typed();
 }
 
 /// Whether mouse button `b` is held: 0 = left, 1 = right, 2 = middle.
@@ -461,7 +541,7 @@ pub fn input_char() -> i64 {
                 if app.typed.is_empty() {
                     0
                 } else {
-                    app.typed.remove(0) as i64
+                    app.typed.pop_front().map_or(0, |(_, c)| c as i64)
                 }
             })
             .unwrap_or(0)
@@ -576,7 +656,34 @@ fn with_gfx<R>(default: R, f: impl FnOnce(&mut dyn SceneHost) -> R) -> R {
 }
 
 /// Load a glTF/GLB/OBJ/FBX model; returns a handle (>= 0) or -1 on failure.
+///
+/// REFUSED, with -1, while a character recipe is pending. A recipe is gathered
+/// call by call and consumed by `r3d_load_character` / `r3d_load_assembly`; a
+/// plain model load in between used to leave the gathered clips sitting in the
+/// thread-local, where they attached silently to the NEXT character - which then
+/// carried a move it never asked for, with every clip INDEX after it shifted
+/// under any index-addressed caller. Measured: `r3d_clip_rig` + one
+/// `r3d_clip_add`, then `r3d_load_model` (which reported 1 clip - the gathered
+/// one went nowhere), then `r3d_load_character` on a one-clip file reported 2.
+/// The doc on `r3d_load_character` claimed the opposite: "The recipe is cleared
+/// afterwards, so one character's moveset cannot leak into the next character
+/// loaded."
+///
+/// Refused rather than silently discarded, because discarding throws away work
+/// the program asked for just as quietly. Use `r3d_recipe_clear` to abandon a
+/// recipe on purpose.
 pub fn r3d_load_model(path: &str) -> i64 {
+    if let Some(pending) = RECIPE.with(|r| {
+        let r = r.borrow();
+        r.is_pending().then(|| r.summary())
+    }) {
+        eprintln!(
+            "aurora: r3d_load_model({path}) refused: a character recipe is pending ({pending}). \
+             Finish it with r3d_load_character/r3d_load_assembly, or abandon it with \
+             r3d_recipe_clear."
+        );
+        return -1;
+    }
     with_gfx(-1, |g| {
         let (d, q, s) = g.scene_mut();
         s.load_model(d, q, path)
@@ -610,9 +717,49 @@ struct CharacterRecipe {
     parts: Vec<String>,
 }
 
+impl CharacterRecipe {
+    /// Has anything been gathered that a load must consume?
+    fn is_pending(&self) -> bool {
+        !self.rig.is_empty()
+            || !self.clips.is_empty()
+            || !self.rename.is_empty()
+            || !self.translate.is_empty()
+            || !self.parts.is_empty()
+    }
+
+    /// What is pending, for a refusal message. A refusal a caller cannot act on
+    /// is barely better than the silence it replaces.
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.rig.is_empty() {
+            parts.push(format!("rig {}", self.rig));
+        }
+        for (what, n) in [
+            ("clip", self.clips.len()),
+            ("part", self.parts.len()),
+            ("bone map", self.rename.len()),
+            ("clip root", self.translate.len()),
+        ] {
+            if n > 0 {
+                parts.push(format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
+            }
+        }
+        parts.join(", ")
+    }
+}
+
 thread_local! {
     static RECIPE: std::cell::RefCell<CharacterRecipe> =
         std::cell::RefCell::new(CharacterRecipe::default());
+}
+
+/// Abandon the character recipe gathered so far.
+///
+/// The deliberate way out. Without it, a program that gathered a moveset and
+/// then decided not to build the character would be refused every
+/// `r3d_load_model` from then on, with no way to say so.
+pub fn r3d_recipe_clear() {
+    RECIPE.with(|r| *r.borrow_mut() = CharacterRecipe::default());
 }
 
 /// Name the rig the clips gathered so far were authored on.
@@ -654,10 +801,27 @@ pub fn r3d_clip_root(bone: &str) {
 
 /// Load a character together with the moveset gathered since the last load.
 ///
-/// The recipe is cleared afterwards, so one character's moveset cannot leak into
-/// the next character loaded.
+/// The recipe is consumed - taken, not copied - so one character's moveset
+/// cannot leak into the next character loaded. `r3d_load_model` refuses to run
+/// while one is pending, which is what makes that true rather than merely
+/// intended.
+///
+/// PARTS are refused rather than discarded. `r3d_part_add` gathers meshes for
+/// `r3d_load_assembly`, which builds a rig out of them; this function takes a
+/// whole character file and has nowhere to put them, and it used to drop them
+/// without a word - so a program that gathered five parts and called the wrong
+/// loader got a character with none of them and no indication why.
 pub fn r3d_load_character(path: &str) -> i64 {
     let recipe = RECIPE.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    if !recipe.parts.is_empty() {
+        eprintln!(
+            "aurora: r3d_load_character({path}) refused: {} part(s) were gathered with \
+             r3d_part_add, and a whole-character load has nowhere to put them. Use \
+             r3d_load_assembly to build a body from parts.",
+            recipe.parts.len()
+        );
+        return -1;
+    }
     with_gfx(-1, |g| {
         let (d, q, s) = g.scene_mut();
         let clips: Vec<(&str, &str)> = recipe
@@ -721,26 +885,34 @@ pub fn r3d_material_texture(material: &str, path: &str) {
 }
 
 /// Half-extent of a model's bounding box on one axis (0 = x, 1 = y, 2 = z), in
-/// model space and before any draw scale. 0.0 for a bad handle or axis.
+/// model space and before any draw scale. **NaN** for a bad handle or a bad axis.
+///
+/// 0.0 is a real half-extent - a flat plane has one, and so does a clip-only
+/// file that carries no geometry at all - so it could not also mean "there is no
+/// such model". That collision is exactly what stopped this from being the
+/// number that told a caller a rig had collapsed: the clip file answered 0.0 on
+/// y and so did a freed handle.
 pub fn r3d_model_extent(handle: i64, axis: i64) -> f32 {
-    with_gfx(0.0, |g| {
+    with_gfx(f32::NAN, |g| {
         let (_, _, s) = g.scene_mut();
         match (s.model_bounds(handle), axis) {
             (Some(b), 0..=2) => (b[3 + axis as usize] - b[axis as usize]) * 0.5,
-            _ => 0.0,
+            _ => f32::NAN,
         }
     })
 }
 
 /// Centre of a model's bounding box on one axis (0 = x, 1 = y, 2 = z), relative
 /// to the model's origin. A model authored standing on its origin has a positive
-/// y centre, which is exactly the offset a collider needs. 0.0 for a bad handle.
+/// y centre, which is exactly the offset a collider needs. **NaN** for a bad
+/// handle or a bad axis, for the same reason as `r3d_model_extent`: a centre of
+/// 0.0 is what a model authored around its origin has.
 pub fn r3d_model_centre(handle: i64, axis: i64) -> f32 {
-    with_gfx(0.0, |g| {
+    with_gfx(f32::NAN, |g| {
         let (_, _, s) = g.scene_mut();
         match (s.model_bounds(handle), axis) {
             (Some(b), 0..=2) => (b[3 + axis as usize] + b[axis as usize]) * 0.5,
-            _ => 0.0,
+            _ => f32::NAN,
         }
     })
 }
@@ -1205,14 +1377,34 @@ pub fn r3d_joint_world(
     yaw: f32,
     scale: f32,
 ) -> f32 {
-    with_gfx(0.0f32, |gf| {
+    with_gfx(f32::NAN, |gf| {
         let (_, _, s) = gf.scene_mut();
-        let p = s
-            .joint_world(host, joint, x, y, z, yaw, scale)
-            .unwrap_or([0.0, 0.0, 0.0]);
-        p[(axis.max(0) as usize).min(2)]
+        component(s.joint_world(host, joint, x, y, z, yaw, scale), axis)
     })
 }
+/// One component of a three-vector answer, or NaN when there is no answer.
+///
+/// TWO silent wrong answers used to live on this line, and both had the same
+/// shape. `.unwrap_or([0.0, 0.0, 0.0])` turned "this rig has no such joint" and
+/// "this model has no such clip" into the model ORIGIN, which is a place a joint
+/// really can be - so a hitbox built on a missing clip sat at the body's feet
+/// and read as a weapon that misses rather than as a broken build. And
+/// `(i.max(0) as usize).min(2)` answered about X for component -1 and about Z
+/// for component 7, so a mis-numbered axis produced a plausible coordinate of
+/// the wrong axis instead of a complaint.
+///
+/// NaN, because every finite float is a legitimate coordinate and a sentinel
+/// inside the range of real answers is one a caller cannot act on. It also
+/// propagates: a NaN coordinate poisons whatever is computed from it, so a bad
+/// index surfaces where it is USED rather than being absorbed into a plausible
+/// position ten frames later.
+fn component(v: Option<[f32; 3]>, i: i64) -> f32 {
+    match (v, usize::try_from(i).ok().filter(|i| *i < 3)) {
+        (Some(v), Some(i)) => v[i],
+        _ => f32::NAN,
+    }
+}
+
 /// Turn a local offset by a yaw into world space. Pure math, so it needs no
 /// renderer state - but it lives here because the CONVENTION is the renderer's.
 pub fn r3d_yaw_rotate(yaw: f32, lx: f32, lz: f32, axis: i64) -> f32 {
@@ -1224,12 +1416,9 @@ pub fn r3d_yaw_rotate(yaw: f32, lx: f32, lz: f32, axis: i64) -> f32 {
     }
 }
 pub fn r3d_joint_basis(host: i64, joint: i64, axis: i64, comp: i64, yaw: f32) -> f32 {
-    with_gfx(0.0f32, |gf| {
+    with_gfx(f32::NAN, |gf| {
         let (_, _, s) = gf.scene_mut();
-        let v = s
-            .joint_basis(host, joint, axis, yaw)
-            .unwrap_or([0.0, 0.0, 0.0]);
-        v[(comp.max(0) as usize).min(2)]
+        component(s.joint_basis(host, joint, axis, yaw), comp)
     })
 }
 /// Where a joint is when a CLIP is sampled at a TIME, in world space.
@@ -1249,12 +1438,12 @@ pub fn r3d_clip_joint_world(
     yaw: f32,
     scale: f32,
 ) -> f32 {
-    with_gfx(0.0f32, |gf| {
+    with_gfx(f32::NAN, |gf| {
         let (_, _, s) = gf.scene_mut();
-        let p = s
-            .clip_joint_world(host, clip, time, joint, x, y, z, yaw, scale)
-            .unwrap_or([0.0, 0.0, 0.0]);
-        p[(axis.max(0) as usize).min(2)]
+        component(
+            s.clip_joint_world(host, clip, time, joint, x, y, z, yaw, scale),
+            axis,
+        )
     })
 }
 
@@ -1269,12 +1458,9 @@ pub fn r3d_clip_joint_basis(
     comp: i64,
     yaw: f32,
 ) -> f32 {
-    with_gfx(0.0f32, |gf| {
+    with_gfx(f32::NAN, |gf| {
         let (_, _, s) = gf.scene_mut();
-        let v = s
-            .clip_joint_basis(host, clip, time, joint, axis, yaw)
-            .unwrap_or([0.0, 0.0, 0.0]);
-        v[(comp.max(0) as usize).min(2)]
+        component(s.clip_joint_basis(host, clip, time, joint, axis, yaw), comp)
     })
 }
 
@@ -1296,10 +1482,9 @@ pub fn r3d_clip_joint_ok(host: i64, clip: i64, joint: i64) -> i64 {
 }
 
 pub fn r3d_joint_pos(host: i64, joint: i64, axis: i64) -> f32 {
-    with_gfx(0.0f32, |gf| {
+    with_gfx(f32::NAN, |gf| {
         let (_, _, s) = gf.scene_mut();
-        let p = s.joint_pos(host, joint).unwrap_or([0.0, 0.0, 0.0]);
-        p[(axis.max(0) as usize).min(2)]
+        component(s.joint_pos(host, joint), axis)
     })
 }
 
@@ -1498,9 +1683,13 @@ pub fn r3d_anim_done_upper(handle: i64) -> i64 {
     })
 }
 
-/// How far into its current clip the model is, in seconds.
+/// How far into its current clip the model is, in seconds; -1.0 for a handle
+/// that is not a model, and for no renderer at all. A clock is never negative,
+/// so -1.0 cannot be a real reading - and the default here has to be the SAME
+/// sentinel the scene uses, or "there is no window yet" reads as "the animation
+/// is at the start".
 pub fn r3d_anim_time(handle: i64) -> f64 {
-    with_gfx(0.0, |gf| {
+    with_gfx(-1.0, |gf| {
         let (_, _, s) = gf.scene_mut();
         s.anim_time(handle) as f64
     })
@@ -1586,9 +1775,14 @@ pub fn r3d_material_name(handle: i64, i: i64) -> String {
     })
 }
 
-/// How long clip `i` runs, in seconds, or 0.0 for a stale handle / bad index.
+/// How long clip `i` runs, in seconds, or **-1.0** when there is no such clip.
+///
+/// A duration is never negative. It used to answer 0.0 for a stale handle, for
+/// an index the model does not have AND for a legitimate single-frame clip, so
+/// the one number a program could have used to validate a clip index before
+/// playing it could not tell the three apart.
 pub fn r3d_clip_duration(handle: i64, i: i64) -> f64 {
-    with_gfx(0.0, |gf| {
+    with_gfx(-1.0, |gf| {
         let (_, _, s) = gf.scene_mut();
         s.clip_duration(handle, i) as f64
     })
@@ -1607,6 +1801,19 @@ pub fn r3d_joint_index(handle: i64, name: &str) -> i64 {
     with_gfx(-1, |gf| {
         let (_, _, s) = gf.scene_mut();
         s.joint_index(handle, name)
+    })
+}
+
+/// How many joints this handle's skeleton has; 0 for a handle that is not a
+/// skinned model.
+///
+/// The bound every joint index is checked against, and the one fact about a rig
+/// a program could not ask for: callers hardcoded a number read off
+/// `r3d_joint_dump`, or probed `r3d_joint_name` until it came back empty.
+pub fn r3d_joint_count(handle: i64) -> i64 {
+    with_gfx(0i64, |gf| {
+        let (_, _, s) = gf.scene_mut();
+        s.joint_count(handle)
     })
 }
 
@@ -1635,14 +1842,9 @@ pub fn r3d_present(hud_rgba: &[u8], hud_w: u32, hud_h: u32) -> bool {
         }
         end_frame(app);
         if app.open && !app.headless {
-            let (sli, slt) = (app.sl_intensity, app.sl_time);
-            let (dv, dh, ddx, ddy, doc) =
-                (app.dmg_vig, app.dmg_hit, app.dmg_dx, app.dmg_dy, app.dmg_oc);
-            let blur = app.blur;
+            let fx = app.postfx;
             if let Some(g) = app.gfx.as_mut() {
-                g.present_scene(
-                    hud_rgba, hud_w, hud_h, sli, slt, dv, dh, ddx, ddy, doc, blur,
-                );
+                g.present_scene(hud_rgba, hud_w, hud_h, fx);
             }
         }
         app.open
@@ -1806,7 +2008,7 @@ fn tape_tick(app: &mut ImmApp) {
                 | (app.mouse_middle as u32) << 2
                 | (app.mouse_back as u32) << 3
                 | (app.mouse_forward as u32) << 4;
-            let typed: Vec<String> = app.typed.iter().map(|c| c.to_string()).collect();
+            let typed: Vec<String> = app.typed.iter().map(|(_, c)| c.to_string()).collect();
             let _ = writeln!(
                 out,
                 "f={};k={};dx={};dy={};mx={};my={};s={};b={};t={}",
@@ -1843,7 +2045,9 @@ fn tape_tick(app: &mut ImmApp) {
             app.mouse_middle = fr.buttons & 4 != 0;
             app.mouse_back = fr.buttons & 8 != 0;
             app.mouse_forward = fr.buttons & 16 != 0;
-            app.typed = fr.typed.clone();
+            // Stamp the replayed characters with the frame that is about to read
+            // them, so they survive exactly one body like every other input.
+            app.typed = fr.typed.iter().map(|&c| (app.frame, c)).collect();
         }
     }
 }
@@ -1910,7 +2114,7 @@ pub fn inject_scroll(dy: f64) {
 pub fn inject_char(c: u32) {
     IMM.with(|s| {
         if let Some((_, app)) = s.borrow_mut().as_mut() {
-            app.typed.push(c);
+            app.push_typed(c);
         }
     });
 }
@@ -1945,35 +2149,35 @@ pub fn r3d_capture(
                 }
             }
         }
+        let fx = app.postfx;
         let Some(h) = app.hgfx.as_mut() else { return 0 };
         let (w, hh) = (out_w.clamp(16, 4096), out_h.clamp(16, 4096));
         let (device, queue, scene) = h.scene_mut();
-        // Match the camera aspect to the capture size before rendering.
-        scene.resize(device, w, hh);
-        let clear = scene.clear_color();
+        // Hand the scene the same overlay parameters the live window would
+        // present it with. A capture that composites less than the window is not
+        // a screenshot of the game, and every capture-based check downstream is
+        // only as honest as this line.
+        *scene.postfx_mut() = fx;
         // Composite the HUD through the renderer's overlay - the SAME pass the
         // live window presents with. This used to be a hand-rolled pixel loop
         // here, a second implementation of the blend rule; a capture composited
         // by a different rule is a screenshot of a frame the game never draws.
+        //
+        // `Scene::capture` renders through the scene's post-process and RESTORES
+        // the scene's size and camera aspect afterwards - `r3d_capture_size` used
+        // to leave the scene resized, so a screenshot silently changed every
+        // projection the program made from then on.
         let mut px = if hud_w > 0 && hud_h > 0 && hud_rgba.len() >= (hud_w * hud_h * 4) as usize {
             let mut overlay = aurora_render3d::HudOverlay::new(
                 device,
-                wgpu::TextureFormat::Rgba8Unorm,
+                aurora_render3d::CAPTURE_FORMAT,
                 hud_w,
                 hud_h,
             );
             let ok = overlay.upload(device, queue, hud_rgba, hud_w, hud_h);
-            aurora_render3d::render_offscreen_with_hud(
-                &mut scene.renderer,
-                device,
-                queue,
-                w,
-                hh,
-                clear,
-                if ok { Some(&overlay) } else { None },
-            )
+            scene.capture(device, queue, w, hh, ok.then_some(&overlay))
         } else {
-            aurora_render3d::render_offscreen(&mut scene.renderer, device, queue, w, hh, clear)
+            scene.capture(device, queue, w, hh, None)
         };
         for p in px.chunks_exact_mut(4) {
             p[3] = 255;
@@ -1999,7 +2203,7 @@ pub fn r3d_capture(
 pub fn blur(radius: f32) {
     IMM.with(|s| {
         if let Some((_, app)) = s.borrow_mut().as_mut() {
-            app.blur = radius;
+            app.postfx.blur = radius;
         }
     });
 }
@@ -2008,8 +2212,8 @@ pub fn blur(radius: f32) {
 pub fn speedlines(intensity: f32, time: f32) {
     IMM.with(|s| {
         if let Some((_, app)) = s.borrow_mut().as_mut() {
-            app.sl_intensity = intensity;
-            app.sl_time = time;
+            app.postfx.wind = intensity;
+            app.postfx.time = time;
         }
     });
 }
@@ -2019,11 +2223,11 @@ pub fn speedlines(intensity: f32, time: f32) {
 pub fn damage(vig: f32, hit: f32, dx: f32, dy: f32, oc: f32) {
     IMM.with(|s| {
         if let Some((_, app)) = s.borrow_mut().as_mut() {
-            app.dmg_vig = vig;
-            app.dmg_hit = hit;
-            app.dmg_dx = dx;
-            app.dmg_dy = dy;
-            app.dmg_oc = oc;
+            app.postfx.vignette = vig;
+            app.postfx.hit = hit;
+            app.postfx.hit_dx = dx;
+            app.postfx.hit_dy = dy;
+            app.postfx.overclock = oc;
         }
     });
 }
@@ -2047,15 +2251,45 @@ pub fn surface_h() -> u32 {
     })
 }
 
-/// Project a world point to framebuffer pixel coords; returns `(x, y, visible)`
-/// where `visible` is 0 if the point is behind the camera or off-screen.
+/// Project a world point to framebuffer pixel coords; returns `(x, y, visible)`.
+///
+/// `x` and `y` are NaN when the point is BEHIND the camera - there is no
+/// projected coordinate for it, and every finite number is a real one.
+///
+/// `visible` is the whole frustum test: in front AND on the framebuffer. It used
+/// to be `w > 0` alone, so a point fifty metres off the left edge came back
+/// visible at x = -619.42, which contradicted this function's own doc.
+///
+/// One projection answers all three questions, and the scene memoizes it on the
+/// camera and the point, so `r3d_screen_x` + `r3d_screen_y` + `r3d_screen_ok`
+/// about one point cost one matrix multiply between them instead of three.
 pub fn r3d_world_to_screen(wx: f32, wy: f32, wz: f32) -> (f32, f32, bool) {
-    with_gfx((0.0, 0.0, false), |gf| {
+    with_gfx((f32::NAN, f32::NAN, false), |gf| {
         let (_, _, s) = gf.scene_mut();
-        match s.world_to_screen(Vec3::new(wx, wy, wz)) {
-            Some((x, y)) => (x, y, true),
-            None => (0.0, 0.0, false),
-        }
+        let (x, y, _) = s.project(Vec3::new(wx, wy, wz));
+        // The third element is "IS THERE A COORDINATE", not "is it on screen".
+        //
+        // Deliberately NOT the frustum test, even though the frustum test is
+        // what this function's name suggests and what `r3d_screen_ok` exists to
+        // answer. `aurora_r3d_screen_x` maps a false third element to -1.0, so
+        // handing it the frustum test would throw away the real, useful,
+        // negative coordinate of a point just off the left edge - which is
+        // exactly what an off-screen indicator reads. Widening a truth here
+        // would have narrowed the answer there.
+        (x, y, x.is_finite())
+    })
+}
+
+/// Is a world point inside the camera frustum - in front of the camera AND on
+/// the framebuffer?
+///
+/// The question `r3d_screen_x`'s doc has always claimed to answer and never did:
+/// the only test was `w > 0`, so a point fifty metres off the left edge came
+/// back "visible" at x = -619.42.
+pub fn r3d_screen_ok(wx: f32, wy: f32, wz: f32) -> bool {
+    with_gfx(false, |gf| {
+        let (_, _, s) = gf.scene_mut();
+        s.on_screen(Vec3::new(wx, wy, wz))
     })
 }
 
@@ -2217,5 +2451,112 @@ mod tests {
         assert_eq!(key_name(21), None);
         assert_eq!(key_name(KEY_CODE_MAX + 1), None);
         assert_eq!(key_name(u32::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod live_input_tests {
+    use super::*;
+
+    fn app() -> ImmApp {
+        new_app(320, 180, true, 0, Tape::Off)
+    }
+
+    // THE QUEUE IS BOUNDED WHERE IT IS WRITTEN, not where one of its two writers
+    // happened to be.
+    //
+    // The 256 cap lived only in the winit `KeyboardInput` arm. `inject_char` -
+    // which the whole test harness uses, and whose own comment says it writes
+    // "the SAME state real events write" - appended with no cap at all: 5000
+    // injected characters queued 5000 entries. Both writers go through
+    // `push_typed` now, so the bound is a property of the queue rather than of
+    // the caller that remembered.
+    #[test]
+    fn the_typed_queue_is_bounded_at_every_writer() {
+        let mut a = app();
+        for c in 0..(MAX_TYPED as u32 + 100) {
+            a.push_typed(c);
+        }
+        assert_eq!(
+            a.typed.len(),
+            MAX_TYPED,
+            "the typed queue grew past its cap"
+        );
+        // The OLDEST go first: a text field wants the most recent keystrokes.
+        assert_eq!(a.typed.front().map(|(_, c)| *c), Some(100));
+        assert_eq!(a.typed.back().map(|(_, c)| *c), Some(MAX_TYPED as u32 + 99));
+    }
+
+    // A TYPED CHARACTER LIVES FOR ONE FRAME BODY.
+    //
+    // Nothing expired them, so every printable key pressed during ordinary play
+    // accumulated and the first text field the player opened was prefilled with
+    // their movement keys - measured at 60 characters after 30 presents with
+    // nothing reading them.
+    #[test]
+    fn unread_typed_characters_do_not_survive_the_frame() {
+        let mut a = app();
+        a.push_typed(b'w' as u32);
+        a.push_typed(b'a' as u32);
+        assert_eq!(a.typed.len(), 2, "the frame that owns them can read them");
+        // Nothing read them; the next present arrives.
+        a.frame += 1;
+        a.expire_typed();
+        assert!(
+            a.typed.is_empty(),
+            "typed characters leaked into the next frame"
+        );
+    }
+
+    // ...AND THE EXPIRY MUST NOT EAT INJECTED INPUT.
+    //
+    // `inject_char` is called from the frame BODY, which runs after `end_frame`
+    // has already advanced the counter - so its characters belong to the frame
+    // that is about to run, not the one that just finished. A blanket clear at
+    // the top of `present` would have thrown every scripted keystroke away
+    // silently, which is why the entries carry the frame they were queued for.
+    #[test]
+    fn injected_characters_survive_the_present_that_delivers_them() {
+        let mut a = app();
+        a.frame = 7; // end_frame has run; the body of frame 7 is executing
+        a.push_typed(b'z' as u32);
+        // present(7) starts: expire, then pump.
+        a.expire_typed();
+        assert_eq!(
+            a.typed.front().map(|(_, c)| *c),
+            Some(b'z' as u32),
+            "an injected character was expired before the frame could read it"
+        );
+    }
+
+    // LOSING FOCUS RELEASES EVERYTHING HELD.
+    //
+    // The press arrives while focused; the matching release goes to whatever
+    // window took focus and never reaches this one. Alt-tab while holding W and
+    // the character runs forever. The gamepad path has always handled exactly
+    // this; the keyboard's stated reason for not needing to - "winit only
+    // delivers them to the focused window" - is precisely what makes a HELD key
+    // stick.
+    #[test]
+    fn focus_loss_releases_held_keys_and_buttons() {
+        let mut a = app();
+        a.on_window_event(WindowEvent::Focused(true));
+        a.keys.insert(winit::keyboard::KeyCode::KeyW);
+        a.mouse_down = true;
+        a.mouse_right = true;
+        a.push_typed(b'w' as u32);
+
+        a.on_window_event(WindowEvent::Focused(false));
+        assert!(!a.focused);
+        assert!(
+            !a.keys.contains(&winit::keyboard::KeyCode::KeyW),
+            "a key held at focus loss is still held"
+        );
+        assert!(
+            !a.mouse_down,
+            "a mouse button held at focus loss is still held"
+        );
+        assert!(!a.mouse_right);
+        assert!(a.typed.is_empty());
     }
 }

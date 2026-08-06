@@ -31,12 +31,20 @@
 //! Thread-local, so Aurora code running on the runtime's worker threads gets
 //! its own arena with no synchronisation on the hot path.
 //!
+//! Retaining the chunks is also what makes the arena INVISIBLE to a sanitiser:
+//! to the allocator it is a handful of large live `Vec<u8>`s, so a read of a
+//! slot `leave` already freed is inside a live object and nothing reports it.
+//! `alloc` and `leave` therefore tell ASan what they did, through
+//! [`crate::asan`] - the same primitive the region arena and the ECS store use.
+//! It compiles to nothing without `-Zsanitizer=address`.
+//!
 //! **Place in the graph.** Leaf: depends on nothing in the workspace.
 //!
 //! **Never.** Never used for anything whose lifetime outlives its function
 //! activation - this is a stack, and `leave` invalidates every pointer the call
 //! handed out.
 
+use crate::asan;
 use std::cell::RefCell;
 
 /// Size of the first chunk, and the floor for every later one. Big enough that
@@ -86,6 +94,9 @@ impl VStack {
         // a thread that never touches a large aggregate never pays the 4 MiB.
         if self.chunks.is_empty() {
             self.chunks.push(vec![0u8; CHUNK.max(size)]);
+            // Born dead: a fresh chunk is reserve, not storage, and reading it
+            // before an `alloc` hands it out is a defect. See `crate::asan`.
+            asan::poison_slice(&self.chunks[0]);
             self.cur = 0;
             self.off = 0;
         }
@@ -93,6 +104,7 @@ impl VStack {
         // Fast path: room in the current chunk.
         if self.off + size <= self.chunks[self.cur].len() {
             let p = self.chunks[self.cur][self.off..].as_mut_ptr();
+            asan::unpoison(p, size);
             self.off += size;
             self.peak = self.peak.max(self.used());
             return p;
@@ -105,17 +117,24 @@ impl VStack {
         let next = self.cur + 1;
         if next == self.chunks.len() {
             self.chunks.push(vec![0u8; CHUNK.max(size)]);
+            asan::poison_slice(&self.chunks[next]);
         } else if self.chunks[next].len() < size {
             // Grow monotonically rather than to the exact request, so a
             // sequence of increasing allocations converges instead of
             // reallocating on every call.
             let grown = (self.chunks[next].len() * 2).max(size).max(CHUNK);
+            // The old buffer is about to be dropped; hand it back to the
+            // allocator UNPOISONED or its own bookkeeping trips over our shadow.
+            asan::unpoison_slice(&self.chunks[next]);
             self.chunks[next] = vec![0u8; grown];
+            asan::poison_slice(&self.chunks[next]);
         }
         self.cur = next;
         self.off = size;
         self.peak = self.peak.max(self.used());
-        self.chunks[self.cur].as_mut_ptr()
+        let p = self.chunks[self.cur].as_mut_ptr();
+        asan::unpoison(p, size);
+        p
     }
 
     fn enter(&mut self) {
@@ -127,8 +146,35 @@ impl VStack {
         // it rather than corrupt the arena: resetting to zero here would free
         // memory an outer frame is still using.
         if let Some((cur, off)) = self.marks.pop() {
+            // Everything from the mark to the current bump pointer is dead the
+            // instant this returns, and it is exactly the range a use-after-
+            // return reads. Say so, or the sanitiser sees one live `Vec<u8>`
+            // and reports nothing.
+            self.poison_above(cur, off);
             self.cur = cur;
             self.off = off;
+        }
+    }
+
+    /// Mark everything the bump pointer holds above `(cur, off)` as dead.
+    ///
+    /// Spans chunks: a call that overflowed into `chunks[cur+1]` must have the
+    /// tail of `chunks[cur]` poisoned too, or half the freed range stays
+    /// invisible.
+    fn poison_above(&self, cur: usize, off: usize) {
+        if !asan::enabled() || cur > self.cur {
+            return;
+        }
+        for i in cur..=self.cur {
+            let from = if i == cur { off } else { 0 };
+            let to = if i == self.cur {
+                self.off
+            } else {
+                self.chunks[i].len()
+            };
+            if to > from {
+                asan::poison_slice(&self.chunks[i][from..to]);
+            }
         }
     }
 }

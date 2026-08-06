@@ -6,36 +6,241 @@
 //! **Place in the graph.** Sits on `parser`, `check`, `typeck`; its text is appended to every program.
 //!
 //! **Never.** Never contains anything a game could not have written itself - it is Aurora source, not a back door into the host.
+//!
+//! **Never a second implementation of anything.** Where a builtin already does
+//! the job, the prelude function is a one-line forwarder to it and not a
+//! hand-rolled copy - `min`/`max`/`abs`/`clamp` are polymorphic INLINE builtins
+//! over both `i64` and `f64`, and the hand-rolled `maxi` they replaced measured
+//! 6.4-8.3 ms of marginal work over 20M iterations against 2.2-2.9 ms for the
+//! inline form. There is ONE integer remainder (`modp`), ONE float remainder
+//! (`fmodp`), ONE 2D length (`len2d_sq`), ONE rectangle hit test
+//! (`Rect::contains`) and ONE bounded list (`List<T>`); everything else with those
+//! shapes forwards to them.
+//!
+//! **Contracts abort, they do not invent a value.** A list read past its length,
+//! a grid coordinate off the grid, a negative radius or a factorial that overflows
+//! all end in `fatal(..)` naming the offending value and the bound. Each one of
+//! those used to answer 0, or a mirrored index, or a live cell belonging to
+//! somebody else. Every guard is written `if bad { fatal(..) }` and never
+//! `assert_msg(ok, ..)`, because `assert_msg`'s message argument is evaluated
+//! eagerly - it would build and intern a string on every passing access.
+//!
+//! **It is tested by RUNNING.** `crates/aurorac/tests/stdlib_behaviour.rs` compiles
+//! and runs the prelude through the real native backend; the test below only
+//! parses and type-checks it, which is how `modp` shipped mirroring every negative
+//! input. `crates/aurora-std/tests/documented.rs` is the ratchet that keeps every
+//! name here documented in `docs/04-stdlib-and-builtins.md`.
 
 /// The prelude source, appended to every compiled program.
 pub const PRELUDE: &str = r#"
 // ---- Aurora standard library (auto-included) --------------------------------
 
-// Float helpers.
+// ============================================================================
+// Scalar helpers
+// ============================================================================
+//
+// `min`, `max`, `abs` and `clamp` are POLYMORPHIC INLINE BUILTINS over both i64
+// and f64 - the backend emits the comparison in place, with no call. The `*i` and
+// `*f` spellings below exist because game code and older Aurora programs use them;
+// each is a forwarder, never a second implementation.
+//
+// Contract for every clamp spelling: `lo <= hi`. With `lo > hi` the builtin
+// answers `hi`, which is a caller bug either way.
+fn mini(a: i64, b: i64) -> i64 { min(a, b) }
+fn maxi(a: i64, b: i64) -> i64 { max(a, b) }
+fn absi(a: i64) -> i64 { abs(a) }
+fn clampi(x: i64, lo: i64, hi: i64) -> i64 { clamp(x, lo, hi) }
+fn minf(a: f64, b: f64) -> f64 { min(a, b) }
+fn maxf(a: f64, b: f64) -> f64 { max(a, b) }
+fn clampf(x: f64, lo: f64, hi: f64) -> f64 { clamp(x, lo, hi) }
+fn saturate(x: f64) -> f64 { clamp(x, 0.0, 1.0) }
+fn clamp01(x: f64) -> f64 { clamp(x, 0.0, 1.0) }
+
 fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+fn mixf(a: f64, b: f64, t: f64) -> f64 { lerp(a, b, t) }
 fn signf(x: f64) -> f64 { if x > 0.0 { 1.0 } else { if x < 0.0 { 0.0 - 1.0 } else { 0.0 } } }
-fn clampf(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else { if x > hi { hi } else { x } } }
+fn signi(x: i64) -> i64 { if x > 0 { 1 } else { if x < 0 { 0 - 1 } else { 0 } } }
 fn fract(x: f64) -> f64 { x - floor(x) }
-fn deg2rad(d: f64) -> f64 { d * 0.017453292519943295 }
-fn rad2deg(r: f64) -> f64 { r * 57.29577951308232 }
+fn stepf(edge: f64, x: f64) -> f64 { if x < edge { 0.0 } else { 1.0 } }
 fn smoothstep(t: f64) -> f64 {
-    let c = clampf(t, 0.0, 1.0)
+    let c = clamp(t, 0.0, 1.0)
     c * c * (3.0 - 2.0 * c)
 }
+// Move `cur` toward `target` by at most `step`.
+fn approach(cur: f64, target: f64, step: f64) -> f64 {
+    if cur < target { min(cur + step, target) } else { max(cur - step, target) }
+}
+fn max3(a: i64, b: i64, c: i64) -> i64 { max(a, max(b, c)) }
+fn min3(a: i64, b: i64, c: i64) -> i64 { min(a, min(b, c)) }
 
-// Integer helpers.
-fn maxi(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
-fn mini(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
-fn absi(a: i64) -> i64 { if a < 0 { 0 - a } else { a } }
-fn clampi(x: i64, lo: i64, hi: i64) -> i64 { maxi(lo, mini(hi, x)) }
+// ============================================================================
+// The two remainders
+// ============================================================================
+//
+// Aurora's `%` - which works on BOTH i64 and f64 - truncates toward zero, so it
+// answers a NEGATIVE remainder for a negative left operand: `(0-1) % 5` is -1 and
+// `(0.0-1.0) % 5.0` is -1.0. A remainder used as an index, a frame number or a
+// cell must be in [0, m). These two are the only place in the prelude that folds
+// one, and everything that needs a wrap (`wrapi`, `wrapf`, `anim_frame`,
+// `SpriteSheet::src_x`, `angle_delta`) goes through them rather than writing `%`.
+//
+// Here rather than in a game, because two modules of poly-souls had written it -
+// its animation controller keying a pose, and its rules cycling a resident's
+// gestures - and neither could import the other: the animator may not be a
+// dependency of the simulation. A shared arithmetic helper with no home is how
+// one implementation becomes two that agree by luck. That is exactly what
+// happened to the first version of this function: it folded with `abs()`, which
+// MIRRORS a cycle rather than wrapping it, so `modp(-1, 5)` was 1 where 4 is the
+// only right answer, and at `i64::MIN` it returned a NEGATIVE positive-remainder.
 
-// More integer math.
-fn signi(x: i64) -> i64 { if x > 0 { 1 } else { if x < 0 { 0 - 1 } else { 0 } } }
-fn max3(a: i64, b: i64, c: i64) -> i64 { maxi(a, maxi(b, c)) }
-fn min3(a: i64, b: i64, c: i64) -> i64 { mini(a, mini(b, c)) }
+// The positive remainder of `v` modulo `m`: the unique `r` with `0 <= r < m` and
+// `m` dividing `v - r`. Correct at every magnitude including `i64::MIN`, because
+// `v - m * (v / m)` never overflows: its magnitude is below `m`.
+//
+// `m <= 0` has no positive remainder, and aborts. `fmodp` agrees.
+fn modp(v: i64, m: i64) -> i64 {
+    if m <= 0 {
+        fatal("modp: modulus must be positive, got " + str(m))
+    }
+    let r = v - m * (v / m)
+    if r < 0 { r + m } else { r }
+}
+
+// The positive floating remainder of `a` modulo `m`, in [0, m).
+//
+// Built on the FLOAT `%`, which is an exact `fmod`, so the answer is congruent to
+// `a` at every magnitude - `fmodp(-1e30, 7.0)` is 2.0, which is the true
+// remainder, and `fmodp(1e18, tau())` is a real angle rather than zero.
+//
+// Two implementations were rejected on measurement, and both look right:
+//   `(a / m) as i64` SATURATES at i64::MAX, so `fmodp(1e30, 1.0)` answered
+//     9.99999999990776e29 - outside [0, 1) by thirty orders of magnitude.
+//   `a - floor(a/m)*m` stays IN RANGE but loses the congruence to catastrophic
+//     cancellation once `a/m` passes 2^53: it answered 0.0 for (-1e30, 7.0),
+//     where 2.0 is the remainder. In range and wrong is the harder bug to see.
+//
+// The fold can still round up to exactly `m` for a tiny negative `a`, which is the
+// one value the half-open range excludes, so that case folds to 0.
+fn fmodp(a: f64, m: f64) -> f64 {
+    if m <= 0.0 {
+        fatal("fmodp: modulus must be positive, got " + str(m))
+    }
+    let t = a % m
+    let r = if t < 0.0 { t + m } else { t }
+    if r < 0.0 or r >= m { 0.0 } else { r }
+}
+
+// Wrap `x` into the half-open range [lo, hi). An empty or inverted range answers
+// `lo`, because there is no value in it to answer with.
+//
+// Contract: `x - lo` must not overflow, which is the same condition as the range
+// being expressible at all.
+fn wrapi(x: i64, lo: i64, hi: i64) -> i64 {
+    let span = hi - lo
+    if span <= 0 { return lo }
+    lo + modp(x - lo, span)
+}
+fn wrapf(x: f64, lo: f64, hi: f64) -> f64 {
+    let r = hi - lo
+    if r <= 0.0 { lo } else { lo + fmodp(x - lo, r) }
+}
+
+// ============================================================================
+// Integer math with checked overflow
+// ============================================================================
+//
+// Aurora wraps integer overflow silently (measured). A wrapped factorial or power
+// is not a large number, it is an arbitrary one - `factorial(21)` used to answer
+// -4249290049419214848 - so the operations whose whole job is to grow check first
+// and abort naming both operands.
+
+fn i64_max() -> i64 { 9223372036854775807 }
+fn i64_min() -> i64 { 0 - 9223372036854775807 - 1 }
+
+// 1 if `a * b` would leave the i64 range, else 0. Pure, and it never performs the
+// multiplication it is asked about, so it cannot itself overflow. The `-1` cases
+// are peeled off first because `i64_min() / -1` is the one division that traps.
+fn imul_would_overflow(a: i64, b: i64) -> i64 {
+    if a == 0 or b == 0 { return 0 }
+    // Written as two statements rather than `if .. { return 1 } else { return 0 }`
+    // on purpose: an if/else BOTH of whose arms diverge, used as a statement, is
+    // "diverging branch where a value is required" in the backend - a program
+    // that passes `check` and refuses to lower.
+    if a == 0 - 1 {
+        if b == i64_min() { return 1 }
+        return 0
+    }
+    if b == 0 - 1 {
+        if a == i64_min() { return 1 }
+        return 0
+    }
+    if a > 0 {
+        if b > 0 {
+            if a > i64_max() / b { 1 } else { 0 }
+        } else {
+            if b < i64_min() / a { 1 } else { 0 }
+        }
+    } else {
+        if b > 0 {
+            if a < i64_min() / b { 1 } else { 0 }
+        } else {
+            if a < i64_max() / b { 1 } else { 0 }
+        }
+    }
+}
+
+// `a * b`, or an abort naming both. The checked multiply every growing operation
+// below is built on.
+fn imul(a: i64, b: i64) -> i64 {
+    if imul_would_overflow(a, b) == 1 {
+        fatal("integer overflow: " + str(a) + " * " + str(b))
+    }
+    a * b
+}
+
+// `base` to the power `exp`, by binary exponentiation: O(log exp) multiplies
+// rather than O(exp). Aborts on a negative exponent (not an integer) and on
+// overflow. The final squaring is skipped when it cannot be used, so
+// `ipow(2, 62)` succeeds instead of overflowing on a value it would discard.
+fn ipow(base: i64, exp: i64) -> i64 {
+    if exp < 0 {
+        fatal("ipow: negative exponent " + str(exp))
+    }
+    let mut r = 1
+    let mut b = base
+    let mut e = exp
+    while e > 0 {
+        if modp(e, 2) == 1 { r = imul(r, b) }
+        e = e / 2
+        if e > 0 { b = imul(b, b) }
+    }
+    r
+}
+
+// `n!`. Aborts on a negative input and on overflow, which starts at 21.
+fn factorial(n: i64) -> i64 {
+    if n < 0 {
+        fatal("factorial: negative input " + str(n))
+    }
+    let mut r = 1
+    let mut i = 2
+    while i <= n {
+        r = imul(r, i)
+        i = i + 1
+    }
+    r
+}
+
+// The greatest common divisor of |a| and |b|; gcd(0, 0) is 0.
+//
+// Aborts at `i64::MIN`, whose absolute value is not an i64 - the alternative is a
+// negative "absolute value" fed into a loop that assumes it is positive.
 fn gcd(a: i64, b: i64) -> i64 {
-    let mut x = absi(a)
-    let mut y = absi(b)
+    if a == i64_min() or b == i64_min() {
+        fatal("gcd: i64::MIN has no representable absolute value")
+    }
+    let mut x = abs(a)
+    let mut y = abs(b)
     while y != 0 {
         let t = y
         y = x - (x / y) * y
@@ -43,61 +248,51 @@ fn gcd(a: i64, b: i64) -> i64 {
     }
     x
 }
-fn lcm(a: i64, b: i64) -> i64 { if a == 0 { 0 } else { absi(a / gcd(a, b) * b) } }
-fn ipow(base: i64, exp: i64) -> i64 {
-    let mut r = 1
-    let mut e = exp
-    while e > 0 {
-        r = r * base
-        e = e - 1
-    }
-    r
+
+// The least common multiple. Aborts on overflow rather than wrapping.
+fn lcm(a: i64, b: i64) -> i64 {
+    if a == 0 or b == 0 { return 0 }
+    abs(imul(a / gcd(a, b), b))
 }
-fn factorial(n: i64) -> i64 {
-    let mut r = 1
-    let mut i = 2
-    while i <= n {
-        r = r * i
-        i = i + 1
-    }
-    r
-}
+
+// The integer square root: the largest `r` with `r * r <= n`.
+//
+// Newton's method from a starting guess of ceil(n/2), written `n/2 + modp(n,2)`
+// rather than `(n+1)/2` - which overflowed at `i64::MAX` and made `isqrt` answer
+// -4611686018427387904, a negative square root. Aborts on a negative input.
 fn isqrt(n: i64) -> i64 {
+    if n < 0 {
+        fatal("isqrt: negative input " + str(n))
+    }
     if n < 2 { return n }
     let mut x = n
-    let mut y = (x + 1) / 2
+    let mut y = n / 2 + modp(n, 2)
     while y < x {
         x = y
         y = (x + n / x) / 2
     }
     x
 }
-// Wrap `x` into the half-open range [lo, hi).
-fn wrapi(x: i64, lo: i64, hi: i64) -> i64 {
-    let span = hi - lo
-    if span <= 0 { return lo }
-    let mut v = (x - lo) - ((x - lo) / span) * span
-    if v < 0 { v = v + span }
-    v + lo
-}
 
-// More float math.
-fn mixf(a: f64, b: f64, t: f64) -> f64 { lerp(a, b, t) }
-fn saturate(x: f64) -> f64 { clampf(x, 0.0, 1.0) }
-fn stepf(edge: f64, x: f64) -> f64 { if x < edge { 0.0 } else { 1.0 } }
-fn dist2(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
-    let dx = x1 - x0
-    let dy = y1 - y0
-    sqrt(dx * dx + dy * dy)
-}
+// ============================================================================
+// Strings
+// ============================================================================
 
-// String helpers (strings are first-class values).
+// `s` repeated `n` times; `n <= 0` is the empty string.
+//
+// By DOUBLING, not by appending: `r = r + s` in a loop builds n intermediate
+// strings totalling O(n^2) bytes, and Aurora's strings are interned for the
+// life of the program, so every one of them is kept. n=4000 measured 6.9 ms -
+// 22x the n=1000 cost for 4x the work. This builds O(log n) of them.
 fn str_repeat(s: str, n: i64) -> str {
+    if n <= 0 { return "" }
     let mut r = ""
-    let mut i = 0
-    while i < n {
-        r = r + s
-        i = i + 1
+    let mut acc = s
+    let mut k = n
+    while k > 0 {
+        if modp(k, 2) == 1 { r = r + acc }
+        k = k / 2
+        if k > 0 { acc = acc + acc }
     }
     r
 }
@@ -105,11 +300,15 @@ fn yes_no(b: i64) -> str { if b != 0 { "yes" } else { "no" } }
 fn labeled(label: str, n: i64) -> str { label + str(n) }
 fn join2(a: str, b: str, sep: str) -> str { a + sep + b }
 
-// Input key codes. ASKED for, never written down: a literal here is a copy of
-// the engine's table that nothing keeps in step with it, and every copy of that
-// table written so far has had a wrong row in it. `input_code` answers from
-// `code_to_key` itself, so these cannot drift, and any key not named here is
-// `input_code("KeyJ")` rather than a number guessed from a range.
+// ============================================================================
+// Input key codes
+// ============================================================================
+//
+// ASKED for, never written down: a literal here is a copy of the engine's table
+// that nothing keeps in step with it, and every copy of that table written so far
+// has had a wrong row in it. `input_code` answers from `code_to_key` itself, so
+// these cannot drift, and any key not named here is `input_code("KeyJ")` rather
+// than a number guessed from a range.
 fn key_left() -> i64 { input_code("ArrowLeft") }
 fn key_right() -> i64 { input_code("ArrowRight") }
 fn key_up() -> i64 { input_code("ArrowUp") }
@@ -120,7 +319,39 @@ fn key_a() -> i64 { input_code("KeyA") }
 fn key_s() -> i64 { input_code("KeyS") }
 fn key_d() -> i64 { input_code("KeyD") }
 
-// 2D vector math (the workhorse of game code).
+// ============================================================================
+// Lengths and distances — ONE formula
+// ============================================================================
+//
+// There were five spellings of the 2D length in this file, all agreeing by luck,
+// and `dist2` and `dist2d` were the same four-scalar function under two names.
+// `len2d_sq` is the one that computes; everything else is a rename of it.
+//
+// 2D game code calls these (x, y); 3D ground-plane code calls them (x, z). It is
+// the same arithmetic, which is why there is one of it.
+fn len2d_sq(dx: f64, dz: f64) -> f64 { dx * dx + dz * dz }
+fn len2d(dx: f64, dz: f64) -> f64 { sqrt(len2d_sq(dx, dz)) }
+fn dist2d_sq(ax: f64, az: f64, bx: f64, bz: f64) -> f64 { len2d_sq(ax - bx, az - bz) }
+fn dist2d(ax: f64, az: f64, bx: f64, bz: f64) -> f64 { len2d(ax - bx, az - bz) }
+// The 2D distance under its other name, kept because game code calls it.
+fn dist2(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 { dist2d(x0, y0, x1, y1) }
+
+// The same in three dimensions. Squared first, for comparing distances in a loop
+// over every creature without the square root - and named, so the optimisation
+// cannot be mistaken for a bug by the next reader.
+fn len3d_sq(dx: f64, dy: f64, dz: f64) -> f64 { dx * dx + dy * dy + dz * dz }
+fn len3d(dx: f64, dy: f64, dz: f64) -> f64 { sqrt(len3d_sq(dx, dy, dz)) }
+fn dist3d_sq(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    len3d_sq(ax - bx, ay - by, az - bz)
+}
+fn dist3d(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    len3d(ax - bx, ay - by, az - bz)
+}
+
+// ============================================================================
+// Vectors
+// ============================================================================
+
 struct Vec2 { x: f64, y: f64 }
 fn vec2(x: f64, y: f64) -> Vec2 { Vec2 { x: x, y: y } }
 impl Vec2 {
@@ -128,23 +359,86 @@ impl Vec2 {
     fn sub(self, o: Vec2) -> Vec2 { Vec2 { x: self.x - o.x, y: self.y - o.y } }
     fn scale(self, s: f64) -> Vec2 { Vec2 { x: self.x * s, y: self.y * s } }
     fn dot(self, o: Vec2) -> f64 { self.x * o.x + self.y * o.y }
-    fn length(self) -> f64 { sqrt(self.x * self.x + self.y * self.y) }
-    fn dist(self, o: Vec2) -> f64 { dist2(self.x, self.y, o.x, o.y) }
+    fn length(self) -> f64 { len2d(self.x, self.y) }
+    fn dist(self, o: Vec2) -> f64 { dist2d(self.x, self.y, o.x, o.y) }
 }
 
-// A bounded growable integer list (fixed capacity 32) — a real collection built
-// from a fixed array + length, with mutation through `self`.
-struct IntList { data: [i64; 32], len: i64 }
-fn intlist() -> IntList { IntList { data: [0; 32], len: 0 } }
-impl IntList {
-    fn push(self, x: i64) {
+struct Vec3 { x: f64, y: f64, z: f64 }
+fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+impl Vec3 {
+    fn add(self, o: Vec3) -> Vec3 { Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z } }
+    fn sub(self, o: Vec3) -> Vec3 { Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z } }
+    fn scale(self, s: f64) -> Vec3 { Vec3 { x: self.x * s, y: self.y * s, z: self.z * s } }
+    fn dot(self, o: Vec3) -> f64 { self.x * o.x + self.y * o.y + self.z * o.z }
+    fn cross(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.y * o.z - self.z * o.y, y: self.z * o.x - self.x * o.z, z: self.x * o.y - self.y * o.x }
+    }
+    fn length(self) -> f64 { len3d(self.x, self.y, self.z) }
+    fn normalize(self) -> Vec3 {
+        let l = self.length()
+        if l > 0.0 { self.scale(1.0 / l) } else { self }
+    }
+}
+
+// ============================================================================
+// A bounded list — ONE implementation for every element type
+// ============================================================================
+//
+// `List<T>` monomorphizes per element type, so `intlist()` and `f64list()` are the
+// same code. There were three copies of it (`IntList`, `F64List`, `List<T>`), each
+// with the same off-by-a-whole-capacity bug: `get(i)` bounds-checked `i` against
+// the ARRAY, never against `len`, so `get(1)` on a one-element list answered 0 -
+// a value every caller treats as data.
+//
+// The reductions take the identity as an argument (`sum(0)`, `maxv(0)`) because
+// Aurora has no traits, so nothing can name "the zero of T". That is one argument
+// against one implementation per element type, and it is the better trade.
+const LIST_CAPACITY: i64 = 32
+
+struct List<T> { data: [T; LIST_CAPACITY], len: i64 }
+fn intlist() -> List<i64> { List { data: [0; LIST_CAPACITY], len: 0 } }
+fn f64list() -> List<f64> { List { data: [0.0; LIST_CAPACITY], len: 0 } }
+impl<T> List<T> {
+    // How many elements it can ever hold. Ask before pushing, rather than finding
+    // out by aborting.
+    fn capacity(self) -> i64 { LIST_CAPACITY }
+    fn size(self) -> i64 { self.len }
+    fn full(self) -> i64 { if self.len >= LIST_CAPACITY { 1 } else { 0 } }
+    // 1 if `i` names an element that is actually there.
+    fn in_bounds(self, i: i64) -> i64 { if i >= 0 and i < self.len { 1 } else { 0 } }
+    fn clear(self) { self.len = 0 }
+
+    fn push(self, x: T) {
+        if self.len >= LIST_CAPACITY {
+            fatal("List::push: full at capacity " + str(LIST_CAPACITY))
+        }
         self.data[self.len] = x
         self.len = self.len + 1
     }
-    fn get(self, i: i64) -> i64 { self.data[i] }
-    fn size(self) -> i64 { self.len }
-    fn sum(self) -> i64 {
-        let mut s = 0
+    fn get(self, i: i64) -> T {
+        if i < 0 or i >= self.len {
+            fatal("List::get index " + str(i) + " out of bounds (length " + str(self.len) + ")")
+        }
+        self.data[i]
+    }
+    fn set(self, i: i64, x: T) {
+        if i < 0 or i >= self.len {
+            fatal("List::set index " + str(i) + " out of bounds (length " + str(self.len) + ")")
+        }
+        self.data[i] = x
+    }
+    fn pop(self) -> T {
+        if self.len <= 0 {
+            fatal("List::pop on an empty list")
+        }
+        self.len = self.len - 1
+        self.data[self.len]
+    }
+
+    // Reductions. `zero`/`empty` is what an EMPTY list answers, and the identity
+    // the fold starts from - the caller names it because the language cannot.
+    fn sum(self, zero: T) -> T {
+        let mut s = zero
         let mut i = 0
         while i < self.len {
             s = s + self.data[i]
@@ -152,119 +446,65 @@ impl IntList {
         }
         s
     }
-    fn maxv(self) -> i64 {
+    fn maxv(self, empty: T) -> T {
+        if self.len == 0 { return empty }
         let mut m = self.data[0]
         let mut i = 1
         while i < self.len {
-            m = maxi(m, self.data[i])
+            if self.data[i] > m { m = self.data[i] }
             i = i + 1
         }
         m
     }
-}
-
-// A bounded growable GENERIC list (fixed capacity 32) — works for any element
-// type via monomorphization. Construct with `List { data: [0; 32], len: 0 }`
-// (or `[0.0; 32]` for floats).
-struct List<T> { data: [T; 32], len: i64 }
-impl<T> List<T> {
-    fn push(self, x: T) {
-        self.data[self.len] = x
-        self.len = self.len + 1
-    }
-    fn get(self, i: i64) -> T { self.data[i] }
-    fn size(self) -> i64 { self.len }
-}
-
-// A bounded growable float list — for positions, weights, timings, etc.
-struct F64List { data: [f64; 32], len: i64 }
-fn f64list() -> F64List { F64List { data: [0.0; 32], len: 0 } }
-impl F64List {
-    fn push(self, x: f64) {
-        self.data[self.len] = x
-        self.len = self.len + 1
-    }
-    fn get(self, i: i64) -> f64 { self.data[i] }
-    fn size(self) -> i64 { self.len }
-    fn sum(self) -> f64 {
-        let mut s = 0.0
-        let mut i = 0
+    fn minv(self, empty: T) -> T {
+        if self.len == 0 { return empty }
+        let mut m = self.data[0]
+        let mut i = 1
         while i < self.len {
-            s = s + self.data[i]
+            if self.data[i] < m { m = self.data[i] }
             i = i + 1
         }
-        s
+        m
     }
-    fn mean(self) -> f64 { if self.len == 0 { 0.0 } else { self.sum() / (self.len as f64) } }
+    fn mean(self, zero: T) -> f64 {
+        if self.len == 0 { return 0.0 }
+        (self.sum(zero) as f64) / (self.len as f64)
+    }
 }
 
-// --- more scalar helpers ----------------------------------------------------
-fn clamp01(x: f64) -> f64 { clampf(x, 0.0, 1.0) }
-fn wrapf(x: f64, lo: f64, hi: f64) -> f64 {
-    let r = hi - lo
-    if r <= 0.0 { lo } else { lo + fmodp(x - lo, r) }
-}
-// Positive INTEGER remainder -  for whole numbers.
-//
-// Aurora's `%` on a negative left operand is not something to rely on, and a
-// caller handing in a negative counter is a bug that should not become a
-// negative index. This folds it positive first.
-//
-// Here rather than in a game, because two modules of poly-souls had written it -
-// its animation controller keying a pose, and its rules cycling a resident's
-// gestures - and neither could import the other: the animator may not be a
-// dependency of the simulation. A shared arithmetic helper with no home is how
-// one implementation becomes two that agree by luck.
-fn modp(v: i64, m: i64) -> i64 {
-    if m <= 0 {
-        return 0
-    }
-    let mut x = v
-    if x < 0 {
-        x = 0 - x
-    }
-    x - m * (x / m)
-}
-
-// Positive floating remainder (Aurora `%` is integer-only).
-fn fmodp(a: f64, m: f64) -> f64 {
-    let k = (a / m) as i64
-    let r = a - (k as f64) * m
-    if r < 0.0 { r + m } else { r }
-}
-// Move `cur` toward `target` by at most `step`.
-fn approach(cur: f64, target: f64, step: f64) -> f64 {
-    if cur < target { minf(cur + step, target) } else { maxf(cur - step, target) }
-}
-fn minf(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
-fn maxf(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
-
-// --- angles -----------------------------------------------------------------
+// ============================================================================
+// Angles
+// ============================================================================
 //
 // A game writes these out. One counted thirteen copies of pi and two hand-rolled
 // shortest-way-round loops before this existed - one in a check and one in the
-// camera, agreeing by luck, which is how every duplicate starts.
+// camera, agreeing by luck, which is how every duplicate starts. So there is one
+// pi, and everything else is derived from it: `tau` was a second literal and
+// `deg2rad`/`rad2deg` carried hand-typed conversion constants, in the file whose
+// own reason for existing is that somebody counted the copies.
 fn pi() -> f64 { 3.141592653589793 }
-fn tau() -> f64 { 6.283185307179586 }
+fn tau() -> f64 { 2.0 * pi() }
+fn deg2rad(d: f64) -> f64 { d * (pi() / 180.0) }
+fn rad2deg(r: f64) -> f64 { r * (180.0 / pi()) }
 
 // The shortest way from `from` to `to`, in (-pi, pi].
 //
 // Subtracting two angles gives an answer that can be most of a full turn the
-// wrong way round, and every consumer that forgets to fold it reads a small
-// turn as an enormous one. Turning right through north is the case that bites.
-fn angle_delta(from: f64, to: f64) -> f64 {
-    let mut d = to - from
-    while d > pi() { d = d - tau() }
-    while d <= 0.0 - pi() { d = d + tau() }
-    d
-}
-
-// `approach`, for angles: move `cur` toward `target` by at most `step`, the
-// short way round.
+// wrong way round, and every consumer that forgets to fold it reads a small turn
+// as an enormous one. Turning right through north is the case that bites.
 //
-// The linear one is wrong for a heading in exactly the way that matters - it
-// walks the long way round whenever the pair straddles pi, so a camera easing
-// onto a target behind the player sweeps the whole room to get there.
+// O(1), on the one float remainder. This folded by SUBTRACTING tau in a loop, and
+// past 2^55 `d - tau()` is a no-op in f64, so the loop never exited - a hang, in
+// the camera's heading helper. At 1e9 it still terminated, at 317 ms: twenty
+// frames of budget inside one call.
+fn angle_delta(from: f64, to: f64) -> f64 { pi() - fmodp(pi() - (to - from), tau()) }
+
+// `approach`, for angles: move `cur` toward `target` by at most `step`, the short
+// way round.
+//
+// The linear one is wrong for a heading in exactly the way that matters - it walks
+// the long way round whenever the pair straddles pi, so a camera easing onto a
+// target behind the player sweeps the whole room to get there.
 fn approach_angle(cur: f64, target: f64, step: f64) -> f64 {
     let d = angle_delta(cur, target)
     if abs(d) <= step { return target }
@@ -272,7 +512,9 @@ fn approach_angle(cur: f64, target: f64, step: f64) -> f64 {
     cur - step
 }
 
-// --- easing curves (t in 0..1) ----------------------------------------------
+// ============================================================================
+// Easing curves (t in 0..1)
+// ============================================================================
 fn ease_in_quad(t: f64) -> f64 { t * t }
 fn ease_out_quad(t: f64) -> f64 { t * (2.0 - t) }
 fn ease_in_out_quad(t: f64) -> f64 {
@@ -290,7 +532,9 @@ fn ease_in_out_cubic(t: f64) -> f64 {
     }
 }
 
-// --- packed RGB color (0xRRGGBB), matching the framebuffer's `fb_get` ---------
+// ============================================================================
+// Packed RGB colour (0xRRGGBB), matching the framebuffer's `fb_get`
+// ============================================================================
 fn rgb(r: i64, g: i64, b: i64) -> i64 { bor(bor(shl(band(r, 255), 16), shl(band(g, 255), 8)), band(b, 255)) }
 fn red(c: i64) -> i64 { band(shr(c, 16), 255) }
 fn green(c: i64) -> i64 { band(shr(c, 8), 255) }
@@ -302,29 +546,18 @@ fn color_lerp(a: i64, b: i64, t: f64) -> i64 {
     rgb(r, g, bl)
 }
 
-// --- 3D vector --------------------------------------------------------------
-struct Vec3 { x: f64, y: f64, z: f64 }
-fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x: x, y: y, z: z } }
-impl Vec3 {
-    fn add(self, o: Vec3) -> Vec3 { Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z } }
-    fn sub(self, o: Vec3) -> Vec3 { Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z } }
-    fn scale(self, s: f64) -> Vec3 { Vec3 { x: self.x * s, y: self.y * s, z: self.z * s } }
-    fn dot(self, o: Vec3) -> f64 { self.x * o.x + self.y * o.y + self.z * o.z }
-    fn cross(self, o: Vec3) -> Vec3 {
-        Vec3 { x: self.y * o.z - self.z * o.y, y: self.z * o.x - self.x * o.z, z: self.x * o.y - self.y * o.x }
-    }
-    fn length(self) -> f64 { sqrt(self.dot(self)) }
-    fn normalize(self) -> Vec3 {
-        let l = self.length()
-        if l > 0.0 { self.scale(1.0 / l) } else { self }
-    }
-}
-
-// --- collision primitives ---------------------------------------------------
+// ============================================================================
+// Collision primitives
+// ============================================================================
+//
+// `Rect::contains` is the ONE rectangle hit test. `Button::hovered` and the
+// immediate-mode widgets call it; there used to be three copies, one of them
+// spelled out inline inside `ui_button`.
 struct Rect { x: f64, y: f64, w: f64, h: f64 }
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x: x, y: y, w: w, h: h } }
 impl Rect {
-    // 1 if the point is inside, else 0.
+    // 1 if the point is inside, else 0. Half-open on the far edge, so tiling
+    // rectangles do not both claim the seam.
     fn contains(self, px: f64, py: f64) -> i64 {
         if px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h { 1 } else { 0 }
     }
@@ -337,34 +570,68 @@ impl Rect {
         }
     }
 }
+
 // Circle-vs-circle overlap (1/0), using squared distance (no sqrt).
+//
+// A negative radius ABORTS. `rs * rs` squares the sign away, so `circles_hit`
+// answered 1 for a radius of -100 against everything within 100 units - a hit test
+// that fires on a disabled hitbox, from source that reads as if it disables it.
 fn circles_hit(ax: f64, ay: f64, ar: f64, bx: f64, by: f64, br: f64) -> i64 {
-    let dx = ax - bx
-    let dy = ay - by
+    if ar < 0.0 or br < 0.0 {
+        fatal("circles_hit: negative radius (" + str(ar) + ", " + str(br) + ")")
+    }
     let rs = ar + br
-    if dx * dx + dy * dy <= rs * rs { 1 } else { 0 }
+    if len2d_sq(ax - bx, ay - by) <= rs * rs { 1 } else { 0 }
 }
-// Point inside circle (1/0).
+// Point inside circle (1/0). A negative radius aborts, for the same reason.
 fn point_in_circle(px: f64, py: f64, cx: f64, cy: f64, r: f64) -> i64 {
-    let dx = px - cx
-    let dy = py - cy
-    if dx * dx + dy * dy <= r * r { 1 } else { 0 }
+    if r < 0.0 {
+        fatal("point_in_circle: negative radius " + str(r))
+    }
+    if len2d_sq(px - cx, py - cy) <= r * r { 1 } else { 0 }
 }
 
-// --- sprite-sheet addressing ------------------------------------------------
-// Source pixel offset of frame `index` in a grid sheet of `cols` columns.
+// ============================================================================
+// Sprite-sheet addressing
+// ============================================================================
 struct SpriteSheet { cols: i64, tile_w: i64, tile_h: i64 }
-fn sheet(cols: i64, tile_w: i64, tile_h: i64) -> SpriteSheet { SpriteSheet { cols: cols, tile_w: tile_w, tile_h: tile_h } }
-impl SpriteSheet {
-    fn src_x(self, index: i64) -> i64 { (index % self.cols) * self.tile_w }
-    fn src_y(self, index: i64) -> i64 { (index / self.cols) * self.tile_h }
+// A grid sheet of `cols` columns of `tile_w` by `tile_h` pixels. Refuses a sheet
+// it cannot address, rather than dividing by zero at the first `src_x`.
+fn sheet(cols: i64, tile_w: i64, tile_h: i64) -> SpriteSheet {
+    if cols <= 0 {
+        fatal("sheet: cols must be positive, got " + str(cols))
+    }
+    if tile_w <= 0 or tile_h <= 0 {
+        fatal("sheet: tile size must be positive, got " + str(tile_w) + "x" + str(tile_h))
+    }
+    SpriteSheet { cols: cols, tile_w: tile_w, tile_h: tile_h }
 }
-// Current frame of a looping animation given elapsed milliseconds.
+impl SpriteSheet {
+    // Source pixel offset of frame `index`. A negative index aborts: `%` on it
+    // answered a NEGATIVE pixel offset (`src_x(-1)` was -16), which reads as a
+    // source rectangle off the left of the image and draws nothing.
+    fn src_x(self, index: i64) -> i64 {
+        if index < 0 {
+            fatal("SpriteSheet::src_x: negative frame index " + str(index))
+        }
+        modp(index, self.cols) * self.tile_w
+    }
+    fn src_y(self, index: i64) -> i64 {
+        if index < 0 {
+            fatal("SpriteSheet::src_y: negative frame index " + str(index))
+        }
+        (index / self.cols) * self.tile_h
+    }
+}
+// Current frame of a looping animation given elapsed milliseconds. Negative
+// elapsed time wraps rather than answering a negative frame.
 fn anim_frame(elapsed_ms: i64, frame_ms: i64, frames: i64) -> i64 {
-    if frame_ms <= 0 or frames <= 0 { 0 } else { (elapsed_ms / frame_ms) % frames }
+    if frame_ms <= 0 or frames <= 0 { 0 } else { modp(elapsed_ms / frame_ms, frames) }
 }
 
-// --- particles --------------------------------------------------------------
+// ============================================================================
+// Particles
+// ============================================================================
 struct Particle { x: f64, y: f64, vx: f64, vy: f64, life: f64 }
 fn particle(x: f64, y: f64, vx: f64, vy: f64, life: f64) -> Particle {
     Particle { x: x, y: y, vx: vx, vy: vy, life: life }
@@ -380,130 +647,21 @@ impl Particle {
     fn alive(self) -> i64 { if self.life > 0.0 { 1 } else { 0 } }
 }
 
-// --- simple 2D physics helpers ----------------------------------------------
+// ============================================================================
+// Simple 2D physics helpers
+// ============================================================================
 // Semi-implicit Euler step of a 1D velocity under acceleration.
 fn integrate_vel(v: f64, accel: f64, dt: f64) -> f64 { v + accel * dt }
 // Overlap depth of two 1D segments [a, a+aw] and [b, b+bw] (0 if disjoint).
 fn overlap_1d(a: f64, aw: f64, b: f64, bw: f64) -> f64 {
-    let lo = maxf(a, b)
-    let hi = minf(a + aw, b + bw)
+    let lo = max(a, b)
+    let hi = min(a + aw, b + bw)
     if hi > lo { hi - lo } else { 0.0 }
 }
 
-// --- immediate-mode UI: a button hit-test -----------------------------------
-struct Button { r: Rect }
-fn button(x: f64, y: f64, w: f64, h: f64) -> Button { Button { r: rect(x, y, w, h) } }
-impl Button {
-    fn hovered(self, mx: f64, my: f64) -> i64 { self.r.contains(mx, my) }
-    // 1 when the mouse is down *and* over the button.
-    fn clicked(self, mx: f64, my: f64, mouse_down: i64) -> i64 {
-        if mouse_down == 1 and self.r.contains(mx, my) == 1 { 1 } else { 0 }
-    }
-}
-
-// --- grid / pathfinding helpers ---------------------------------------------
-// Manhattan distance — the standard 4-connected grid heuristic for A*/greedy.
-fn manhattan(ax: i64, ay: i64, bx: i64, by: i64) -> i64 { absi(ax - bx) + absi(ay - by) }
-// Chebyshev distance — the 8-connected grid heuristic.
-fn chebyshev(ax: i64, ay: i64, bx: i64, by: i64) -> i64 { maxi(absi(ax - bx), absi(ay - by)) }
-// One greedy 4-connected step from (x,y) toward (tx,ty): returns packed
-// direction dx*3 + dy in {-1,0,1}, prioritising the larger axis gap.
-fn step_toward(x: i64, y: i64, tx: i64, ty: i64) -> i64 {
-    let dx = signi(tx - x)
-    let dy = signi(ty - y)
-    if absi(tx - x) >= absi(ty - y) { dx * 3 + 0 } else { 0 * 3 + dy }
-}
-
-// --- grid pathfinding: 4-connected breadth-first search ---------------------
-// A grid up to 32x32 (1024 cells). `cells`: 0 = walkable, non-zero = blocked.
-// `compute_field(gx, gy)` fills a shortest-path distance field from the goal;
-// `next_to(sx, sy)` then returns the index of the neighbouring cell one step
-// closer to that goal (or -1 if unreachable) — follow it repeatedly for the
-// full shortest path.
-struct Grid { cells: [i64; 1024], dist: [i64; 1024], queue: [i64; 1024], w: i64, h: i64 }
-fn grid(w: i64, h: i64) -> Grid {
-    Grid { cells: [0; 1024], dist: [0; 1024], queue: [0; 1024], w: w, h: h }
-}
-impl Grid {
-    fn set_wall(self, x: i64, y: i64, blocked: i64) { self.cells[y * self.w + x] = blocked }
-    fn is_wall(self, x: i64, y: i64) -> i64 { self.cells[y * self.w + x] }
-
-    // BFS from the goal; fills `dist` (steps to goal; -1 = unreachable).
-    fn compute_field(self, gx: i64, gy: i64) {
-        let n = self.w * self.h
-        let mut i = 0
-        while i < n {
-            self.dist[i] = 0 - 1
-            i = i + 1
-        }
-        let mut head = 0
-        let mut tail = 0
-        let g = gy * self.w + gx
-        self.dist[g] = 0
-        self.queue[tail] = g
-        tail = tail + 1
-        while head < tail {
-            let cur = self.queue[head]
-            head = head + 1
-            let cx = cur % self.w
-            let cy = cur / self.w
-            let d = self.dist[cur]
-            // four neighbours
-            let mut k = 0
-            while k < 4 {
-                let mut nx = cx
-                let mut ny = cy
-                if k == 0 { nx = cx + 1 }
-                if k == 1 { nx = cx - 1 }
-                if k == 2 { ny = cy + 1 }
-                if k == 3 { ny = cy - 1 }
-                if nx >= 0 and ny >= 0 and nx < self.w and ny < self.h {
-                    let ni = ny * self.w + nx
-                    if self.cells[ni] == 0 and self.dist[ni] < 0 {
-                        self.dist[ni] = d + 1
-                        self.queue[tail] = ni
-                        tail = tail + 1
-                    }
-                }
-                k = k + 1
-            }
-        }
-    }
-
-    // After `compute_field`, the neighbour of (sx,sy) closest to the goal.
-    // Returns its cell index, or -1 if (sx,sy) can't reach the goal.
-    fn next_to(self, sx: i64, sy: i64) -> i64 {
-        let here = self.dist[sy * self.w + sx]
-        if here < 0 { 0 - 1 } else {
-            let mut best = 0 - 1
-            let mut bestd = here
-            let mut k = 0
-            while k < 4 {
-                let mut nx = sx
-                let mut ny = sy
-                if k == 0 { nx = sx + 1 }
-                if k == 1 { nx = sx - 1 }
-                if k == 2 { ny = sy + 1 }
-                if k == 3 { ny = sy - 1 }
-                if nx >= 0 and ny >= 0 and nx < self.w and ny < self.h {
-                    let ni = ny * self.w + nx
-                    let nd = self.dist[ni]
-                    if nd >= 0 and nd < bestd {
-                        bestd = nd
-                        best = ni
-                    }
-                }
-                k = k + 1
-            }
-            best
-        }
-    }
-}
-
-// --- 2D AABB physics body ---------------------------------------------------
-// Velocity integration under gravity + discrete collision resolution against
-// static rectangles (minimum-translation push-out, zeroing the resolved axis) —
-// enough for platformer/top-down movement.
+// A 2D AABB body: velocity integration under gravity plus discrete collision
+// resolution against static rectangles (minimum-translation push-out, zeroing the
+// resolved axis) - enough for platformer/top-down movement.
 struct Body { x: f64, y: f64, w: f64, h: f64, vx: f64, vy: f64 }
 fn body(x: f64, y: f64, w: f64, h: f64) -> Body { Body { x: x, y: y, w: w, h: h, vx: 0.0, vy: 0.0 } }
 impl Body {
@@ -531,9 +689,157 @@ impl Body {
     }
 }
 
-// --- immediate-mode UI widgets ----------------------------------------------
-// Draw themselves into the framebuffer each frame and report interaction using
-// the live mouse builtins. `draw_text` is a no-op until a font is loaded, so
+// ============================================================================
+// Grid distances and pathfinding
+// ============================================================================
+// Manhattan distance — the standard 4-connected grid heuristic for A*/greedy.
+fn manhattan(ax: i64, ay: i64, bx: i64, by: i64) -> i64 { abs(ax - bx) + abs(ay - by) }
+// Chebyshev distance — the 8-connected grid heuristic.
+fn chebyshev(ax: i64, ay: i64, bx: i64, by: i64) -> i64 { max(abs(ax - bx), abs(ay - by)) }
+// One greedy 4-connected step from (x,y) toward (tx,ty): returns packed
+// direction dx*3 + dy in {-1,0,1}, prioritising the larger axis gap.
+fn step_toward(x: i64, y: i64, tx: i64, ty: i64) -> i64 {
+    let dx = signi(tx - x)
+    let dy = signi(ty - y)
+    if abs(tx - x) >= abs(ty - y) { dx * 3 + 0 } else { 0 * 3 + dy }
+}
+
+// A grid of up to GRID_CAPACITY cells. `cells`: 0 = walkable, non-zero = blocked.
+// `compute_field(gx, gy)` fills a shortest-path distance field from the goal;
+// `next_to(sx, sy)` then returns the index of the neighbouring cell one step
+// closer to that goal (or -1 if unreachable) — follow it repeatedly for the full
+// shortest path.
+//
+// Every coordinate is checked against `w` and `h`, not against the backing array.
+// `set_wall(20, 0, 1)` on an 8x8 grid used to write cell (4, 2): an off-grid
+// coordinate aliased onto a LIVE cell and corrupted the path field, silently.
+// And `grid(40, 40)` was accepted and then aborted on the first `set_wall` past
+// the 1024th cell, a thousand calls from the mistake.
+const GRID_CAPACITY: i64 = 1024
+
+struct Grid { cells: [i64; GRID_CAPACITY], dist: [i64; GRID_CAPACITY], queue: [i64; GRID_CAPACITY], w: i64, h: i64 }
+fn grid(w: i64, h: i64) -> Grid {
+    if w <= 0 or h <= 0 {
+        fatal("grid: dimensions must be positive, got " + str(w) + "x" + str(h))
+    }
+    // Checked one axis at a time first, so `w * h` cannot itself overflow.
+    if w > GRID_CAPACITY or h > GRID_CAPACITY or w * h > GRID_CAPACITY {
+        fatal("grid: " + str(w) + "x" + str(h) + " needs " + str(w) + "*" + str(h)
+              + " cells, capacity is " + str(GRID_CAPACITY))
+    }
+    Grid { cells: [0; GRID_CAPACITY], dist: [0; GRID_CAPACITY], queue: [0; GRID_CAPACITY], w: w, h: h }
+}
+impl Grid {
+    fn capacity(self) -> i64 { GRID_CAPACITY }
+    fn width(self) -> i64 { self.w }
+    fn height(self) -> i64 { self.h }
+    // 1 if (x, y) is a cell of THIS grid. Ask before writing, rather than
+    // finding out by aborting.
+    fn in_bounds(self, x: i64, y: i64) -> i64 {
+        if x >= 0 and y >= 0 and x < self.w and y < self.h { 1 } else { 0 }
+    }
+
+    fn set_wall(self, x: i64, y: i64, blocked: i64) {
+        if self.in_bounds(x, y) == 0 {
+            fatal("Grid::set_wall (" + str(x) + ", " + str(y) + ") outside "
+                  + str(self.w) + "x" + str(self.h))
+        }
+        self.cells[y * self.w + x] = blocked
+    }
+    fn is_wall(self, x: i64, y: i64) -> i64 {
+        if self.in_bounds(x, y) == 0 {
+            fatal("Grid::is_wall (" + str(x) + ", " + str(y) + ") outside "
+                  + str(self.w) + "x" + str(self.h))
+        }
+        self.cells[y * self.w + x]
+    }
+
+    // BFS from the goal; fills `dist` (steps to goal; -1 = unreachable).
+    fn compute_field(self, gx: i64, gy: i64) {
+        if self.in_bounds(gx, gy) == 0 {
+            fatal("Grid::compute_field goal (" + str(gx) + ", " + str(gy) + ") outside "
+                  + str(self.w) + "x" + str(self.h))
+        }
+        let n = self.w * self.h
+        let mut i = 0
+        while i < n {
+            self.dist[i] = 0 - 1
+            i = i + 1
+        }
+        let mut head = 0
+        let mut tail = 0
+        let g = gy * self.w + gx
+        self.dist[g] = 0
+        self.queue[tail] = g
+        tail = tail + 1
+        while head < tail {
+            let cur = self.queue[head]
+            head = head + 1
+            let cx = modp(cur, self.w)
+            let cy = cur / self.w
+            let d = self.dist[cur]
+            // four neighbours
+            let mut k = 0
+            while k < 4 {
+                let mut nx = cx
+                let mut ny = cy
+                if k == 0 { nx = cx + 1 }
+                if k == 1 { nx = cx - 1 }
+                if k == 2 { ny = cy + 1 }
+                if k == 3 { ny = cy - 1 }
+                if self.in_bounds(nx, ny) == 1 {
+                    let ni = ny * self.w + nx
+                    if self.cells[ni] == 0 and self.dist[ni] < 0 {
+                        self.dist[ni] = d + 1
+                        self.queue[tail] = ni
+                        tail = tail + 1
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+
+    // After `compute_field`, the neighbour of (sx,sy) closest to the goal.
+    // Returns its cell index, or -1 if (sx,sy) can't reach the goal.
+    fn next_to(self, sx: i64, sy: i64) -> i64 {
+        if self.in_bounds(sx, sy) == 0 {
+            fatal("Grid::next_to (" + str(sx) + ", " + str(sy) + ") outside "
+                  + str(self.w) + "x" + str(self.h))
+        }
+        let here = self.dist[sy * self.w + sx]
+        if here < 0 { 0 - 1 } else {
+            let mut best = 0 - 1
+            let mut bestd = here
+            let mut k = 0
+            while k < 4 {
+                let mut nx = sx
+                let mut ny = sy
+                if k == 0 { nx = sx + 1 }
+                if k == 1 { nx = sx - 1 }
+                if k == 2 { ny = sy + 1 }
+                if k == 3 { ny = sy - 1 }
+                if self.in_bounds(nx, ny) == 1 {
+                    let ni = ny * self.w + nx
+                    let nd = self.dist[ni]
+                    if nd >= 0 and nd < bestd {
+                        bestd = nd
+                        best = ni
+                    }
+                }
+                k = k + 1
+            }
+            best
+        }
+    }
+}
+
+// ============================================================================
+// Immediate-mode UI
+// ============================================================================
+//
+// These draw themselves into the framebuffer each frame and report interaction
+// using the live mouse builtins. `draw_text` is a no-op until a font is loaded, so
 // widgets still render as shapes without one.
 fn fill_rect(x: i64, y: i64, w: i64, h: i64, r: i64, g: i64, b: i64) {
     triangle(x, y, x + w, y, x, y + h, r, g, b)
@@ -542,76 +848,40 @@ fn fill_rect(x: i64, y: i64, w: i64, h: i64, r: i64, g: i64, b: i64) {
 // A rectangle you can see through. `a` is 0..255 coverage.
 //
 // The HUD's readable backing plate: dark enough that light text reads over a
-// bright scene, transparent enough that the scene is still there. `fill_rect`
-// is the opaque case and stays a pair of triangles; this one is a single
-// builtin because it runs every frame over thousands of pixels.
-// Distance between two points on the ground plane (x, z).
-//
-// A 3D game measures range, reach and separation on the floor constantly, and
-// `sqrt(dx*dx + dz*dz)` written inline is both noise and a place to get a sign
-// or an axis wrong. `Vec2::dist` exists but takes structs; this takes the four
-// scalars a position pair actually arrives as.
-// The length of a ground-plane offset.
-//
-// The other half of the same formula: code that needs the DIRECTION as well as
-// the distance keeps the deltas and wants their length, and code that only needs
-// the distance wants `dist2d`. Both are this one line, so there is one line.
-fn len2d(dx: f64, dz: f64) -> f64 {
-    sqrt(dx * dx + dz * dz)
-}
-
-fn dist2d(ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
-    len2d(ax - bx, az - bz)
-}
-
-// The same in three dimensions, which was missing and so got hand-rolled.
-//
-// `len2d` existed and `len3d` did not, so every caller that needed the third
-// axis wrote `sqrt(x*x + y*y + z*z)` out longhand - a camera's clearance ray, a
-// socket's offset, a grip check. Three copies of one formula, and the reason
-// they are copies is that the shelf they should have come off was one function
-// short.
-fn len3d(dx: f64, dy: f64, dz: f64) -> f64 {
-    sqrt(dx * dx + dy * dy + dz * dz)
-}
-
-fn dist3d(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
-    len3d(ax - bx, ay - by, az - bz)
-}
-
-// The same, squared. For comparing distances without the square root, which is
-// the right thing in a loop over every creature - and a named function so the
-// optimisation cannot be mistaken for a bug by the next reader.
-fn dist2d_sq(ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
-    let dx = ax - bx
-    let dz = az - bz
-    dx * dx + dz * dz
-}
-
+// bright scene, transparent enough that the scene is still there. `fill_rect` is
+// the opaque case and stays a pair of triangles; this one is a single builtin
+// because it runs every frame over thousands of pixels.
 fn fill_rect_a(x: i64, y: i64, w: i64, h: i64, r: i64, g: i64, b: i64, a: i64) {
     fill_rect_alpha(x, y, w, h, r, g, b, a)
 }
 fn ui_label(x: i64, y: i64, text: str, px: i64) { draw_text(x, y, text, px, rgb(230, 230, 235)) }
 // Returns 1 when the button is hovered and the mouse is down.
 fn ui_button(x: i64, y: i64, w: i64, h: i64, label: str) -> i64 {
-    let mx = mouse_x()
-    let my = mouse_y()
-    let over = if mx >= x and mx < x + w and my >= y and my < y + h { 1 } else { 0 }
+    let over = rect(x as f64, y as f64, w as f64, h as f64).contains(mouse_x() as f64, mouse_y() as f64)
     if over == 1 { fill_rect(x, y, w, h, 90, 90, 130) } else { fill_rect(x, y, w, h, 55, 55, 70) }
     draw_text(x + 6, y + 4, label, h - 8, rgb(235, 235, 245))
-    if over == 1 and mouse_down() == 1 { 1 } else { 0 }
+    if over == 1 and mouse_down() { 1 } else { 0 }
 }
 // Horizontal slider; returns the (possibly updated) value in 0..1.
 fn ui_slider(x: i64, y: i64, w: i64, value: f64) -> f64 {
     fill_rect(x, y + 6, w, 4, 80, 80, 95)
     let kx = x + (value * (w as f64)) as i64
     fill_rect(kx - 4, y, 8, 16, 200, 200, 215)
-    let mx = mouse_x()
-    let my = mouse_y()
-    if mouse_down() == 1 and mx >= x and mx < x + w and my >= y - 4 and my < y + 20 {
-        clamp01((mx - x) as f64 / (w as f64))
+    let over = rect(x as f64, (y - 4) as f64, w as f64, 24.0).contains(mouse_x() as f64, mouse_y() as f64)
+    if mouse_down() and over == 1 {
+        clamp((mouse_x() - x) as f64 / (w as f64), 0.0, 1.0)
     } else {
         value
+    }
+}
+
+struct Button { r: Rect }
+fn button(x: f64, y: f64, w: f64, h: f64) -> Button { Button { r: rect(x, y, w, h) } }
+impl Button {
+    fn hovered(self, mx: f64, my: f64) -> i64 { self.r.contains(mx, my) }
+    // 1 when the mouse is down *and* over the button.
+    fn clicked(self, mx: f64, my: f64, mouse_down: i64) -> i64 {
+        if mouse_down == 1 and self.r.contains(mx, my) == 1 { 1 } else { 0 }
     }
 }
 "#;
@@ -641,5 +911,50 @@ mod tests {
             .map(|d| &d.message)
             .collect();
         assert!(errs.is_empty(), "prelude check errors: {errs:?}");
+    }
+
+    /// No second implementation of a builtin the backend lowers INLINE.
+    ///
+    /// `min`/`max`/`abs`/`clamp` are polymorphic inline builtins over `i64` and
+    /// `f64`. The prelude hand-rolled seven of them out of `if a > b { a } else
+    /// { b }`, which measured 2.9x the marginal cost of the inline form over 20M
+    /// iterations - so the compatibility spellings must stay ONE-LINE FORWARDERS,
+    /// and nothing else in the file may re-derive the comparison either.
+    ///
+    /// Stated as "the prelude contains no `if a < b` shape", in a vocabulary the
+    /// prelude does not own, so it cannot pass by agreeing with itself.
+    #[test]
+    fn the_prelude_never_re_derives_an_inline_builtin() {
+        let hand_rolled = [
+            "if a > b { a } else { b }",
+            "if a < b { a } else { b }",
+            "if x < lo { lo }",
+            "if x > hi { hi }",
+            "if a < 0 { 0 - a }",
+            "maxi(lo, mini(hi, x))",
+        ];
+        let found: Vec<&str> = hand_rolled
+            .iter()
+            .copied()
+            .filter(|pat| super::PRELUDE.contains(pat))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "the prelude re-derives an inline builtin: {found:?}. \
+             min/max/abs/clamp are inline builtins over both i64 and f64 - forward to them."
+        );
+        // The control: the forwarders themselves must still be here, or this test
+        // would pass by the functions having been deleted.
+        for f in [
+            "fn mini(a: i64, b: i64) -> i64 { min(a, b) }",
+            "fn maxi(a: i64, b: i64) -> i64 { max(a, b) }",
+            "fn absi(a: i64) -> i64 { abs(a) }",
+            "fn clampi(x: i64, lo: i64, hi: i64) -> i64 { clamp(x, lo, hi) }",
+            "fn minf(a: f64, b: f64) -> f64 { min(a, b) }",
+            "fn maxf(a: f64, b: f64) -> f64 { max(a, b) }",
+            "fn clampf(x: f64, lo: f64, hi: f64) -> f64 { clamp(x, lo, hi) }",
+        ] {
+            assert!(super::PRELUDE.contains(f), "missing forwarder: {f}");
+        }
     }
 }

@@ -67,7 +67,7 @@ fn main() {
     println("RESULT json_kinds=" + str(kind_ok) + " (expect 1)")
     println("RESULT json_values=" + str(bool_int(name == "grunt" and hp == 40 and speed == 4.5)) + " (expect 1)")
     println("RESULT json_arrays=" + str(bool_int(n_tags == 3 and tag1 == "swarm" and t3 == 3)) + " (expect 1)")
-    println("RESULT json_probes=" + str(bool_int(has == 1 and missing == 0 and json_kind(missing) == 0 - 1)) + " (expect 1)")
+    println("RESULT json_probes=" + str(bool_int(has and missing == 0 and json_kind(missing) == 0 - 1)) + " (expect 1)")
 
     // Parse from a string too (not just a file).
     let inline = json_parse("{\"x\": 1.5, \"list\": [10, 20]}")

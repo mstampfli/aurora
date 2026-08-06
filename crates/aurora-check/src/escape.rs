@@ -38,7 +38,8 @@
 
 use std::collections::HashSet;
 
-use aurora_ast::{Block, Expr, ExprKind, ItemKind, Module, Stmt};
+use aurora_ast::visit::{walk_expr, Visitor};
+use aurora_ast::{forwarded_values, Block, Expr, ExprKind, ItemKind, Module, Stmt};
 use aurora_diag::Diagnostic;
 
 pub(crate) fn check_escapes(module: &Module, diags: &mut Vec<Diagnostic>) {
@@ -80,7 +81,7 @@ pub(crate) fn check_escapes(module: &Module, diags: &mut Vec<Diagnostic>) {
             diags,
         };
         w.collect_tainted(body);
-        w.block(body, true);
+        w.fn_body(body);
     }
 }
 
@@ -140,34 +141,40 @@ impl Walk<'_> {
             // The closure is the same closure and the frame it captures dies at
             // the same moment; only the syntax around it differed. A safety pass
             // that a wrapper can turn off is not a safety pass.
-            ExprKind::Paren(inner) => self.captures_of(inner),
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
-                b.tail.as_ref().and_then(|t| self.captures_of(t))
-            }
-            ExprKind::Arena { body, .. } => body.tail.as_ref().and_then(|t| self.captures_of(t)),
-            // Either arm can be the value that escapes, so either one reporting
-            // is enough to refuse the program.
-            ExprKind::If(ifx) => ifx
-                .then_branch
-                .tail
-                .as_ref()
-                .and_then(|t| self.captures_of(t))
-                .or_else(|| ifx.else_branch.as_ref().and_then(|e| self.captures_of(e))),
-            ExprKind::Match { arms, .. } => arms.iter().find_map(|a| self.captures_of(&a.body)),
-            _ => None,
+            //
+            // The list of forwarding forms is NOT written here: it is
+            // `aurora_ast::forwarded_values`, so that this matcher and every other
+            // one in the tree look through exactly the same set. A private copy is
+            // how `#perm (|| s)` and `match k { _ => net_sim(|| s) }` stayed
+            // accepted after the parenthesis case was "fixed".
+            _ => forwarded_values(e).find_map(|f| self.captures_of(f)),
         }
     }
 
     /// Locals bound directly to a capturing closure, so a `let` cannot launder
     /// one past this pass.
+    ///
+    /// Every `let` in the function, at any depth - the old version read only the
+    /// top-level statement list, so one extra pair of braces around
+    /// `let f = || s; net_sim(f)` hid it.
     fn collect_tainted(&mut self, block: &Block) {
-        for stmt in &block.stmts {
-            if let Stmt::Let(le) = stmt {
-                if let Some(init) = &le.init {
-                    if self.captures_of(init).is_some() {
-                        for n in aurora_ast::pattern_names(&le.pat).into_iter().flatten() {
-                            self.tainted.insert(n);
-                        }
+        struct Lets<'a>(Vec<&'a aurora_ast::LetStmt>);
+        impl<'ast> Visitor<'ast> for Lets<'ast> {
+            fn visit_stmt(&mut self, s: &'ast Stmt) {
+                if let Stmt::Let(le) = s {
+                    self.0.push(le);
+                }
+                aurora_ast::visit::walk_stmt(self, s);
+            }
+        }
+        let mut lets = Lets(Vec::new());
+        lets.visit_block(block);
+        // Outer `let`s first, so `let a = || s; let b = a` taints both.
+        for le in lets.0 {
+            if let Some(init) = &le.init {
+                if self.captures_of(init).is_some() {
+                    for n in aurora_ast::pattern_names(&le.pat).into_iter().flatten() {
+                        self.tainted.insert(n);
                     }
                 }
             }
@@ -178,13 +185,17 @@ impl Walk<'_> {
         let Some(caps) = self.captures_of(e) else {
             return;
         };
+        self.report(e.span, &caps, how);
+    }
+
+    fn report(&mut self, span: aurora_span::Span, caps: &[String], how: &str) {
         let names = caps.join("`, `");
         self.diags.push(
             Diagnostic::error(format!(
                 "a closure that captures `{names}` cannot {how}"
             ))
             .with_code("E0320")
-            .primary(e.span, "this closure captures its enclosing frame")
+            .primary(span, "this closure captures its enclosing frame")
             .note(
                 "a closure's captured environment lives only as long as the call that built it, \
                  so one that outlives the call reads a dead stack frame",
@@ -196,50 +207,55 @@ impl Walk<'_> {
         );
     }
 
-    fn block(&mut self, b: &Block, tail_escapes: bool) {
-        for stmt in &b.stmts {
-            match stmt {
-                Stmt::Let(le) => {
-                    if let Some(e) = &le.init {
-                        self.expr(e);
-                    }
-                }
-                Stmt::Defer(e) | Stmt::Expr(e) => self.expr(e),
-            }
-        }
+    /// A function or system body: its TAIL is returned, so it escapes.
+    fn fn_body(&mut self, b: &Block) {
         if let Some(t) = &b.tail {
-            if tail_escapes {
-                self.escapes(t, "be returned");
-            }
-            self.expr(t);
+            self.escapes(t, "be returned");
         }
+        self.visit_block(b);
     }
+}
 
-    fn expr(&mut self, e: &Expr) {
+/// The traversal is [`aurora_ast::visit`]'s, so this pass sees every form the AST
+/// has - and every form it grows.
+///
+/// Hand-rolled it named 17 of 40 variants and ended in `_ => {}`. It never
+/// recursed into `(e)`, a `match` arm, `[x; N]`, `#region e`, a closure body, a
+/// cast, a pipe, `e?`, a range or a query filter, so E0320 - the check that
+/// exists because `fn make(s) -> fn()->i64 { || s }` read a dead stack frame -
+/// was switched off by ONE pair of parentheses on the exact `net_sim(|| s)` shape
+/// it was written for. Only the arms that ACT are written here now; where to look
+/// is no longer this file's decision.
+impl<'ast> Visitor<'ast> for Walk<'_> {
+    fn visit_expr(&mut self, e: &'ast Expr) {
         match &e.kind {
-            ExprKind::Return(Some(x)) => {
-                self.escapes(x, "be returned");
-                self.expr(x);
-            }
+            ExprKind::Return(Some(x)) => self.escapes(x, "be returned"),
             // Stored in an aggregate: the aggregate outlives the closure's frame
             // exactly when it is itself returned or stored, and this pass cannot
             // see where it goes - so the storing is the error.
             ExprKind::Struct { fields, .. } => {
                 for f in fields {
-                    // A shorthand initialiser (`Foo { x }`) has no expression of
-                    // its own; the value is the local named by the field.
-                    if let Some(v) = &f.value {
-                        self.escapes(v, "be stored in a struct");
-                        self.expr(v);
+                    match &f.value {
+                        Some(v) => self.escapes(v, "be stored in a struct"),
+                        // A shorthand initialiser (`Foo { f }`) has no expression
+                        // of its own; the value is the local named by the field,
+                        // and a local bound to a capturing closure is tainted.
+                        None => {
+                            if self.tainted.contains(&f.name.name) {
+                                let name = f.name.name.clone();
+                                self.report(f.name.span, &[name], "be stored in a struct");
+                            }
+                        }
                     }
                 }
             }
             ExprKind::Array(items) | ExprKind::Tuple(items) => {
                 for it in items {
                     self.escapes(it, "be stored in an aggregate");
-                    self.expr(it);
                 }
             }
+            // `[|| s; 4]` builds four of them and stores them all.
+            ExprKind::ArrayRepeat { value, .. } => self.escapes(value, "be stored in an aggregate"),
             // Only a BUILTIN can keep a closure past the call - `net_sim` holds
             // it for a whole match, `net_serve` hands it to another thread. A
             // user function cannot: its own returns and aggregates are checked
@@ -252,49 +268,10 @@ impl Walk<'_> {
                         }
                     }
                 }
-                self.expr(callee);
-                for a in args {
-                    self.expr(&a.value);
-                }
             }
-            ExprKind::Block(b) | ExprKind::Loop(b) | ExprKind::Unsafe(b) => self.block(b, false),
-            // AN ARENA BLOCK IS A BLOCK, and its tail escapes exactly as any
-            // other block's does. Without this arm the body was invisible:
-            // measured, `fn make(s: i64) -> fn() -> i64 { arena tmp { || s } }`
-            // was accepted, so wrapping the use-after-free this pass exists to
-            // stop in `arena tmp { }` reopened it.
-            ExprKind::Arena { body, .. } => self.block(body, false),
-            ExprKind::If(ife) => {
-                self.expr(&ife.cond);
-                self.block(&ife.then_branch, false);
-                if let Some(o) = &ife.else_branch {
-                    self.expr(o);
-                }
-            }
-            ExprKind::While { cond, body } => {
-                self.expr(cond);
-                self.block(body, false);
-            }
-            ExprKind::For { iter, body, .. } => {
-                self.expr(iter);
-                self.block(body, false);
-            }
-            ExprKind::Binary(_, lhs, rhs) => {
-                self.expr(lhs);
-                self.expr(rhs);
-            }
-            ExprKind::Unary(_, x) => self.expr(x),
-            ExprKind::Field { base, .. } => self.expr(base),
-            ExprKind::Assign(_, target, value) => {
-                self.escapes(value, "be stored");
-                self.expr(target);
-                self.expr(value);
-            }
-            ExprKind::Index { base, index } => {
-                self.expr(base);
-                self.expr(index);
-            }
+            ExprKind::Assign(_, _, value) => self.escapes(value, "be stored"),
             _ => {}
         }
+        walk_expr(self, e);
     }
 }

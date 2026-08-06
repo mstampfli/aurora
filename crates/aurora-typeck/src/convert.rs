@@ -95,16 +95,23 @@ pub(crate) fn type_to_ty(t: &Type, cx: &mut InferCtx, scope: &mut TyScope) -> Ty
                     return Ty::Rc(Box::new(type_to_ty(arg, cx, scope)));
                 }
             }
-            // Generic ARGUMENTS are types too, and nothing converted them, so
-            // the `Foo` in `Option<Foo>` was never resolved by anything. The
-            // results are discarded - the checker models `Option<T>` nominally -
-            // but converting them is what makes an undefined name inside one
-            // visible at all.
-            if let Some(seg) = last {
-                for arg in &seg.args {
-                    let _ = type_to_ty(arg, cx, scope);
-                }
-            }
+            // Generic ARGUMENTS are types too, and they used to be converted
+            // purely for the side effect of reporting an undefined name inside
+            // one - the results were dropped and the type came back bare. So
+            // `Box<i64>` and `Box<str>` were one type in both directions: the
+            // wrong value was accepted into a `Box<i64>`, and reading a field
+            // OUT of one handed back the uninstantiated parameter `T`, which
+            // refused a correct program.
+            //
+            // They are carried now. Same work, different destination.
+            let args: Vec<Ty> = last
+                .map(|seg| {
+                    seg.args
+                        .iter()
+                        .map(|arg| type_to_ty(arg, cx, scope))
+                        .collect()
+                })
+                .unwrap_or_default();
             // A QUALIFIED type names an item in ANOTHER module, and the flattener
             // mangles that item's declaration to `module::Name` - one identifier
             // with the `::` inside it. So resolve the JOINED path first, or the
@@ -128,7 +135,7 @@ pub(crate) fn type_to_ty(t: &Type, cx: &mut InferCtx, scope: &mut TyScope) -> Ty
                     .collect::<Vec<_>>()
                     .join("::");
                 if scope.user.contains(joined.as_str()) {
-                    return Ty::Named(joined);
+                    return Ty::Named(joined, args);
                 }
                 // A qualified name that resolves to nothing is reported under
                 // the spelling it was WRITTEN with. `arena::Meshes` is not a
@@ -136,11 +143,11 @@ pub(crate) fn type_to_ty(t: &Type, cx: &mut InferCtx, scope: &mut TyScope) -> Ty
                 if !scope.generics.contains(joined.as_str()) {
                     scope.unknown.push((joined, t.span));
                 }
-                return builtin_or_named(name);
+                return builtin_or_named(name, args);
             }
             // A user-defined type shadows any builtin of the same name.
             if scope.user.contains(name) {
-                return Ty::Named(name.to_string());
+                return Ty::Named(name.to_string(), args);
             }
             // NAMING NOTHING IS AN ERROR, and until this line it was not.
             //
@@ -155,7 +162,7 @@ pub(crate) fn type_to_ty(t: &Type, cx: &mut InferCtx, scope: &mut TyScope) -> Ty
             if !resolves(name, scope) {
                 scope.unknown.push((name.to_string(), t.span));
             }
-            builtin_or_named(name)
+            builtin_or_named(name, args)
         }
         TypeKind::Owned(inner) => Ty::Owned(Box::new(type_to_ty(inner, cx, scope))),
         TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, type_to_ty(inner, cx, scope)),
@@ -178,7 +185,7 @@ pub(crate) fn type_to_ty(t: &Type, cx: &mut InferCtx, scope: &mut TyScope) -> Ty
     }
 }
 
-fn builtin_or_named(name: &str) -> Ty {
+fn builtin_or_named(name: &str, args: Vec<Ty>) -> Ty {
     match name {
         "f32" => Ty::Float(FloatTy::F32),
         "f64" => Ty::Float(FloatTy::F64),
@@ -203,7 +210,7 @@ fn builtin_or_named(name: &str) -> Ty {
         "Quat" => Ty::Quat,
         "Color" => Ty::Color,
         // Everything else (Transform, Time, Entity, Handle, Option, local types,
-        // imported names, ...) is nominal and unified by name.
-        other => Ty::Named(other.to_string()),
+        // imported names, ...) is nominal and unified by name AND arguments.
+        other => Ty::Named(other.to_string(), args),
     }
 }

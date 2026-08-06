@@ -1,0 +1,886 @@
+//! The prelude, RUN.
+//!
+//! `aurora-std`'s own test parses the prelude and type-checks it, and that is the
+//! whole reason `modp` shipped mirroring every negative input, `isqrt(i64::MAX)`
+//! shipped negative, `angle_delta` shipped able to hang, and three list types
+//! shipped bounds-checking the array instead of the length. None of those is a
+//! type error. Every one of them is visible in one line of output.
+//!
+//! So this suite compiles the prelude through the REAL native backend, by running
+//! `aurorac run` on a throwaway program, and asserts what came out.
+//!
+//! **Every case states its specification in a vocabulary the prelude does not
+//! own.** `modp`'s case does not ask `wrapi` whether `modp` is right - it asserts,
+//! in Rust, over a literal table, that the answer `r` satisfies `0 <= r < m` and
+//! that `m` divides `v - r`, which is the definition of a positive remainder. A
+//! check that shares the bug's source cannot see the bug: this codebase already
+//! paid for that once, with a gate that pressed the dodge key by reading back the
+//! number the game itself had bound.
+
+mod harness;
+
+use harness::{aurorac, aurorac_bounded, program, Ran};
+use std::time::Duration;
+
+/// Run a program that must SUCCEED, and return its stdout.
+fn run_ok(tag: &str, body: &str) -> String {
+    let entry = program(tag, &[("main.aur", body)]);
+    let out = match aurorac_bounded("run", &entry, Duration::from_secs(120)) {
+        Ran::Finished(o) => o,
+        Ran::TimedOut => panic!("{tag}: still running after 120s"),
+    };
+    assert!(
+        out.status.success(),
+        "{tag}: expected success, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Run a program that must ABORT through `fatal`, and return its stderr.
+///
+/// `fatal` flushes stdout, writes one `panic: <message>` line to stderr and exits
+/// 101. All three are asserted, so a Rust panic inside the driver - which also
+/// exits 101 - cannot pass as the program's own diagnostic.
+fn run_fatal(tag: &str, body: &str, expect: &[&str]) -> String {
+    let entry = program(tag, &[("main.aur", body)]);
+    let out = match aurorac_bounded("run", &entry, Duration::from_secs(120)) {
+        Ran::Finished(o) => o,
+        Ran::TimedOut => panic!("{tag}: still running after 120s"),
+    };
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "{tag}: expected the 101 of an aborted Aurora program\nstderr:\n{err}"
+    );
+    assert!(
+        err.contains("panic: "),
+        "{tag}: stderr carries no `panic: ` line, so this was not the program aborting\nstderr:\n{err}"
+    );
+    for want in expect {
+        assert!(
+            err.contains(want),
+            "{tag}: the diagnostic does not name {want:?} - a bounds abort that cannot say \
+             WHICH value broke the contract is barely better than a wrong answer\nstderr:\n{err}"
+        );
+    }
+    err
+}
+
+/// The whitespace-separated fields of every non-empty output line.
+fn rows(stdout: &str) -> Vec<Vec<String>> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.split_whitespace().map(str::to_owned).collect())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The two remainders
+// ---------------------------------------------------------------------------
+
+/// `modp(v, m)` is THE positive remainder: `0 <= r < m` and `m` divides `v - r`.
+///
+/// Stated that way, in `i128`, over a literal table - never by comparing it with
+/// `wrapi` or with Aurora's own `%`, both of which are the thing under test.
+///
+/// It used to fold with `abs()`, which MIRRORS the cycle instead of wrapping it:
+/// `modp(-1, 5)` was 1 where the only right answer is 4, `modp(-3, 5)` was 3
+/// where it is 2, and at `i64::MIN` it returned -3 - a negative positive-remainder.
+#[test]
+fn modp_is_the_positive_remainder() {
+    let src = r#"
+fn probe(v: i64, m: i64) {
+    println(str(v) + " " + str(m) + " " + str(modp(v, m)))
+}
+fn main() {
+    probe(0, 5)
+    probe(7, 5)
+    probe(5, 5)
+    probe(0 - 1, 5)
+    probe(0 - 3, 5)
+    probe(0 - 5, 5)
+    probe(0 - 7, 5)
+    probe(0 - 100, 7)
+    probe(9223372036854775807, 7)
+    probe(0 - 9223372036854775807 - 1, 5)
+    probe(0 - 9223372036854775807 - 1, 1)
+    probe(0 - 9223372036854775807 - 1, 9223372036854775807)
+    probe(1, 9223372036854775807)
+}
+"#;
+    let out = run_ok("modp_table", src);
+    let table = rows(&out);
+    assert_eq!(table.len(), 13, "every row must answer:\n{out}");
+    for r in &table {
+        let v: i128 = r[0].parse().expect("v");
+        let m: i128 = r[1].parse().expect("m");
+        let got: i128 = r[2].parse().expect("r");
+        assert!(
+            (0..m).contains(&got),
+            "modp({v}, {m}) = {got}, which is not in [0, {m})"
+        );
+        assert_eq!(
+            (v - got) % m,
+            0,
+            "modp({v}, {m}) = {got}, but {m} does not divide {v} - {got}"
+        );
+    }
+}
+
+/// `fmodp(a, m)` is in `[0, m)` at every magnitude, and agrees with an
+/// implementation the prelude has never seen: Rust's `f64::rem_euclid`.
+///
+/// It used to go through `(a / m) as i64`, which SATURATES at `i64::MAX`, so
+/// `fmodp(1e30, 1.0)` answered 9.99999999990776e29 - out of `[0, 1)` by thirty
+/// orders of magnitude, from a function whose entire contract is that range.
+#[test]
+fn fmodp_is_in_range_at_every_magnitude() {
+    let src = r#"
+fn probe(a: f64, m: f64) {
+    println(str(a) + " " + str(m) + " " + str(fmodp(a, m)))
+}
+fn main() {
+    probe(0.0, 1.0)
+    probe(1.5, 1.0)
+    probe(7.5, 2.5)
+    probe(0.0 - 1.0, 5.0)
+    probe(0.0 - 0.25, 1.0)
+    probe(0.0 - 7.5, 2.5)
+    probe(1000000000.0, 3.0)
+    probe(1e30, 1.0)
+    probe(0.0 - 1e30, 7.0)
+    probe(1e18, 6.283185307179586)
+}
+"#;
+    let out = run_ok("fmodp_table", src);
+    let table = rows(&out);
+    assert_eq!(table.len(), 10, "every row must answer:\n{out}");
+    for r in &table {
+        let a: f64 = r[0].parse().expect("a");
+        let m: f64 = r[1].parse().expect("m");
+        let got: f64 = r[2].parse().expect("r");
+        assert!(
+            (0.0..m).contains(&got),
+            "fmodp({a}, {m}) = {got}, which is not in [0, {m})"
+        );
+        let want = a.rem_euclid(m);
+        assert!(
+            (got - want).abs() <= 1e-9 * m.max(1.0),
+            "fmodp({a}, {m}) = {got}, but the positive remainder is {want}"
+        );
+    }
+}
+
+/// Neither remainder invents an answer for a modulus that has none, and they
+/// agree about it: `modp` used to return 0 for `m <= 0` while `fmodp` did not
+/// guard at all and returned `a` itself.
+#[test]
+fn a_non_positive_modulus_is_refused_by_both() {
+    run_fatal(
+        "modp_zero",
+        "fn main() {\n    println(modp(7, 0))\n}\n",
+        &["modp", "modulus must be positive", "got 0"],
+    );
+    run_fatal(
+        "modp_negative",
+        "fn main() {\n    println(modp(7, 0 - 5))\n}\n",
+        &["modp", "modulus must be positive", "-5"],
+    );
+    run_fatal(
+        "fmodp_zero",
+        "fn main() {\n    println(fmodp(7.0, 0.0))\n}\n",
+        &["fmodp", "modulus must be positive"],
+    );
+    // The control: a positive modulus still answers, so these cannot be passing
+    // because the functions abort unconditionally.
+    let out = run_ok(
+        "modp_control",
+        "fn main() {\n    println(modp(7, 5))\n    println(fmodp(7.0, 5.0))\n}\n",
+    );
+    assert_eq!(rows(&out)[0][0], "2");
+    assert_eq!(rows(&out)[1][0], "2.0");
+}
+
+// ---------------------------------------------------------------------------
+// Angles
+// ---------------------------------------------------------------------------
+
+/// `angle_delta` RETURNS for every input, and lands in `(-pi, pi]`.
+///
+/// It folded by subtracting `tau` in a loop. Past 2^55 (about 3.6e16) `d - tau()`
+/// is a no-op in f64, so the loop never exited: an infinite loop inside the
+/// camera's heading helper, reachable from any accumulated angle. At 1e9 it did
+/// terminate, in 317 ms - twenty frames of budget in one call.
+///
+/// The 1e18 row is what makes this test able to fail: run under a hard time
+/// budget, the old implementation never produces a line at all.
+#[test]
+fn angle_delta_returns_for_every_input_and_is_in_range() {
+    let src = r#"
+fn probe(from: f64, to: f64) {
+    println(str(from) + " " + str(to) + " " + str(angle_delta(from, to)))
+}
+fn main() {
+    probe(0.0, 0.0)
+    probe(0.0, 1.0)
+    probe(0.0, 3.141592653589793)
+    probe(0.0, 0.0 - 3.141592653589793)
+    probe(0.0, 4.0)
+    probe(3.0, 0.0 - 3.0)
+    probe(0.0, 100.0)
+    probe(0.0, 1000000000.0)
+    probe(0.0, 1e18)
+    probe(1e18, 0.0)
+}
+"#;
+    let entry = program("angle_delta", &[("main.aur", src)]);
+    // Generous, because it shares a machine - but finite, which the old fold was
+    // not.
+    let out = match aurorac_bounded("run", &entry, Duration::from_secs(60)) {
+        Ran::Finished(o) => o,
+        Ran::TimedOut => panic!(
+            "angle_delta did not terminate within 60s - it is folding by repeated \
+             subtraction again, and past 2^55 that subtraction is a no-op"
+        ),
+    };
+    assert!(out.status.success(), "angle_delta run failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let table = rows(&stdout);
+    assert_eq!(table.len(), 10, "every row must answer:\n{stdout}");
+
+    let pi = std::f64::consts::PI;
+    for r in &table {
+        let from: f64 = r[0].parse().expect("from");
+        let to: f64 = r[1].parse().expect("to");
+        let got: f64 = r[2].parse().expect("d");
+        assert!(
+            got > -pi && got <= pi,
+            "angle_delta({from}, {to}) = {got}, which is not in (-pi, pi]"
+        );
+        // And it is the SAME angle as `to - from`, modulo a whole turn - checked
+        // only where f64 can still represent the difference exactly enough to
+        // ask, which excludes the huge rows whose whole point is termination.
+        let d = to - from;
+        if d.abs() < 1e6 {
+            let turns = (d - got) / (2.0 * pi);
+            assert!(
+                (turns - turns.round()).abs() < 1e-9,
+                "angle_delta({from}, {to}) = {got}, which differs from {d} by \
+                 {turns} turns rather than a whole number"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bounded list
+// ---------------------------------------------------------------------------
+
+/// A read past the LENGTH is refused, and the diagnostic names the index and the
+/// length.
+///
+/// All three list types bounds-checked `i` against the backing ARRAY, never
+/// against `len`, so `get(1)` on a one-element list answered 0 - a value every
+/// caller treats as data - for any index in `[len, 32)`.
+#[test]
+fn a_list_read_past_its_length_is_refused() {
+    run_fatal(
+        "list_get_past_len",
+        r#"
+fn main() {
+    let l = intlist()
+    l.push(7)
+    println(l.get(1))
+}
+"#,
+        &["List::get", "index 1", "length 1"],
+    );
+    run_fatal(
+        "list_get_negative",
+        r#"
+fn main() {
+    let l = intlist()
+    l.push(7)
+    println(l.get(0 - 1))
+}
+"#,
+        &["List::get", "index -1", "length 1"],
+    );
+    run_fatal(
+        "list_set_past_len",
+        r#"
+fn main() {
+    let l = intlist()
+    l.push(7)
+    l.set(3, 9)
+}
+"#,
+        &["List::set", "index 3", "length 1"],
+    );
+    run_fatal(
+        "list_pop_empty",
+        "fn main() {\n    let l = intlist()\n    println(l.pop())\n}\n",
+        &["List::pop", "empty"],
+    );
+    // The control: in-bounds access still works, for both element types, so the
+    // refusals above cannot be a list that refuses everything.
+    let out = run_ok(
+        "list_control",
+        r#"
+fn main() {
+    let l = intlist()
+    l.push(7)
+    l.push(9)
+    println(l.get(0))
+    println(l.get(1))
+    l.set(0, 11)
+    println(l.get(0))
+    println(l.pop())
+    println(l.size())
+    let f = f64list()
+    f.push(1.5)
+    println(f.get(0))
+}
+"#,
+    );
+    let got: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(got, vec!["7", "9", "11", "9", "1", "1.5"], "{out}");
+}
+
+/// The capacity is askable BEFORE it aborts, and pushing past it is refused
+/// rather than writing off the end.
+#[test]
+fn a_list_says_how_full_it_is_before_it_aborts() {
+    let out = run_ok(
+        "list_capacity",
+        r#"
+fn main() {
+    let l = intlist()
+    println(l.capacity())
+    println(l.full())
+    println(l.in_bounds(0))
+    let mut i = 0
+    while i < l.capacity() {
+        l.push(i)
+        i = i + 1
+    }
+    println(l.full())
+    println(l.in_bounds(0))
+    println(l.in_bounds(l.capacity()))
+    l.clear()
+    println(l.size())
+}
+"#,
+    );
+    let got: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(got, vec!["32", "0", "0", "1", "1", "0", "0"], "{out}");
+
+    run_fatal(
+        "list_push_full",
+        r#"
+fn main() {
+    let l = intlist()
+    let mut i = 0
+    while i < 33 {
+        l.push(i)
+        i = i + 1
+    }
+}
+"#,
+        &["List::push", "full", "32"],
+    );
+}
+
+/// ONE list implementation serves both element types, reductions included.
+///
+/// `IntList`, `F64List` and `List<T>` were three copies of the same struct with
+/// the same bug in each. The reductions take the identity as an argument because
+/// Aurora has no traits and nothing can name "the zero of T" - which is what let
+/// them collapse into the generic impl rather than staying distinct.
+#[test]
+fn one_list_implementation_serves_both_element_types() {
+    let out = run_ok(
+        "list_generic",
+        r#"
+fn main() {
+    let a = intlist()
+    a.push(40)
+    a.push(99)
+    a.push(72)
+    println(str(a.sum(0)) + " " + str(a.maxv(0)) + " " + str(a.minv(0)) + " " + str(a.mean(0)))
+    let b = f64list()
+    b.push(1.5)
+    b.push(2.5)
+    b.push(0.5)
+    println(str(b.sum(0.0)) + " " + str(b.maxv(0.0)) + " " + str(b.minv(0.0)) + " " + str(b.mean(0.0)))
+    let e = intlist()
+    println(str(e.sum(0)) + " " + str(e.maxv(0 - 1)) + " " + str(e.minv(0 - 1)) + " " + str(e.mean(0)))
+}
+"#,
+    );
+    let t = rows(&out);
+    assert_eq!(t[0], vec!["211", "99", "40", "70.33333333333333"], "{out}");
+    assert_eq!(t[1], vec!["4.5", "2.5", "0.5", "1.5"], "{out}");
+    // An EMPTY list answers with what the caller named, not with a silent zero.
+    assert_eq!(t[2], vec!["0", "-1", "-1", "0.0"], "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// The grid
+// ---------------------------------------------------------------------------
+
+/// A coordinate off the grid is refused, and a grid too big for its storage is
+/// refused AT CONSTRUCTION.
+///
+/// `set_wall(20, 0, 1)` on an 8x8 grid wrote cell (4, 2): the index was checked
+/// against the 1024-element array, so an off-grid coordinate aliased onto a LIVE
+/// cell and corrupted the path field with no diagnostic. And `grid(40, 40)` was
+/// accepted, then aborted on the first `set_wall` past the 1024th cell - a
+/// thousand calls away from the mistake.
+#[test]
+fn a_grid_refuses_what_it_cannot_address() {
+    run_fatal(
+        "grid_too_big",
+        "fn main() {\n    let g = grid(40, 40)\n}\n",
+        &["grid", "40", "capacity is 1024"],
+    );
+    run_fatal(
+        "grid_zero",
+        "fn main() {\n    let g = grid(0, 0)\n}\n",
+        &["grid", "dimensions must be positive"],
+    );
+    run_fatal(
+        "grid_off_grid",
+        "fn main() {\n    let g = grid(8, 8)\n    g.set_wall(20, 0, 1)\n}\n",
+        &["Grid::set_wall", "(20, 0)", "8x8"],
+    );
+    run_fatal(
+        "grid_negative",
+        "fn main() {\n    let g = grid(8, 8)\n    println(g.is_wall(0 - 1, 0))\n}\n",
+        &["Grid::is_wall", "(-1, 0)", "8x8"],
+    );
+
+    // The control: an in-bounds grid still walls, reads back, asks first, and
+    // pathfinds - so the refusals are not a grid that refuses everything.
+    let out = run_ok(
+        "grid_control",
+        r#"
+fn main() {
+    let g = grid(8, 8)
+    println(str(g.width()) + " " + str(g.height()) + " " + str(g.capacity()))
+    println(str(g.in_bounds(4, 2)) + " " + str(g.in_bounds(20, 0)) + " " + str(g.in_bounds(0 - 1, 0)))
+    g.set_wall(4, 2, 1)
+    println(str(g.is_wall(4, 2)) + " " + str(g.is_wall(3, 2)))
+    g.compute_field(0, 0)
+    println(str(g.next_to(2, 0)))
+}
+"#,
+    );
+    let t = rows(&out);
+    assert_eq!(t[0], vec!["8", "8", "1024"], "{out}");
+    assert_eq!(t[1], vec!["1", "0", "0"], "{out}");
+    // (4,2) is the wall this program set, and (3,2) is the cell the OLD
+    // `set_wall(20, 0, 1)` aliased onto. Both are stated here so a future
+    // aliasing bug cannot pass by writing somewhere plausible.
+    assert_eq!(t[2], vec!["1", "0"], "{out}");
+    // One step from (2,0) toward the goal at (0,0) is (1,0), cell index 1.
+    assert_eq!(t[3], vec!["1"], "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// Integer math
+// ---------------------------------------------------------------------------
+
+/// `isqrt(n)` is the largest `r` with `r*r <= n`, at `i64::MAX` too.
+///
+/// The initial guess was `(x + 1) / 2` with `x = n`, which overflows at
+/// `i64::MAX` - and Aurora wraps silently - so `isqrt(i64::MAX)` answered
+/// -4611686018427387904. A negative square root.
+#[test]
+fn isqrt_is_the_integer_square_root() {
+    let src = r#"
+fn probe(n: i64) { println(str(n) + " " + str(isqrt(n))) }
+fn main() {
+    probe(0)
+    probe(1)
+    probe(2)
+    probe(3)
+    probe(4)
+    probe(15)
+    probe(16)
+    probe(17)
+    probe(1000000)
+    probe(1000003)
+    probe(9223372036854775807)
+    probe(4611686018427387904)
+}
+"#;
+    let out = run_ok("isqrt", src);
+    for r in rows(&out) {
+        let n: i128 = r[0].parse().expect("n");
+        let got: i128 = r[1].parse().expect("r");
+        assert!(got >= 0, "isqrt({n}) = {got}, which is negative");
+        assert!(got * got <= n, "isqrt({n}) = {got}, but {got}^2 > {n}");
+        assert!(
+            (got + 1) * (got + 1) > n,
+            "isqrt({n}) = {got}, but {got}+1 squared still fits under {n}"
+        );
+    }
+    run_fatal(
+        "isqrt_negative",
+        "fn main() {\n    println(isqrt(0 - 4))\n}\n",
+        &["isqrt", "negative input", "-4"],
+    );
+}
+
+/// A power or a factorial that cannot fit ABORTS instead of wrapping into an
+/// arbitrary number.
+///
+/// `factorial(21)` used to answer -4249290049419214848 and `ipow(2, 64)` used to
+/// answer 0. Both look like data.
+#[test]
+fn growth_aborts_instead_of_wrapping() {
+    let out = run_ok(
+        "ipow_ok",
+        r#"
+fn main() {
+    println(ipow(2, 0))
+    println(ipow(2, 10))
+    println(ipow(2, 62))
+    println(ipow(0 - 3, 5))
+    println(ipow(0, 0))
+    println(factorial(0))
+    println(factorial(1))
+    println(factorial(20))
+}
+"#,
+    );
+    let got: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            "1",
+            "1024",
+            "4611686018427387904",
+            "-243",
+            "1",
+            "1",
+            "1",
+            "2432902008176640000"
+        ],
+        "{out}"
+    );
+
+    run_fatal(
+        "ipow_overflow",
+        "fn main() {\n    println(ipow(2, 64))\n}\n",
+        &["integer overflow"],
+    );
+    run_fatal(
+        "factorial_overflow",
+        "fn main() {\n    println(factorial(21))\n}\n",
+        &["integer overflow"],
+    );
+    run_fatal(
+        "ipow_negative_exp",
+        "fn main() {\n    println(ipow(2, 0 - 1))\n}\n",
+        &["ipow", "negative exponent", "-1"],
+    );
+}
+
+/// The overflow predicate itself, over the cases that decide it - including the
+/// two `-1` rows, because `i64::MIN / -1` is the one division that traps and a
+/// predicate that trapped would be worse than the wrap it prevents.
+#[test]
+fn the_overflow_predicate_answers_at_the_boundary() {
+    let src = r#"
+fn probe(a: i64, b: i64) { println(str(a) + " " + str(b) + " " + str(imul_would_overflow(a, b))) }
+fn main() {
+    probe(0, 0)
+    probe(0, 9223372036854775807)
+    probe(9223372036854775807, 0)
+    probe(3037000499, 3037000499)
+    probe(3037000500, 3037000500)
+    probe(0 - 3037000499, 0 - 3037000499)
+    probe(0 - 3037000500, 0 - 3037000500)
+    probe(3037000499, 0 - 3037000499)
+    probe(0 - 3037000500, 3037000500)
+    probe(0 - 9223372036854775807 - 1, 0 - 1)
+    probe(0 - 9223372036854775807 - 1, 1)
+    probe(0 - 1, 0 - 9223372036854775807 - 1)
+    probe(1, 0 - 9223372036854775807 - 1)
+    probe(0 - 1, 0 - 1)
+}
+"#;
+    let out = run_ok("imul_overflow", src);
+    for r in rows(&out) {
+        let a: i64 = r[0].parse().expect("a");
+        let b: i64 = r[1].parse().expect("b");
+        let got: i64 = r[2].parse().expect("flag");
+        // The reference is Rust's own checked multiply, which the prelude has
+        // never seen.
+        let want = i64::from(a.checked_mul(b).is_none());
+        assert_eq!(
+            got,
+            want,
+            "imul_would_overflow({a}, {b}) = {got}, but {a} * {b} \
+             {} overflow",
+            if want == 1 { "does" } else { "does not" }
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// A negative radius is refused rather than hitting everything.
+///
+/// `rs * rs` squares the sign away, so `circles_hit(0,0,-100, 50,0,0)` answered
+/// 1: a hit test that FIRES on a hitbox whose source reads as if it disables it.
+#[test]
+fn a_negative_radius_is_refused() {
+    run_fatal(
+        "circles_negative",
+        "fn main() {\n    println(circles_hit(0.0, 0.0, 0.0 - 100.0, 50.0, 0.0, 0.0))\n}\n",
+        &["circles_hit", "negative radius"],
+    );
+    run_fatal(
+        "point_negative",
+        "fn main() {\n    println(point_in_circle(0.0, 0.0, 0.0, 0.0, 0.0 - 1.0))\n}\n",
+        &["point_in_circle", "negative radius"],
+    );
+    // The control: a radius of zero is legal and touches only its own centre, so
+    // the guard is on the SIGN and not on "anything small".
+    let out = run_ok(
+        "circles_control",
+        r#"
+fn main() {
+    println(circles_hit(0.0, 0.0, 1.0, 1.5, 0.0, 1.0))
+    println(circles_hit(0.0, 0.0, 1.0, 50.0, 0.0, 1.0))
+    println(point_in_circle(0.0, 0.0, 0.0, 0.0, 0.0))
+    println(point_in_circle(0.1, 0.0, 0.0, 0.0, 0.0))
+}
+"#,
+    );
+    let got: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(got, vec!["1", "0", "1", "0"], "{out}");
+}
+
+/// The five spellings of the 2D length are one formula, and the sprite-sheet and
+/// animation helpers wrap rather than answering a negative pixel offset.
+#[test]
+fn the_wrapping_helpers_never_answer_negative() {
+    let out = run_ok(
+        "wrapping_helpers",
+        r#"
+fn main() {
+    // Five names, one formula - they were five implementations agreeing by luck.
+    let a = vec2(1.0, 2.0)
+    let b = vec2(4.0, 6.0)
+    println(str(dist2(1.0, 2.0, 4.0, 6.0)))
+    println(str(dist2d(1.0, 2.0, 4.0, 6.0)))
+    println(str(a.dist(b)))
+    println(str(len2d(3.0, 4.0)))
+    println(str(vec2(3.0, 4.0).length()))
+    println(str(dist2d_sq(1.0, 2.0, 4.0, 6.0)))
+
+    // anim_frame on a negative elapsed time.
+    println(str(anim_frame(0 - 100, 10, 4)))
+    println(str(anim_frame(100, 10, 4)))
+    println(str(anim_frame(0, 10, 4)))
+    println(str(anim_frame(100, 0, 4)))
+
+    // wrapi across zero, wrapf across zero.
+    println(str(wrapi(0 - 1, 0, 5)))
+    println(str(wrapi(7, 0, 5)))
+    println(str(wrapi(3, 5, 5)))
+    println(str(wrapf(0.0 - 0.25, 0.0, 1.0)))
+}
+"#,
+    );
+    let got: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            "5.0", "5.0", "5.0", "5.0", "5.0", "25.0", // one 2D length
+            // anim_frame: -100ms at 10ms a frame is tick -10, and -10 mod 4 is 2,
+            // never a negative frame. 100ms is tick 10, which is also 2.
+            "2", "2", "0", "0", "4", "2", "5", "0.75",
+        ],
+        "{out}"
+    );
+
+    // A frame index below zero has no cell, and `%` answered a NEGATIVE pixel
+    // offset for it: `src_x(-1)` was -16, which reads as a source rectangle off
+    // the left of the image and draws nothing.
+    run_fatal(
+        "sheet_negative",
+        "fn main() {\n    let s = sheet(16, 16, 16)\n    println(s.src_x(0 - 1))\n}\n",
+        &["SpriteSheet::src_x", "negative frame index", "-1"],
+    );
+    run_fatal(
+        "sheet_zero_cols",
+        "fn main() {\n    let s = sheet(0, 16, 16)\n}\n",
+        &["sheet", "cols must be positive"],
+    );
+    let out = run_ok(
+        "sheet_control",
+        r#"
+fn main() {
+    let s = sheet(16, 16, 24)
+    println(str(s.src_x(0)) + " " + str(s.src_y(0)))
+    println(str(s.src_x(17)) + " " + str(s.src_y(17)))
+}
+"#,
+    );
+    let t = rows(&out);
+    assert_eq!(t[0], vec!["0", "0"], "{out}");
+    assert_eq!(t[1], vec!["16", "24"], "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------
+
+/// `str_repeat` is LINEAR in `n`, not quadratic.
+///
+/// It built the answer with `r = r + s` in a loop: n intermediate strings whose
+/// lengths sum to O(n^2), every one of them interned for the life of the program.
+/// n=4000 measured 6.9 ms - 22x the n=1000 cost for 4x the work.
+///
+/// Timed inside ONE process, as a RATIO of 4x the work, taking the MINIMUM of
+/// five runs of each - a shared machine can only ever make a run slower, so the
+/// minimum is the measurement and interference cannot manufacture a pass. Linear
+/// predicts 4, quadratic predicts 16; the threshold is 8.
+#[test]
+fn str_repeat_is_linear_in_the_repeat_count() {
+    let out = run_ok(
+        "str_repeat_cost",
+        r#"
+fn best(n: i64) -> f64 {
+    let mut b = 1e30
+    let mut k = 0
+    while k < 5 {
+        let t0 = now_ms()
+        let s = str_repeat("ab", n)
+        let t1 = now_ms()
+        // Use the result, so nothing can be optimised away.
+        if len(s) != n * 2 { fatal("str_repeat length wrong") }
+        b = min(b, t1 - t0)
+        k = k + 1
+    }
+    b
+}
+fn main() {
+    println(str(len(str_repeat("ab", 0))))
+    println(str(len(str_repeat("ab", 1))))
+    println(str(len(str_repeat("ab", 7))))
+    println(str(str_repeat("ab", 3)))
+    let small = best(2000)
+    let large = best(8000)
+    println("small=" + str(small) + " large=" + str(large))
+}
+"#,
+    );
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(&lines[..4], &["0", "2", "14", "ababab"], "{out}");
+
+    let last = lines.last().expect("timing line");
+    let mut small = f64::NAN;
+    let mut large = f64::NAN;
+    for f in last.split_whitespace() {
+        if let Some(v) = f.strip_prefix("small=") {
+            small = v.parse().expect("small");
+        }
+        if let Some(v) = f.strip_prefix("large=") {
+            large = v.parse().expect("large");
+        }
+    }
+    assert!(
+        small.is_finite() && large.is_finite(),
+        "no timing in {last:?}"
+    );
+    // A floor, so a sub-millisecond clock tick cannot make the ratio meaningless.
+    let ratio = large / small.max(0.05);
+    assert!(
+        ratio < 8.0,
+        "str_repeat cost {small} ms at n=2000 and {large} ms at n=8000 - a ratio of \
+         {ratio:.1} for 4x the work. Linear is 4 and quadratic is 16, so this is \
+         building n intermediate strings again, and every one of them is interned \
+         for the life of the program."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The forwarders
+// ---------------------------------------------------------------------------
+
+/// The compatibility spellings answer exactly what the inline builtins answer.
+///
+/// They used to be hand-rolled comparisons, at 2.9x the marginal cost of the
+/// inline form; they are one-line forwarders now, and this is what says the
+/// collapse did not change a single answer.
+#[test]
+fn the_forwarders_answer_what_the_builtins_answer() {
+    let out = run_ok(
+        "forwarders",
+        r#"
+fn main() {
+    println(str(mini(3, 7)) + " " + str(min(3, 7)))
+    println(str(maxi(3, 7)) + " " + str(max(3, 7)))
+    println(str(absi(0 - 4)) + " " + str(abs(0 - 4)))
+    println(str(clampi(9, 0, 5)) + " " + str(clamp(9, 0, 5)))
+    println(str(minf(3.5, 7.5)) + " " + str(min(3.5, 7.5)))
+    println(str(maxf(3.5, 7.5)) + " " + str(max(3.5, 7.5)))
+    println(str(clampf(9.0, 0.0, 5.0)) + " " + str(clamp(9.0, 0.0, 5.0)))
+    println(str(saturate(9.0)) + " " + str(clamp01(9.0)))
+    println(str(mixf(0.0, 10.0, 0.25)) + " " + str(lerp(0.0, 10.0, 0.25)))
+    println(str(tau()) + " " + str(2.0 * pi()))
+    println(str(deg2rad(180.0)) + " " + str(pi()))
+    println(str(rad2deg(pi())) + " " + str(180.0))
+    println(str(max3(1, 9, 5)) + " " + str(min3(1, 9, 5)))
+}
+"#,
+    );
+    let t = rows(&out);
+    for (i, r) in t.iter().enumerate().take(12) {
+        assert_eq!(
+            r[0], r[1],
+            "row {i} of the forwarder table disagrees with the builtin it forwards to:\n{out}"
+        );
+    }
+    assert_eq!(t[12], vec!["9", "1"], "{out}");
+    // tau is 2*pi to the last bit, because it IS 2*pi now and not a second literal.
+    assert_eq!(t[9][0], t[9][1], "{out}");
+}

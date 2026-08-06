@@ -824,10 +824,22 @@ pub extern "C" fn aurora_phys3d_character_blocking(h: i64, on: i64) {
 /// Add a static triangle-mesh collider from `vcount*3` vertex floats and
 /// `icount` triangle indices. For arbitrary level collision geometry.
 ///
+/// Every triangle index is checked against `vcount` BEFORE the mesh is handed
+/// to parry. An index that does not name a vertex is a program error and stops
+/// the program through [`crate::fatal`], naming the triangle, the corner, the
+/// index and the vertex count.
+///
 /// # Safety
 /// `verts` must point to `vcount * 3` initialized `f64`s and `indices` to
-/// `icount` initialized `i64`s. a null `verts` or `indices` is rejected
-/// rather than dereferenced.
+/// `icount` initialized `i64`s. A null `verts` or `indices` is rejected rather
+/// than dereferenced.
+///
+/// The CONTENTS of `indices` carry no obligation for the caller: they are
+/// caller-supplied values used as indices, so this function validates them
+/// itself. It used to promise only pointer validity while converting them with
+/// `as u32` and handing them to parry, which indexed `points` with them - a
+/// nine-vertex mesh with index 999 aborted the process inside parry with
+/// `failed to initiate panic, error 5` and no message.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_phys3d_add_trimesh(
     verts: *const f64,
@@ -840,6 +852,7 @@ pub unsafe extern "C" fn aurora_phys3d_add_trimesh(
     }
     let vs = unsafe { std::slice::from_raw_parts(verts, (vcount * 3) as usize) };
     let is = unsafe { std::slice::from_raw_parts(indices, icount as usize) };
+    crate::bounds::check_triangle_indices("phys3d_add_trimesh", is, vcount);
     let points: Vec<Point<Real>> = (0..vcount as usize)
         .map(|i| {
             point![

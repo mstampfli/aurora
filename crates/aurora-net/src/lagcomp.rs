@@ -1,13 +1,25 @@
 //! Server-side lag compensation (netcode spec §7).
 //!
-//! The server keeps a short history of every entity's collider position per
-//! tick. When a client fires, it sends the tick it was *seeing*; the server
-//! rewinds colliders to that tick and tests the shot against where targets
-//! actually were on the firer's screen — not where they are "now" after network
-//! latency. This is the fair-hitreg primitive a milsim shooter needs.
+//! The server keeps a short history of every entity's collider position. When a
+//! client fires, it sends the TIME it was *seeing*; the server rewinds colliders
+//! to that time and tests the shot against where targets actually were on the
+//! firer's screen — not where they are "now" after network latency. This is the
+//! fair-hitreg primitive a milsim shooter needs.
+//!
+//! # Seconds, not ticks
+//!
+//! The history was keyed on a tick COUNT and the window was a number of ticks,
+//! which made every answer here depend on the caller's frame rate: the caller
+//! advanced its tick once per update, so "three ticks ago" was 50 ms on a 60 Hz
+//! host and 12.5 ms on a 240 Hz one. The identical physical shot — same speeds,
+//! same aim, same rendered position — hit at one rate and missed at the other,
+//! because the rewound capsule landed 0.67 m from the aim point against a 0.6 m
+//! radius. The unit is seconds now, and the methods are named `_at_time`, so a
+//! caller that still thinks in ticks fails to compile rather than silently
+//! rewinding to the wrong moment.
 //!
 //! Math is plain `[f32; 3]`; the rewound test is a ray–sphere intersection
-//! against each entity's collider at the requested tick.
+//! against each entity's collider at the requested time.
 
 use std::collections::HashMap;
 
@@ -22,7 +34,8 @@ fn dot(a: V3, b: V3) -> f32 {
 
 #[derive(Clone, Copy, Debug)]
 struct Snapshot {
-    tick: u64,
+    /// Session time, in seconds, this sample was recorded at.
+    time: f32,
     pos: V3,
     radius: f32,
     /// Cylinder half-height of the collider's capsule (0 = a plain sphere, used
@@ -42,35 +55,36 @@ pub struct Hit {
 
 /// Per-entity ring of recent collider snapshots.
 pub struct LagComp {
-    /// How many ticks of history to retain.
-    window: u64,
-    latest_tick: u64,
+    /// How many SECONDS of history to retain.
+    window: f32,
+    latest_time: f32,
     hist: HashMap<u64, Vec<Snapshot>>,
 }
 
 impl LagComp {
-    pub fn new(window: u64) -> LagComp {
+    /// `window` is the retained history in SECONDS.
+    pub fn new(window: f32) -> LagComp {
         LagComp {
-            window,
-            latest_tick: 0,
+            window: window.max(0.0),
+            latest_time: f32::NEG_INFINITY,
             hist: HashMap::new(),
         }
     }
 
-    /// Record an entity's collider position for `tick`. `half_h` is the capsule
-    /// cylinder half-height (0 = sphere).
-    pub fn record(&mut self, tick: u64, entity: u64, pos: V3, radius: f32, half_h: f32) {
-        self.latest_tick = self.latest_tick.max(tick);
+    /// Record an entity's collider position at session time `time` (seconds).
+    /// `half_h` is the capsule cylinder half-height (0 = sphere).
+    pub fn record(&mut self, time: f32, entity: u64, pos: V3, radius: f32, half_h: f32) {
+        self.latest_time = self.latest_time.max(time);
         let ring = self.hist.entry(entity).or_default();
         ring.push(Snapshot {
-            tick,
+            time,
             pos,
             radius,
             half_h,
         });
         // Evict snapshots older than the retention window.
-        let cutoff = self.latest_tick.saturating_sub(self.window);
-        ring.retain(|s| s.tick >= cutoff);
+        let cutoff = self.latest_time - self.window;
+        ring.retain(|s| s.time >= cutoff);
     }
 
     /// Forget an entity completely, dropping its snapshot ring.
@@ -78,7 +92,7 @@ impl LagComp {
     /// `record` only ever evicts inside the ring it is writing, so an entity that
     /// stops being recorded keeps its whole `Vec` for the life of the process. On a
     /// server that stays up while players rotate through it that is unbounded growth,
-    /// and it is a correctness bug too: `raycast_at_tick` scans every entry in `hist`,
+    /// and it is a correctness bug too: `raycast_at_time` scans every entry in `hist`,
     /// so a departed player's last recorded capsule lingers as an invisible hitbox
     /// that rewound shots keep hitting. Call this from the actual departure event -
     /// a timeout, a leave, a retired slot - never from a timer that guesses.
@@ -92,37 +106,46 @@ impl LagComp {
         self.hist.len()
     }
 
-    /// The collider position of `entity` as of `tick` (the most recent snapshot
-    /// at or before `tick`).
-    pub fn position_at_tick(&self, entity: u64, tick: u64) -> Option<V3> {
-        self.snapshot_at(entity, tick).map(|s| s.pos)
+    /// The collider position of `entity` as of `time` (the most recent snapshot
+    /// at or before it).
+    pub fn position_at_time(&self, entity: u64, time: f32) -> Option<V3> {
+        self.snapshot_at(entity, time).map(|s| s.pos)
     }
 
-    fn snapshot_at(&self, entity: u64, tick: u64) -> Option<Snapshot> {
+    fn snapshot_at(&self, entity: u64, time: f32) -> Option<Snapshot> {
         let ring = self.hist.get(&entity)?;
         ring.iter()
-            .filter(|s| s.tick <= tick)
-            .max_by_key(|s| s.tick)
+            .filter(|s| s.time <= time)
+            .max_by(|a, b| a.time.total_cmp(&b.time))
+            .copied()
+    }
+
+    /// The earliest sample this entity still has, used when the requested time
+    /// predates its whole history.
+    fn earliest(ring: &[Snapshot]) -> Option<Snapshot> {
+        ring.iter()
+            .min_by(|a, b| a.time.total_cmp(&b.time))
             .copied()
     }
 
     /// Cast a ray from `origin` along (normalized) `dir`, rewinding all colliders
-    /// to `tick`. Returns the nearest hit, if any. `ignore` skips the shooter.
-    pub fn raycast_at_tick(&self, origin: V3, dir: V3, tick: u64, ignore: u64) -> Option<Hit> {
+    /// to session time `time`. Returns the nearest hit, if any. `ignore` skips the
+    /// shooter.
+    pub fn raycast_at_time(&self, origin: V3, dir: V3, time: f32, ignore: u64) -> Option<Hit> {
         let mut best: Option<Hit> = None;
         for (&entity, ring) in &self.hist {
             if entity == ignore {
                 continue;
             }
-            // Newest snapshot at or before the firer's (rewound) view tick. If the view PREDATES this
+            // Newest snapshot at or before the firer's (rewound) view time. If the view PREDATES this
             // entity's whole history - it just spawned and the firer's view is RTT-old, or its oldest
             // snapshots were evicted - clamp to the EARLIEST known position (where it was when it
             // appeared = what the firer is seeing) instead of missing. Fixes "first hits don't go
-            // through" on a fresh spawn. (position_at_tick stays strict; only the shot ray clamps.)
-            let snap = match self.snapshot_at(entity, tick) {
+            // through" on a fresh spawn. (position_at_time stays strict; only the shot ray clamps.)
+            let snap = match self.snapshot_at(entity, time) {
                 Some(s) => s,
-                None => match ring.iter().min_by_key(|s| s.tick) {
-                    Some(s) => *s,
+                None => match LagComp::earliest(ring) {
+                    Some(s) => s,
                     None => continue,
                 },
             };
@@ -136,9 +159,9 @@ impl LagComp {
     }
 
     /// A melee swing, rewound: everything within `reach` of `origin` and inside
-    /// an arc of `arc_degrees` about `facing`, as of `tick`.
+    /// an arc of `arc_degrees` about `facing`, as of session time `time`.
     ///
-    /// A sword is not a ray. Validating a swing with `raycast_at_tick` asks
+    /// A sword is not a ray. Validating a swing with `raycast_at_time` asks
     /// whether an infinitely thin line passed through a target, which misses the
     /// case melee is mostly made of - a wide blade sweeping past a body slightly
     /// off the centre line - and cannot express a cleave through two of them at
@@ -153,13 +176,13 @@ impl LagComp {
     /// Returns every hit, nearest first. Melee cleaves - refusing to report the
     /// second target would make "how many can one swing hit" a property of this
     /// function rather than of the weapon.
-    pub fn melee_at_tick(
+    pub fn melee_at_time(
         &self,
         origin: V3,
         facing: V3,
         reach: f32,
         arc_degrees: f32,
-        tick: u64,
+        time: f32,
         ignore: u64,
     ) -> Vec<Hit> {
         let mut hits: Vec<Hit> = Vec::new();
@@ -184,10 +207,10 @@ impl LagComp {
             if entity == ignore {
                 continue;
             }
-            let snap = match self.snapshot_at(entity, tick) {
+            let snap = match self.snapshot_at(entity, time) {
                 Some(s) => s,
-                None => match ring.iter().min_by_key(|s| s.tick) {
-                    Some(s) => *s,
+                None => match LagComp::earliest(ring) {
+                    Some(s) => s,
                     None => continue,
                 },
             };
@@ -315,56 +338,56 @@ mod lag_tests {
     use super::*;
 
     #[test]
-    fn position_rewinds_to_the_requested_tick() {
-        let mut lag = LagComp::new(64);
-        for tick in 0..5 {
-            lag.record(tick, 1, [tick as f32, 0.0, 0.0], 0.5, 0.0);
+    fn position_rewinds_to_the_requested_time() {
+        let mut lag = LagComp::new(64.0);
+        for t in 0..5 {
+            lag.record(t as f32, 1, [t as f32, 0.0, 0.0], 0.5, 0.0);
         }
-        assert_eq!(lag.position_at_tick(1, 2), Some([2.0, 0.0, 0.0]));
-        // Between recorded ticks, uses the most recent at-or-before.
-        assert_eq!(lag.position_at_tick(1, 100), Some([4.0, 0.0, 0.0]));
-        assert_eq!(lag.position_at_tick(1, 0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(lag.position_at_time(1, 2.0), Some([2.0, 0.0, 0.0]));
+        // Between recorded samples, uses the most recent at-or-before.
+        assert_eq!(lag.position_at_time(1, 100.0), Some([4.0, 0.0, 0.0]));
+        assert_eq!(lag.position_at_time(1, 0.0), Some([0.0, 0.0, 0.0]));
     }
 
     #[test]
     fn rewound_shot_hits_where_target_used_to_be() {
-        // Target sits at x=0 on tick 0, then moves far away by tick 10.
-        let mut lag = LagComp::new(64);
-        lag.record(0, 7, [0.0, 0.0, 10.0], 1.0, 0.0);
-        lag.record(10, 7, [100.0, 0.0, 10.0], 1.0, 0.0);
+        // Target sits at x=0 at t=0, then moves far away by t=10.
+        let mut lag = LagComp::new(64.0);
+        lag.record(0.0, 7, [0.0, 0.0, 10.0], 1.0, 0.0);
+        lag.record(10.0, 7, [100.0, 0.0, 10.0], 1.0, 0.0);
 
         // Shooter at origin fires straight down +Z, aiming where the target was
-        // at tick 0.
+        // at t=0.
         let origin = [0.0, 0.0, 0.0];
         let dir = [0.0, 0.0, 1.0];
 
-        // Rewound to tick 0: hit.
-        let hit = lag.raycast_at_tick(origin, dir, 0, /*ignore*/ 99);
-        assert!(hit.is_some(), "should hit the target's tick-0 position");
+        // Rewound to t=0: hit.
+        let hit = lag.raycast_at_time(origin, dir, 0.0, /*ignore*/ 99);
+        assert!(hit.is_some(), "should hit the target's t=0 position");
         assert_eq!(hit.unwrap().entity, 7);
         assert!((hit.unwrap().distance - 9.0).abs() < 0.001); // enters sphere at z=9
 
-        // At the present tick the target has moved; the same ray misses.
-        let now = lag.raycast_at_tick(origin, dir, 10, 99);
+        // At the present time the target has moved; the same ray misses.
+        let now = lag.raycast_at_time(origin, dir, 10.0, 99);
         assert!(now.is_none(), "without rewind the shot would miss");
     }
 
     #[test]
     fn nearest_target_is_returned() {
-        let mut lag = LagComp::new(64);
-        lag.record(0, 1, [0.0, 0.0, 5.0], 1.0, 0.0);
-        lag.record(0, 2, [0.0, 0.0, 20.0], 1.0, 0.0);
+        let mut lag = LagComp::new(64.0);
+        lag.record(0.0, 1, [0.0, 0.0, 5.0], 1.0, 0.0);
+        lag.record(0.0, 2, [0.0, 0.0, 20.0], 1.0, 0.0);
         let hit = lag
-            .raycast_at_tick([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0, 99)
+            .raycast_at_time([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, 99)
             .unwrap();
         assert_eq!(hit.entity, 1); // the closer one
     }
 
     #[test]
     fn shooter_is_ignored() {
-        let mut lag = LagComp::new(64);
-        lag.record(0, 1, [0.0, 0.0, 5.0], 1.0, 0.0);
-        let hit = lag.raycast_at_tick([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0, /*ignore*/ 1);
+        let mut lag = LagComp::new(64.0);
+        lag.record(0.0, 1, [0.0, 0.0, 5.0], 1.0, 0.0);
+        let hit = lag.raycast_at_time([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, /*ignore*/ 1);
         assert!(hit.is_none(), "the shooter's own collider must be ignored");
     }
 
@@ -374,26 +397,26 @@ mod lag_tests {
         // centred at (0, 0.9, 0). A shot grazing 0.8 m to the side would have hit the old
         // 1.0-radius sphere but must MISS this capsule (that was the "server hit, client
         // missed" desync). A centre-mass shot still hits, and a high shot hits the head cap.
-        let mut lag = LagComp::new(64);
-        lag.record(0, 1, [0.0, 0.9, 0.0], 0.6, 0.3);
+        let mut lag = LagComp::new(64.0);
+        lag.record(0.0, 1, [0.0, 0.9, 0.0], 0.6, 0.3);
 
         // Side graze at x=0.8, flying +Z past the target: misses the 0.6-wide capsule.
-        let graze = lag.raycast_at_tick([0.8, 0.9, -5.0], [0.0, 0.0, 1.0], 0, 99);
+        let graze = lag.raycast_at_time([0.8, 0.9, -5.0], [0.0, 0.0, 1.0], 0.0, 99);
         assert!(
             graze.is_none(),
             "a 0.8 m side graze must miss the 0.6 capsule"
         );
 
         // Dead-centre torso shot: hits.
-        let torso = lag.raycast_at_tick([0.0, 0.9, -5.0], [0.0, 0.0, 1.0], 0, 99);
+        let torso = lag.raycast_at_time([0.0, 0.9, -5.0], [0.0, 0.0, 1.0], 0.0, 99);
         assert!(torso.is_some(), "centre-mass must hit");
 
         // High shot through the head cap (y=1.7, within the +0.9 top hemisphere): hits.
-        let head = lag.raycast_at_tick([0.0, 1.7, -5.0], [0.0, 0.0, 1.0], 0, 99);
+        let head = lag.raycast_at_time([0.0, 1.7, -5.0], [0.0, 0.0, 1.0], 0.0, 99);
         assert!(head.is_some(), "a head-height shot must hit the top cap");
 
         // Way over the head (y=2.2, above cap top 1.8): misses.
-        let over = lag.raycast_at_tick([0.0, 2.2, -5.0], [0.0, 0.0, 1.0], 0, 99);
+        let over = lag.raycast_at_time([0.0, 2.2, -5.0], [0.0, 0.0, 1.0], 0.0, 99);
         assert!(over.is_none(), "a shot above the capsule must miss");
     }
 
@@ -404,16 +427,16 @@ mod lag_tests {
     #[test]
     fn a_departed_entity_leaves_no_ring_and_no_phantom_hitbox() {
         const PLAYERS: u64 = 200;
-        const WINDOW: u64 = 64;
+        const WINDOW: f32 = 64.0;
         let mut lag = LagComp::new(WINDOW);
         // A resident that never leaves, plus players cycling through one at a time.
         let mut ring_bytes = 0usize;
         for p in 0..PLAYERS {
             let id = 10 + p;
             for t in 0..8 {
-                let tick = p * 8 + t;
-                lag.record(tick, 1, [0.0, 0.0, 0.0], 0.6, 0.3); // the resident
-                lag.record(tick, id, [50.0, 0.0, 0.0], 0.6, 0.3); // the visitor
+                let time = (p * 8 + t) as f32;
+                lag.record(time, 1, [0.0, 0.0, 0.0], 0.6, 0.3); // the resident
+                lag.record(time, id, [50.0, 0.0, 0.0], 0.6, 0.3); // the visitor
             }
             lag.remove(id); // ...who then leaves
             ring_bytes = ring_bytes.max(lag.tracked_entities());
@@ -433,7 +456,7 @@ mod lag_tests {
         // The correctness half: a departed player must not keep absorbing shots. Fire down
         // +X at the spot the last visitor stood; only the resident (at the origin, which
         // this ray starts inside of... so aim from behind it) may be hit.
-        let ghost = lag.raycast_at_tick([40.0, 0.0, 0.0], [1.0, 0.0, 0.0], u64::MAX, 1);
+        let ghost = lag.raycast_at_time([40.0, 0.0, 0.0], [1.0, 0.0, 0.0], f32::MAX, 1);
         assert!(
             ghost.is_none(),
             "a departed player left a phantom hitbox at {:?}",
@@ -443,12 +466,12 @@ mod lag_tests {
 
     #[test]
     fn old_snapshots_are_evicted() {
-        let mut lag = LagComp::new(4);
-        for tick in 0..10 {
-            lag.record(tick, 1, [tick as f32, 0.0, 0.0], 0.5, 0.0);
+        let mut lag = LagComp::new(4.0);
+        for t in 0..10 {
+            lag.record(t as f32, 1, [t as f32, 0.0, 0.0], 0.5, 0.0);
         }
-        // Tick 0 is well outside the 4-tick window; only recent ticks remain.
-        assert_eq!(lag.position_at_tick(1, 0), None);
-        assert_eq!(lag.position_at_tick(1, 9), Some([9.0, 0.0, 0.0]));
+        // t=0 is well outside the 4-second window; only recent samples remain.
+        assert_eq!(lag.position_at_time(1, 0.0), None);
+        assert_eq!(lag.position_at_time(1, 9.0), Some([9.0, 0.0, 0.0]));
     }
 }

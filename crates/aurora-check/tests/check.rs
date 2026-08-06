@@ -1034,3 +1034,297 @@ fn wrappers_do_not_refuse_a_non_capturing_closure() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// E0320 through every wrapper, on every escape route
+// ---------------------------------------------------------------------------
+//
+// `no_wrapper_lets_a_capturing_closure_escape` above covered ONE route -
+// returning - and the fix that made it pass matched the closure syntactically in
+// `captures_of` while leaving the TRAVERSAL one level up at 17 of 40 ExprKind
+// variants. So the other two routes stayed open on the exact real-world shape
+// this pass was written for: `net_sim` keeps the closure for a whole match and
+// calls it on another thread. Measured before the traversal was fixed:
+//
+//     net_sim(|| s)                   E0320       (net_sim(|| s))                 accepted
+//     Holder { f: || s }              E0320       match k { _ => Holder { .. } }  accepted
+//     [|| s, || s]                    E0320       [|| s; 4]                       accepted
+//
+// Each test below carries BOTH halves - the control that already errored and the
+// wrapped forms that must error too - so none of them can pass by not looking.
+
+/// Handing a capturing closure to a builtin, through any wrapper.
+#[test]
+fn no_wrapper_hides_a_closure_handed_to_a_builtin() {
+    for form in [
+        "net_sim(|| s)",
+        "(net_sim(|| s))",
+        "{ net_sim(|| s) }",
+        "unsafe { net_sim(|| s) }",
+        "arena tmp { net_sim(|| s) }",
+        "match s { _ => net_sim(|| s) }",
+        "if true { net_sim(|| s) } else { }",
+        "for i in 0..1 { net_sim(|| s) }",
+        "net_sim((|| s))",
+    ] {
+        let errs = check_src(&format!("fn go(s: i64) {{ {form} }}"));
+        assert!(
+            errs.iter().any(|e| e.contains("be handed to a builtin")),
+            "`{form}` let a capturing closure reach a builtin: {errs:?}"
+        );
+    }
+}
+
+/// Storing a capturing closure in an aggregate, through any wrapper.
+#[test]
+fn no_wrapper_hides_a_closure_stored_in_an_aggregate() {
+    for form in [
+        "Holder { f: || s }",
+        "(Holder { f: || s })",
+        "{ Holder { f: || s } }",
+        "match s { _ => Holder { f: || s } }",
+        "#perm Holder { f: || s }",
+        "arena tmp { Holder { f: || s } }",
+        "[|| s, || s]",
+        "[|| s; 4]",
+        "(|| s, 1)",
+    ] {
+        let errs = check_src(&format!(
+            "struct Holder {{ f: fn() -> i64 }}\n\
+             fn go(s: i64) {{ let h = {form} }}"
+        ));
+        assert!(
+            errs.iter().any(|e| e.contains("be stored")),
+            "`{form}` let a capturing closure be stored: {errs:?}"
+        );
+    }
+}
+
+/// A variable reachable ONLY through a form the capture collector used to drop.
+///
+/// `closure_captures` is the single source of truth that E0320 and the codegen
+/// environment layout BOTH read, so a name it misses is neither refused here nor
+/// placed in the environment. Measured: `|| arena t { s }` checked clean and then
+/// died in codegen with "unknown variable `secret` in JIT" - accepted by the
+/// front end, uncompilable by the back end.
+#[test]
+fn a_capture_reachable_only_through_a_wrapper_is_still_a_capture() {
+    for body in [
+        "s", // control: the plain form already worked
+        "arena t { s }",
+        "[s; 4][0]",
+        "match 1 { _ => s }",
+        "match 1 { _ if s > 0 => 1, _ => 2 }",
+        "(0..s).len()",
+        "#frame s",
+        "(|| s)()",
+    ] {
+        let errs = check_src(&format!("fn make(s: i64) -> fn() -> i64 {{ || {body} }}"));
+        assert!(
+            errs.iter().any(|e| e.contains("cannot be returned")),
+            "`|| {body}` did not count `s` as a capture: {errs:?}"
+        );
+    }
+}
+
+/// The other half: none of that may fire when there is nothing to capture.
+///
+/// A name BOUND inside the closure - by a `let`, a `for` pattern, a `match` arm
+/// or a nested closure's parameter - is not a capture, and reporting it would be
+/// both a false refusal and a request for an environment slot that does not
+/// exist.
+#[test]
+fn a_name_bound_inside_the_closure_is_not_a_capture() {
+    for body in [
+        "{ let a = 1 \n a }",
+        "match 1 { n => n }",
+        "match 1 { n if n > 0 => n, _ => 0 }",
+        "arena t { let a = 1 \n a }",
+        "{ let f = |x: i64| x \n f(1) }",
+        "{ let mut t = 0 \n for i in 0..3 { t = t + i } \n t }",
+    ] {
+        let errs = check_src(&format!("fn make() -> fn() -> i64 {{ || {body} }}"));
+        assert!(
+            !errs.iter().any(|e| e.contains("cannot be returned")),
+            "`|| {body}` invented a capture: {errs:?}"
+        );
+    }
+
+    // A name bound by DESTRUCTURING, which `pattern_names` cannot see: it answers
+    // one slot per top-level position and returns `None` for anything that is not
+    // a bare binding, so `Wrap { v } => v` and `Pair(a, b) => a + b` looked like
+    // reads of an enclosing `v` / `a` / `b` that do not exist. The closure was
+    // then refused AND given environment slots for names with no storage.
+    for body in [
+        "match w { Wrap { v } => v }",
+        "match p { Pair(a, b) => a + b }",
+        "match w { Wrap { v: n } => n }",
+        "match q { k @ 1 => k, _ => 0 }",
+    ] {
+        let errs = check_src(&format!(
+            "struct Wrap {{ v: i64 }}\n\
+             struct Pair(i64, i64)\n\
+             fn make(w: Wrap, p: Pair, q: i64) -> fn() -> i64 {{ || {body} }}"
+        ));
+        // The SCRUTINEE (`w`, `p`, `q`) is a real capture and must still be
+        // reported - that is the control. What must NOT appear is a name the
+        // pattern itself binds.
+        for invented in ["`v`", "`a`", "`b`", "`n`", "`k`"] {
+            assert!(
+                !errs.iter().any(|e| e.contains(invented)),
+                "`|| {body}` invented a capture of {invented}: {errs:?}"
+            );
+        }
+        assert!(
+            !errs.is_empty(),
+            "`|| {body}` stopped reporting the scrutinee it really does capture"
+        );
+    }
+}
+
+/// `?` does not hide a move.
+///
+/// `MoveChk::expr` had no `ExprKind::Try` arm and ended in `_ => {}`, so the whole
+/// subtree of `e?` was invisible. Measured: `consume(m)` twice was E0400, and
+/// `consume(m)?` then `consume(m)` was "no errors" - the identical pair with two
+/// characters added.
+#[test]
+fn a_wrapper_does_not_hide_a_move() {
+    for first in [
+        "consume(m)", // control: this one already errored
+        "consume(m)?",
+        "(consume(m))?",
+        "{ consume(m) }",
+        "match 1 { _ => consume(m) }",
+        "if true { consume(m) } else { }",
+        "arena t { consume(m) }",
+    ] {
+        let errs = check_src(&format!(
+            "fn consume(x: ~Mesh) {{}}\n\
+             fn f(m: ~Mesh) {{\n  {first}\n  consume(m)\n}}"
+        ));
+        assert!(
+            errs.iter().any(|e| e.contains("use of moved value `m`")),
+            "`{first}` hid the move: {errs:?}"
+        );
+    }
+}
+
+/// And a `let` bound through a wrapper is still an OWNED binding.
+///
+/// `produces_owned` named two forwarding forms of the eight, so `let a = { ~x }`
+/// produced a binding this pass believed was not owned - and an unowned binding
+/// is never move-checked at all, so every later use of it was unchecked.
+#[test]
+fn a_let_bound_through_a_wrapper_is_still_owned() {
+    for form in [
+        "m", // control
+        "(m)",
+        "{ m }",
+        "unsafe { m }",
+        "arena t { m }",
+        "if true { m } else { m }",
+        "match 1 { _ => m }",
+        "#perm m",
+    ] {
+        let errs = check_src(&format!(
+            "fn consume(x: ~Mesh) {{}}\n\
+             fn f(m: ~Mesh) {{\n  let a = {form}\n  consume(a)\n  consume(a)\n}}"
+        ));
+        assert!(
+            errs.iter().any(|e| e.contains("use of moved value `a`")),
+            "`let a = {form}` produced a binding that is not move-checked: {errs:?}"
+        );
+    }
+}
+
+// --- E0204: a system may not reach the thread that owns the program ----------
+//
+// This check had NO test anywhere in the repo. It is the only consumer of the
+// `Home` column, so the column and the refusal were each resting on the other,
+// and the failure both exist to prevent is silent: a worker that cannot see a
+// subsystem does not error, it reports an empty one, and "nothing there" is a
+// legal answer every caller already handles.
+//
+// Four audio rows were declared `shared` while every one of them reaches a
+// `thread_local!` nothing routes. Measured before the fix: a system calling
+// `play_music(bed, 100)` left the owner's `music_now()` at -1 and
+// `music_starts()` at 0, and reported success. The rows are `owner` now, and
+// these tests are what says the refusal actually happens.
+
+#[test]
+fn a_system_may_not_reach_the_owning_threads_state() {
+    // Named individually rather than looped over the table, so the test states
+    // the SPEC ("a system must not load a sound") in a vocabulary the table does
+    // not own - a loop over `is_owner_only` would agree with the table whatever
+    // the table said.
+    for (call, name) in [
+        ("load_sound(\"a.wav\")", "load_sound"),
+        ("play_music(0, 100)", "play_music"),
+        ("play_ambience(0, 100)", "play_ambience"),
+        ("music_stop()", "music_stop"),
+        ("play_sound_handle(0, 100)", "play_sound_handle"),
+        ("image_width(0)", "image_width"),
+    ] {
+        let errs = check_src(&format!(
+            "component Transform {{ x: f32 }}
+             system s(dt: Time) stage(Update) {{
+                 for t in query<&mut Transform> {{ t.x = 1 }}
+                 {call}
+             }}"
+        ));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(name)
+                    && e.contains("belongs to the thread that owns the program")),
+            "a system calling `{name}` was accepted; errors were {errs:?}"
+        );
+    }
+}
+
+/// Transitively, because a system almost never calls the builtin directly - it
+/// calls its own helper. `reachable_calls` is what makes that hold, and a check
+/// that only looked at the system's own body would pass every real program.
+#[test]
+fn reaching_the_owning_thread_through_a_helper_is_refused_too() {
+    let errs = check_src(
+        "component Transform { x: f32 }
+         fn bank() -> i64 { load_sound(\"a.wav\") }
+         fn preload() -> i64 { bank() }
+         system s(dt: Time) stage(Update) {
+             for t in query<&mut Transform> { t.x = 1 }
+             let h = preload()
+         }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("load_sound") && e.contains("belongs to the thread")),
+        "a system reaching `load_sound` two calls down was accepted; errors were {errs:?}"
+    );
+}
+
+/// The control, and it is not decoration: a refusal that fired for everything
+/// would leave both tests above green while making the language unusable. These
+/// four reach only the process-global mixer or the shared simulation, and a
+/// system must still be allowed to call them.
+#[test]
+fn a_system_may_still_reach_what_the_batch_really_shares() {
+    for call in [
+        "music_volume(50)",
+        "ambience_volume(50)",
+        "ambience_stop()",
+        "let b = f32_blob(4)",
+    ] {
+        let errs = check_src(&format!(
+            "component Transform {{ x: f32 }}
+             system s(dt: Time) stage(Update) {{
+                 for t in query<&mut Transform> {{ t.x = 1 }}
+                 {call}
+             }}"
+        ));
+        assert!(
+            errs.is_empty(),
+            "`{call}` was refused inside a system; errors were {errs:?}"
+        );
+    }
+}

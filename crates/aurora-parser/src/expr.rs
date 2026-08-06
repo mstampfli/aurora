@@ -69,7 +69,7 @@ impl Parser {
                 }
                 let inclusive = self.at(&TokenKind::DotDotEq);
                 self.bump();
-                let end = if self.starts_expr() {
+                let end = if self.starts_optional_operand() {
                     Some(Box::new(self.parse_expr_bp(bp::RANGE + 1)))
                 } else {
                     None
@@ -169,11 +169,21 @@ impl Parser {
         // expression recursion and prevents a stack-overflow abort.
         if self.depth >= crate::MAX_PARSE_DEPTH {
             let span = self.cur_span();
-            self.error(
-                span,
-                "expression nests too deeply",
-                "simplify this expression",
-            );
+            // ONCE. This returns without consuming, so anything that asks again
+            // gets another Error node for free - and a diagnostic per ask is an
+            // unbounded allocation. Measured on `let x = id(*99 99 match 1 { + })`:
+            // exit 134, "memory allocation of 771751936 bytes failed", core
+            // dumped, from the release compiler. Every list loop is now
+            // progress-guarded as well (`Parser::sep_list`), so neither half can
+            // spin alone.
+            if !self.depth_capped {
+                self.depth_capped = true;
+                self.error(
+                    span,
+                    "expression nests too deeply",
+                    "simplify this expression",
+                );
+            }
             return Expr {
                 kind: ExprKind::Error,
                 span,
@@ -189,7 +199,10 @@ impl Parser {
         let start = self.cur_span();
         let op = match self.kind() {
             TokenKind::Minus => Some(UnOp::Neg),
-            TokenKind::Kw(Keyword::Not) => Some(UnOp::Not),
+            // BOTH spellings. `not x` was the only one that parsed, so every
+            // program written with the `!x` of the operator table produced a
+            // parse error, and `UnOp::Not` was unreachable from that syntax.
+            TokenKind::Kw(Keyword::Not) | TokenKind::Bang => Some(UnOp::Not),
             TokenKind::Star => Some(UnOp::Deref),
             TokenKind::Tilde => Some(UnOp::Own),
             TokenKind::Amp => {
@@ -316,23 +329,18 @@ impl Parser {
         self.bump(); // (
         let saved = self.restrict_struct;
         self.restrict_struct = false; // struct literals are fine inside parens
-        let mut args = Vec::new();
-        while !self.at(&TokenKind::RParen) && !self.is_eof() {
-            let name = if self.at_ident() && matches!(self.nth_kind(1), TokenKind::Colon) {
-                let id = self.ident();
-                self.bump(); // :
+        let args = self.sep_list(&TokenKind::RParen, &TokenKind::Comma, false, |p| {
+            let name = if p.at_ident() && matches!(p.nth_kind(1), TokenKind::Colon) {
+                let id = p.ident();
+                p.bump(); // :
                 Some(id)
             } else {
                 None
             };
-            let value = self.parse_expr();
-            args.push(Arg { name, value });
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
+            let value = p.parse_expr();
+            Arg { name, value }
+        });
         self.restrict_struct = saved;
-        self.expect(&TokenKind::RParen);
         args
     }
 
@@ -437,7 +445,7 @@ impl Parser {
             TokenKind::Kw(Keyword::Query) => return self.parse_query(),
             TokenKind::Kw(Keyword::Return) => {
                 self.bump();
-                let val = if self.starts_expr() {
+                let val = if self.starts_optional_operand() {
                     Some(Box::new(self.parse_expr()))
                 } else {
                     None
@@ -446,7 +454,7 @@ impl Parser {
             }
             TokenKind::Kw(Keyword::Break) => {
                 self.bump();
-                let val = if self.starts_expr() {
+                let val = if self.starts_optional_operand() {
                     Some(Box::new(self.parse_expr()))
                 } else {
                     None
@@ -548,26 +556,27 @@ impl Parser {
         self.bump(); // {
         let saved = self.restrict_struct;
         self.restrict_struct = false;
-        let mut fields = Vec::new();
         let mut base = None;
-        while !self.at(&TokenKind::RBrace) && !self.is_eof() {
-            if self.eat(&TokenKind::DotDot) {
-                base = Some(Box::new(self.parse_expr()));
-                break;
-            }
-            let name = self.ident();
-            let value = if self.eat(&TokenKind::Colon) {
-                Some(self.parse_expr())
-            } else {
-                None
-            };
-            fields.push(FieldInit { name, value });
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
+        // A struct LITERAL separates its fields exactly as a struct DECLARATION
+        // does - by a comma or a newline. They were two loops with two answers.
+        let fields: Vec<FieldInit> = self
+            .sep_list(&TokenKind::RBrace, &TokenKind::Comma, true, |p| {
+                if p.eat(&TokenKind::DotDot) {
+                    base = Some(Box::new(p.parse_expr()));
+                    return None;
+                }
+                let name = p.ident();
+                let value = if p.eat(&TokenKind::Colon) {
+                    Some(p.parse_expr())
+                } else {
+                    None
+                };
+                Some(FieldInit { name, value })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         self.restrict_struct = saved;
-        self.expect(&TokenKind::RBrace);
         Expr {
             kind: ExprKind::Struct { path, fields, base },
             span: self.finish(start),
@@ -606,24 +615,19 @@ impl Parser {
     fn parse_closure(&mut self) -> Expr {
         let start = self.cur_span();
         self.bump(); // |
-        let mut params = Vec::new();
-        while !self.at(&TokenKind::Pipe) && !self.is_eof() {
-            let mutable = self.eat_kw(Keyword::Mut);
-            let name = self.ident();
-            let ty = if self.eat(&TokenKind::Colon) {
-                self.parse_type()
+        let params = self.sep_list(&TokenKind::Pipe, &TokenKind::Comma, false, |p| {
+            let mutable = p.eat_kw(Keyword::Mut);
+            let name = p.ident();
+            let ty = if p.eat(&TokenKind::Colon) {
+                p.parse_type()
             } else {
                 Type {
                     kind: TypeKind::Infer,
                     span: name.span,
                 }
             };
-            params.push(Param::Normal { mutable, name, ty });
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::Pipe);
+            Param::Normal { mutable, name, ty }
+        });
         let body = self.parse_expr();
         Expr {
             kind: ExprKind::Closure {
@@ -704,20 +708,30 @@ impl Parser {
         self.bump(); // match
         let scrutinee = self.parse_cond();
         self.expect(&TokenKind::LBrace);
-        let mut arms = Vec::new();
-        while !self.at(&TokenKind::RBrace) && !self.is_eof() {
-            let pat = self.parse_pattern();
-            let guard = if self.eat_kw(Keyword::If) {
-                Some(self.parse_expr())
-            } else {
-                None
-            };
-            self.expect(&TokenKind::FatArrow);
-            let body = self.parse_expr();
-            arms.push(MatchArm { pat, guard, body });
-            self.eat(&TokenKind::Comma); // optional separator
-        }
-        self.expect(&TokenKind::RBrace);
+        // THE loop that had no forward-progress guard. An arm whose body came
+        // back without consuming a token - which is exactly what `parse_unary`
+        // returns at the depth cap - made this spin, and each turn pushed another
+        // diagnostic until the release compiler died of memory exhaustion on a
+        // 99-character file. `sep_list` cannot spin and cannot leave the list.
+        let arms = self.sep_list_with(
+            &TokenKind::RBrace,
+            &TokenKind::Comma,
+            true,
+            // An arm whose body ends in `}` closed itself, exactly as a block
+            // statement does - no comma required, and none invented.
+            |arm: &MatchArm| crate::stmt::is_block_expr(&arm.body),
+            |p| {
+                let pat = p.parse_pattern();
+                let guard = if p.eat_kw(Keyword::If) {
+                    Some(p.parse_expr())
+                } else {
+                    None
+                };
+                p.expect(&TokenKind::FatArrow);
+                let body = p.parse_expr();
+                MatchArm { pat, guard, body }
+            },
+        );
         Expr {
             kind: ExprKind::Match {
                 scrutinee: Box::new(scrutinee),
@@ -743,14 +757,9 @@ impl Parser {
         let start = self.cur_span();
         self.bump(); // query
         self.expect(&TokenKind::Lt);
-        let mut terms = Vec::new();
-        while !self.at(&TokenKind::Gt) && !self.is_eof() {
-            terms.push(self.parse_qterm());
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::Gt);
+        let terms = self.sep_list(&TokenKind::Gt, &TokenKind::Comma, false, |p| {
+            p.parse_qterm()
+        });
         let filter = if self.eat_kw(Keyword::Where) {
             Some(Box::new(self.parse_cond()))
         } else {
@@ -805,6 +814,20 @@ impl Parser {
     }
 
     // --- shared predicate ----------------------------------------------------
+
+    /// Whether an OPTIONAL operand starts here - `return`/`break`'s value and a
+    /// range's end.
+    ///
+    /// Newline-aware, because those three are exactly the positions where the
+    /// statement may simply have ended. Grammar spec s3.3 says a newline
+    /// terminates a statement unless the next token continues it, and
+    /// `parse_postfix` already honours that for `(` and `[`; these did not.
+    /// Measured: `fn f() -> i64 { return <newline> 7 }` parsed with ZERO
+    /// diagnostics and RAN, returning 7 - the `return` had reached across the
+    /// line break and swallowed the next statement.
+    pub(crate) fn starts_optional_operand(&self) -> bool {
+        !self.cur().nl_before && self.starts_expr()
+    }
 
     /// Whether the current token can begin an expression (used for optional
     /// operands: range ends, `return`/`break` values).

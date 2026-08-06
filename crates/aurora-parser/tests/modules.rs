@@ -304,3 +304,72 @@ fn expansion_appends_and_preserves_entry_offsets() {
         "the module's text was never appended"
     );
 }
+
+/// A span inside a file module must name THAT file and THAT line.
+///
+/// The expander appends each loaded file to the entry file's text and every later
+/// stage works in that one buffer, so a span is a global offset. The offsets were
+/// tracked while expanding and then dropped, and the renderer had nothing left to
+/// resolve them with: measured, an undefined name on line 4 of `helper.aur`
+/// printed `--> main.aur:13:5` with `helper.aur`'s source text under the caret,
+/// and `main.aur` is five lines long. Line 13 is the offset in the concatenated
+/// buffer. Correct text under a wrong file and line is worse than no location,
+/// because it reads as authoritative.
+#[test]
+fn a_span_inside_a_file_module_resolves_to_that_file_and_line() {
+    let entry = program(
+        "spanmap",
+        &[
+            ("main.aur", "mod helper;\nfn main() {\n  helper::go()\n}\n"),
+            (
+                "helper.aur",
+                "fn go() {\n  let a = 1\n  let b = 2\n  let c = undefined_here\n}\n",
+            ),
+        ],
+    );
+    let src = std::fs::read_to_string(&entry).expect("read entry");
+    let (expanded, map, diags) = aurora_parser::load_file_modules_mapped(&src, &entry);
+    assert!(
+        !diags.iter().any(|d| d.is_error()),
+        "expansion errors: {diags:?}"
+    );
+
+    // Control: what the renderer used to do - treat the whole expanded buffer as
+    // the entry file. It names main.aur and counts a line main.aur does not have.
+    let at = expanded.find("undefined_here").expect("marker missing") as u32;
+    let as_entry = aurora_span::SourceFile::new("main.aur", expanded.as_str());
+    let wrong = as_entry.line_col(at).line;
+    let entry_lines = src.lines().count() as u32;
+    assert!(
+        wrong > entry_lines,
+        "the control is broken: reading the global offset as main.aur gave line {wrong}, \
+         which main.aur ({entry_lines} lines) actually has"
+    );
+
+    let (id, local) = map
+        .resolve(aurora_span::Span::new(
+            at,
+            at + "undefined_here".len() as u32,
+        ))
+        .expect("no file owns a span that sits inside a loaded module");
+    let file = map.get(id);
+    assert!(
+        file.name.ends_with("helper.aur"),
+        "the span was attributed to `{}`, not helper.aur",
+        file.name
+    );
+    assert_eq!(
+        file.line_col(local.lo).line,
+        4,
+        "wrong line within helper.aur"
+    );
+    assert_eq!(file.line_text(4), "  let c = undefined_here");
+
+    // And the entry file's own spans still resolve to the entry file, unchanged.
+    let m = expanded.find("fn main").expect("entry marker") as u32;
+    let (id0, local0) = map
+        .resolve(aurora_span::Span::new(m, m + 7))
+        .expect("the entry file must own its own offsets");
+    assert!(map.get(id0).name.ends_with("main.aur"));
+    assert_eq!(local0.lo, m, "the entry file starts at offset 0");
+}

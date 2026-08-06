@@ -14,6 +14,7 @@
 mod anim;
 pub mod hud;
 mod mesh;
+pub mod postfx;
 mod render;
 mod scene;
 pub use hud::HudOverlay;
@@ -25,8 +26,12 @@ pub mod terrain;
 // not have to depend on the asset crate directly just to name a `Model`.
 pub use aurora_asset::model;
 
-pub use anim::{skin_matrices, skin_matrices_blended, AnimPlayer};
+pub use anim::{
+    clip_joint_globals as anim_clip_joint_globals, skin_matrices, skin_matrices_blended,
+    AnimPlayer, JointMask,
+};
 pub use glam::{Mat4, Quat, Vec3};
+pub use postfx::{PostFx, PostFxParams};
 
 /// Turn a LOCAL offset by a yaw into world space, in this renderer's handedness.
 ///
@@ -162,23 +167,18 @@ pub fn render_offscreen(
     render_offscreen_with_hud(r, device, queue, w, h, clear, None)
 }
 
-/// The same, compositing a HUD overlay over the scene before readback.
+/// The colour format an offscreen capture is rendered and read back in.
 ///
-/// `hud` is the SAME [`HudOverlay`] type and pass the live window presents
-/// with, so a capture is the frame the game draws rather than a second
-/// compositor's opinion of it. Pass `None` for a scene-only render.
-#[allow(clippy::too_many_arguments)]
-pub fn render_offscreen_with_hud(
-    r: &mut Renderer3D,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    w: u32,
-    h: u32,
-    clear: [f32; 4],
-    hud: Option<&HudOverlay>,
-) -> Vec<u8> {
-    let fmt = wgpu::TextureFormat::Rgba8Unorm;
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+/// Named once because three things have to agree on it - the readback texture,
+/// the scene's own renderer (the headless device builds its `Scene` in this
+/// format) and the [`PostFx`] pipelines the capture is composited through - and
+/// a render pipeline whose target format does not match its attachment is a
+/// validation error, not a wrong picture.
+pub const CAPTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// An offscreen colour target that can be rendered into and copied out of.
+pub fn offscreen_target(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen"),
         size: wgpu::Extent3d {
             width: w,
@@ -188,13 +188,23 @@ pub fn render_offscreen_with_hud(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: fmt,
+        format: CAPTURE_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    r.resize(device, w, h);
+    })
+}
 
+/// Copy an RGBA8 texture back to tightly-packed CPU bytes, row padding removed.
+///
+/// One function, because the padded-row arithmetic is the kind of thing that is
+/// right in the copy that was tested and subtly wrong in the copy that was not.
+pub fn readback_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
     let unpadded = w * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let padded = unpadded.div_ceil(align) * align;
@@ -204,15 +214,10 @@ pub fn render_offscreen_with_hud(
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    r.render(device, queue, &mut enc, &view, clear);
-    if let Some(hud) = hud {
-        hud.composite(&mut enc, &view);
-    }
     enc.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
-            texture: &tex,
+            texture: tex,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -249,6 +254,39 @@ pub fn render_offscreen_with_hud(
     drop(data);
     out_buf.unmap();
     out
+}
+
+/// The same as [`render_offscreen`], compositing a HUD overlay over the scene
+/// before readback.
+///
+/// RAW: this renders a [`Renderer3D`]'s queued draws and nothing else. It is
+/// what the renderer's own tests use to look at geometry. It is deliberately NOT
+/// what `r3d_capture` uses, because a screenshot of the game has to include the
+/// game's post-process - see [`Scene::capture`], which is the path that does.
+///
+/// The doc here used to say a capture through this function was "the frame the
+/// game draws rather than a second compositor's opinion of it", which was true
+/// of the HUD and false of everything else on screen.
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_with_hud(
+    r: &mut Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    w: u32,
+    h: u32,
+    clear: [f32; 4],
+    hud: Option<&HudOverlay>,
+) -> Vec<u8> {
+    let tex = offscreen_target(device, w, h);
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    r.resize(device, w, h);
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    r.render(device, queue, &mut enc, &view, clear);
+    if let Some(hud) = hud {
+        hud.composite(&mut enc, &view);
+    }
+    queue.submit(Some(enc.finish()));
+    readback_rgba8(device, queue, &tex, w, h)
 }
 
 /// Serialize the tests that create a GPU device. Several drivers dislike

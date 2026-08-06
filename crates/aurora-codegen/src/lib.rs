@@ -46,6 +46,20 @@ const SLOT: u32 = 8; // bytes per aggregate field/element
 #[derive(Clone, PartialEq, Debug)]
 enum Cty {
     I64,
+    /// A `bool`. Machine-identical to [`Cty::I64`] (0 or 1 in a 64-bit slot) and
+    /// deliberately a SEPARATE type anyway: without it the backend's type
+    /// lattice cannot represent "this is a bool", and every decision that turns
+    /// on it has to guess. That is why `println(1 == 1)` printed `1` in a
+    /// compiled program and `true` in every other tool - the print lowering had
+    /// nothing to branch on. Treat it as an integer everywhere arithmetic and
+    /// comparison are concerned (see [`Cty::is_int`]); branch on it only where
+    /// a bool *renders* differently.
+    Bool,
+    /// A `char`: one Unicode scalar value, held in a 64-bit integer slot. Same
+    /// reason as [`Cty::Bool`] - it compares like an integer and RENDERS like a
+    /// character, and without the type in the lattice the backend could not
+    /// compile the keyword at all.
+    Char,
     F32,
     F64,
     /// A string value: a 16-byte `[data_ptr, len]` aggregate.
@@ -65,12 +79,18 @@ enum Cty {
 
 impl Cty {
     fn is_scalar(&self) -> bool {
-        matches!(self, Cty::I64 | Cty::F32 | Cty::F64)
+        matches!(self, Cty::I64 | Cty::Bool | Cty::Char | Cty::F32 | Cty::F64)
+    }
+    /// Held in an integer register: `i64`, `bool` and `char`. Anything that
+    /// asks "is this integer-shaped" asks THIS rather than `== Cty::I64`, so
+    /// adding a variant to the lattice cannot silently turn an integer path off.
+    fn is_int(&self) -> bool {
+        matches!(self, Cty::I64 | Cty::Bool | Cty::Char)
     }
     /// The cranelift type used to hold this value (aggregates are pointers).
     fn clif(&self, ptr: Type) -> Type {
         match self {
-            Cty::I64 => types::I64,
+            Cty::I64 | Cty::Bool | Cty::Char => types::I64,
             Cty::F32 => types::F32,
             Cty::F64 => types::F64,
             _ => ptr,
@@ -84,6 +104,7 @@ struct EnumLayout {
     variants: Vec<EnumVariant>,
     slots: usize,
 }
+#[derive(Clone)]
 struct EnumVariant {
     name: String,
     /// (optional field name for struct variants, type) in slot order.
@@ -290,7 +311,8 @@ fn infer_param_cty(name: &str, e: &Expr, scope: &HashMap<String, Cty>, env: &Env
 fn infer_cty(e: &Expr, scope: &HashMap<String, Cty>, env: &Env) -> Option<Cty> {
     use aurora_ast::BinOp;
     match &e.kind {
-        ExprKind::Int(..) | ExprKind::Bool(_) => Some(Cty::I64),
+        ExprKind::Int(..) => Some(Cty::I64),
+        ExprKind::Bool(_) => Some(Cty::Bool),
         ExprKind::Float(..) => Some(Cty::F64),
         ExprKind::Str(_) => Some(Cty::Str),
         ExprKind::Paren(x) => infer_cty(x, scope, env),
@@ -305,7 +327,7 @@ fn infer_cty(e: &Expr, scope: &HashMap<String, Cty>, env: &Env) -> Option<Cty> {
             | BinOp::Gt
             | BinOp::Ge
             | BinOp::And
-            | BinOp::Or => Some(Cty::I64),
+            | BinOp::Or => Some(Cty::Bool),
             _ => match (infer_cty(a, scope, env), infer_cty(c, scope, env)) {
                 (Some(Cty::F64), _) | (_, Some(Cty::F64)) => Some(Cty::F64),
                 (Some(Cty::F32), _) | (_, Some(Cty::F32)) => Some(Cty::F32),
@@ -352,6 +374,14 @@ struct Env {
     hosts: HashMap<&'static str, FuncId>,
     /// Struct name -> ordered (field, type).
     structs: HashMap<String, Vec<(String, Cty)>>,
+    /// Struct name -> field name -> the declaration's DEFAULT initializer.
+    ///
+    /// A declared default is the reason typeck does not raise E0302 for the
+    /// field being absent from a literal. Until this existed the backend had no
+    /// way to know that, so it filled the field with a zero and the default was
+    /// a comment: `hp: i64 = 100` produced 0. Read here, evaluated at the
+    /// construction site, once per unwritten field.
+    struct_defaults: HashMap<String, HashMap<String, Expr>>,
     /// Enum name -> layout.
     enums: HashMap<String, EnumLayout>,
     /// Top-level `const` name -> its initializer expression. A const is not a
@@ -419,6 +449,9 @@ struct Env {
     debug: bool,
     /// When true, emit profiler hooks (per-function enter/exit timing).
     profile: bool,
+    /// Which build this is. Read by `is_debug()`, `debug_assert(..)` and the
+    /// overflow checks - the only three things a profile is allowed to change.
+    build_profile: Profile,
     /// Trait name -> concrete types implementing it (for `dyn Trait` dispatch).
     trait_types: HashMap<String, Vec<String>>,
     /// Names of `@extern` (foreign C-ABI) functions, so calls can marshal
@@ -459,7 +492,7 @@ use aurora_ast::builtin_names;
 /// fields/elements contiguously, so nesting is supported.
 fn byte_size(env: &Env, cty: &Cty) -> u32 {
     match cty {
-        Cty::I64 | Cty::F32 | Cty::F64 => 8,
+        Cty::I64 | Cty::Bool | Cty::Char | Cty::F32 | Cty::F64 => 8,
         Cty::Str => 16,    // [data_ptr, len]
         Cty::Dyn(_) => 16, // [data_ptr, type_id]
         Cty::Struct(n) => env
@@ -559,9 +592,88 @@ pub fn run_main(module: &AstModule) -> Result<(), String> {
     Ok(())
 }
 
-/// Compile the eligible functions for in-process JIT execution.
+/// What a build is FOR.
+///
+/// **A profile changes COST, never MEANING** - with exactly one deliberate
+/// exception, named in [`Profile::Debug`], and no others may be added without
+/// changing that sentence here and in `ARCHITECTURE.md`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Profile {
+    /// What ships: `opt_level = speed`, Cranelift's IR verifier off, signed
+    /// integer arithmetic wraps (two's complement).
+    #[default]
+    Release,
+    /// What you develop against: `opt_level = none` so compiles are fast and
+    /// the machine code follows the source, and the IR verifier ON so a
+    /// malformed lowering is caught here rather than as a wrong answer.
+    ///
+    /// THE ONE SEMANTIC DIFFERENCE: signed `+`, `-` and `*` on integers abort
+    /// on overflow instead of wrapping. That is deliberate - an overflow is
+    /// almost always a bug, and a build whose job is to find bugs should stop on
+    /// it - and it is the ONLY behaviour a profile is allowed to change.
+    Debug,
+}
+
+/// Everything a build is parameterized by, in ONE value threaded from the CLI
+/// to the emitter.
+///
+/// This used to be three entry points, each flipping a different positional
+/// `bool` on the way to `build_inner(module, debug, profile, line_starts)`, and
+/// none of them said anything about optimization at all: `aurorac run` was an
+/// unoptimized build that nothing called a debug build, and `aurorac build` was
+/// an optimized one with no way to ask for the other.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOpts {
+    pub profile: Profile,
+    /// Emit debugger instrumentation, reporting each statement's line and its
+    /// scalar locals. Carries the byte offset of each source line start, which
+    /// is what turns a span into a line number.
+    pub debugger: Option<Vec<u32>>,
+    /// Emit profiler instrumentation: per-function call count and wall time.
+    pub profiler: bool,
+}
+
+impl BuildOpts {
+    /// The shipping build.
+    pub fn release() -> BuildOpts {
+        BuildOpts {
+            profile: Profile::Release,
+            ..BuildOpts::default()
+        }
+    }
+    /// The development build: unoptimized, verified, overflow-checked.
+    pub fn debug() -> BuildOpts {
+        BuildOpts {
+            profile: Profile::Debug,
+            ..BuildOpts::default()
+        }
+    }
+    /// Add debugger instrumentation for the program text `src`.
+    pub fn with_debugger(mut self, src: &str) -> BuildOpts {
+        self.debugger = Some(line_starts(src));
+        self
+    }
+    /// Add profiler instrumentation.
+    pub fn with_profiler(mut self) -> BuildOpts {
+        self.profiler = true;
+        self
+    }
+    /// Is this a Debug build? The one question `is_debug()` and `debug_assert`
+    /// ask, so both answer from the same place the flags do.
+    pub fn is_debug(&self) -> bool {
+        self.profile == Profile::Debug
+    }
+}
+
+/// Compile the eligible functions for in-process JIT execution, as a **Release**
+/// build. See [`build_with`] to choose a profile.
 pub fn build(module: &AstModule) -> Result<Jit, String> {
-    build_inner(module, false, false, Vec::new())
+    build_with(module, &BuildOpts::release())
+}
+
+/// Compile for in-process JIT execution under `opts`.
+pub fn build_with(module: &AstModule, opts: &BuildOpts) -> Result<Jit, String> {
+    build_inner(module, opts)
 }
 
 /// Like [`build`], but emit native **debug instrumentation**: hooks into the
@@ -569,13 +681,15 @@ pub fn build(module: &AstModule) -> Result<Jit, String> {
 /// debugger (see `aurora-runtime`). `src` is the program text, for line mapping.
 /// The program still runs as real machine code — only instrumented.
 pub fn build_debug(module: &AstModule, src: &str) -> Result<Jit, String> {
-    build_inner(module, true, false, line_starts(src))
+    build_with(module, &BuildOpts::debug().with_debugger(src))
 }
 
 /// Like [`build`], but emit **profiler instrumentation**: each function records
 /// its call count and wall-clock time to the runtime profiler.
+///
+/// A profile measures the code that SHIPS, so this is a Release build.
 pub fn build_profile(module: &AstModule) -> Result<Jit, String> {
-    build_inner(module, false, true, Vec::new())
+    build_with(module, &BuildOpts::release().with_profiler())
 }
 
 /// Stack probing, applied identically to the JIT and the AOT object path.
@@ -592,23 +706,29 @@ const STACK_PROBE_FLAGS: &[(&str, &str)] = &[
     ("probestack_strategy", "inline"),
 ];
 
-fn build_inner(
-    module: &AstModule,
-    debug: bool,
-    profile: bool,
-    line_starts: Vec<u32>,
-) -> Result<Jit, String> {
-    let mut builder =
-        JITBuilder::with_flags(STACK_PROBE_FLAGS, cranelift_module::default_libcall_names())
-            .map_err(|e| format!("failed to create JIT: {e}"))?;
+/// The cranelift settings a profile asks for, beyond the stack probes every
+/// build gets. Applied IDENTICALLY to the JIT and the object path, so
+/// `aurorac run --release` and `aurorac build --release` are the same build.
+fn profile_flags(profile: Profile) -> &'static [(&'static str, &'static str)] {
+    match profile {
+        Profile::Release => &[("opt_level", "speed"), ("enable_verifier", "false")],
+        Profile::Debug => &[("opt_level", "none"), ("enable_verifier", "true")],
+    }
+}
+
+fn build_inner(module: &AstModule, opts: &BuildOpts) -> Result<Jit, String> {
+    let mut flags: Vec<(&str, &str)> = STACK_PROBE_FLAGS.to_vec();
+    flags.extend_from_slice(profile_flags(opts.profile));
+    let mut builder = JITBuilder::with_flags(&flags, cranelift_module::default_libcall_names())
+        .map_err(|e| format!("failed to create JIT: {e}"))?;
     register_host_symbols(&mut builder);
     let mut jmod = JITModule::new(builder);
     let module = monomorphized(module)?;
-    let (env, failed) = lower(&module, &mut jmod, false, debug, profile, line_starts)?;
+    let (env, failed) = lower(&module, &mut jmod, false, opts)?;
     jmod.finalize_definitions()
         .map_err(|e| format!("finalize: {e}"))?;
     Ok(Jit {
-        module: jmod,
+        module: Some(jmod),
         env,
         failed,
     })
@@ -642,6 +762,12 @@ fn line_starts(src: &str) -> Vec<u32> {
 // naming a runtime function that does not exist fails to COMPILE here.
 macro_rules! cl_ty {
     ($ptr:ident, I64) => {
+        types::I64
+    };
+    // A `bool` crosses the ABI as an i64 holding 0 or 1. It is a SEPARATE row
+    // type because the front end and the print/`str` lowering must know it is a
+    // bool (see `Cty::Bool`); the machine slot is the same.
+    ($ptr:ident, Bool) => {
         types::I64
     };
     ($ptr:ident, F64) => {
@@ -707,7 +833,7 @@ macro_rules! host_symbol {
 }
 
 macro_rules! gen_register_host_symbols {
-    ($([$kind:ident, $name:ident, $sym:ident, [$($p:ident),*], $ret:ident, $home:ident])*) => {
+    ($([$kind:ident, $name:ident, $sym:ident, [$($p:ident),*], $ret:ident, $home:ident $(, $world:ident)?])*) => {
         /// Register the addresses of every `aurora_*` host function with the JIT.
         fn register_host_symbols(builder: &mut JITBuilder) {
             $( host_symbol!(builder, $kind, $sym); )*
@@ -732,7 +858,7 @@ macro_rules! host_import {
 }
 
 macro_rules! gen_host_imports {
-    ($([$kind:ident, $name:ident, $sym:ident, [$($p:ident),*], $ret:ident, $home:ident])*) => {
+    ($([$kind:ident, $name:ident, $sym:ident, [$($p:ident),*], $ret:ident, $home:ident $(, $world:ident)?])*) => {
         /// Declare every runtime host function as an import in `jmod`, keyed by
         /// the name the call lowering looks it up by. An Aurora `str` argument
         /// is passed as the `Ptr, I64` pair its two slots hold.
@@ -807,6 +933,15 @@ fn register_ffi_symbols(builder: &mut JITBuilder) {
 /// (name -> reason). A non-empty map means the produced binary will silently do
 /// the wrong thing for those functions, so callers must surface it.
 pub fn build_object(module: &AstModule) -> Result<(Vec<u8>, HashMap<String, String>), String> {
+    build_object_with(module, &BuildOpts::release())
+}
+
+/// Emit a native object file under `opts`. Same profile flags as the JIT path,
+/// from the same table, so a Debug build is a Debug build whichever way it runs.
+pub fn build_object_with(
+    module: &AstModule,
+    opts: &BuildOpts,
+) -> Result<(Vec<u8>, HashMap<String, String>), String> {
     let mut flags = codegen::settings::builder();
     // Statically linked into an executable, not a shared object. On Windows the
     // PE links non-PIC absolute relocations fine. On Linux/macOS the system
@@ -814,12 +949,11 @@ pub fn build_object(module: &AstModule) -> Result<(Vec<u8>, HashMap<String, Stri
     // rejects absolute R_X86_64_64 relocations against symbols, so emit
     // position-independent code there (GOT/PLT-relative), which links into a PIE.
     let _ = flags.set("is_pic", if cfg!(windows) { "false" } else { "true" });
-    // AOT is the release path (`aurorac build`): optimize for speed. The JIT
-    // keeps Cranelift's default (fast compile) for quick `aurorac run` turnaround.
-    let _ = flags.set("opt_level", "speed");
-    // Not `let _ =`: a mistyped setting name would leave probing silently off,
-    // which is exactly the failure this is here to prevent.
-    for (k, v) in STACK_PROBE_FLAGS {
+    // Not `let _ =`: a mistyped setting name would leave probing (or the
+    // profile) silently off, which is exactly the failure this is here to
+    // prevent. Both the JIT and this path read `profile_flags`, so they cannot
+    // disagree about what a profile means.
+    for (k, v) in STACK_PROBE_FLAGS.iter().chain(profile_flags(opts.profile)) {
         flags
             .set(k, v)
             .map_err(|e| format!("cranelift setting `{k} = {v}`: {e}"))?;
@@ -832,7 +966,7 @@ pub fn build_object(module: &AstModule) -> Result<(Vec<u8>, HashMap<String, Stri
         .map_err(|e| format!("object builder: {e}"))?;
     let mut omod = ObjectModule::new(builder);
     let module = monomorphized(module)?;
-    let (_, failed) = lower(&module, &mut omod, true, false, false, Vec::new())?;
+    let (_, failed) = lower(&module, &mut omod, true, opts)?;
     let product = omod.finish();
     let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
     Ok((bytes, failed))
@@ -846,10 +980,12 @@ fn lower(
     module: &AstModule,
     jmod: &mut dyn Module,
     aot: bool,
-    debug: bool,
-    profile: bool,
-    line_starts: Vec<u32>,
+    opts: &BuildOpts,
 ) -> Result<(Env, HashMap<String, String>), String> {
+    let debug = opts.debugger.is_some();
+    let profile = opts.profiler;
+    let line_starts = opts.debugger.clone().unwrap_or_default();
+    let build_profile = opts.profile;
     let ptr_ty = jmod.target_config().pointer_type();
 
     let hosts = host_imports(jmod);
@@ -887,6 +1023,7 @@ fn lower(
     set_ty_consts_from_ast(module);
 
     let mut structs = HashMap::new();
+    let mut struct_defaults: HashMap<String, HashMap<String, Expr>> = HashMap::new();
     for item in &module.items {
         if let ItemKind::Struct(s) | ItemKind::Component(s) = &item.kind {
             if let StructBody::Named(fields) = &s.body {
@@ -898,6 +1035,13 @@ fn lower(
                     ));
                 }
                 structs.insert(s.name.name.clone(), layout);
+                let defaults: HashMap<String, Expr> = fields
+                    .iter()
+                    .filter_map(|f| f.default.clone().map(|d| (f.name.name.clone(), d)))
+                    .collect();
+                if !defaults.is_empty() {
+                    struct_defaults.insert(s.name.name.clone(), defaults);
+                }
             }
         }
     }
@@ -1253,6 +1397,7 @@ fn lower(
         fns,
         hosts,
         structs,
+        struct_defaults,
         enums,
         consts,
         const_stack: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -1271,6 +1416,7 @@ fn lower(
         pending_vstack: std::cell::RefCell::new(None),
         debug,
         profile,
+        build_profile,
         trait_types,
         line_starts,
     };
@@ -1384,6 +1530,7 @@ fn compile_body(
     let mut locals = Locals {
         scope: HashMap::new(),
         arenas: Vec::new(),
+        defers: Vec::new(),
         sret: None,
         epilogue: None,
         epilogue_used: false,
@@ -1571,6 +1718,7 @@ fn compile_lambda(
     let mut locals = Locals {
         scope: HashMap::new(),
         arenas: Vec::new(),
+        defers: Vec::new(),
         sret: None,
         epilogue: None,
         epilogue_used: false,
@@ -1664,6 +1812,7 @@ fn compile_system(
     let mut locals = Locals {
         scope: HashMap::new(),
         arenas: Vec::new(),
+        defers: Vec::new(),
         sret: None,
         epilogue: None,
         epilogue_used: false,
@@ -1739,14 +1888,55 @@ fn stub_body(ctx: &mut codegen::Context, sret: bool, ret_cty: &Cty, ptr: Type) {
     b.finalize();
 }
 
+/// A compiled entry point, BORROWED from the [`Jit`] whose code it is in.
+///
+/// The lifetime is the whole point. `Jit` frees its `JITModule` in `Drop`, so a
+/// function address that outlived the Jit would be a call into unmapped memory -
+/// and that obligation used to live in a comment beside a bare `*const u8`.
+/// Here the borrow checker holds it.
+struct Entry<'jit> {
+    ptr: *const u8,
+    arity: usize,
+    _owner: std::marker::PhantomData<&'jit Jit>,
+}
+
 pub struct Jit {
-    module: JITModule,
+    /// `Option` only so `Drop` can take the module BY VALUE:
+    /// `JITModule::free_memory` consumes it, and it is the only way
+    /// `cranelift-jit` releases the code and data it mapped.
+    ///
+    /// Nothing ever observes the `None` state - `module()` is the only reader
+    /// and `drop` is the only writer - so this is a move-out marker, not a
+    /// nullable field.
+    module: Option<JITModule>,
     env: Env,
     failed: HashMap<String, String>,
 }
 
+impl Drop for Jit {
+    /// Give the JIT's code and data memory back.
+    ///
+    /// Without this every `build()` leaked: LSan named `build_inner` in 169 leak
+    /// stacks, 1.9 MB in aurora-codegen's own lib test binary and about 4 KB per
+    /// module in every codegen integration binary. Unbounded for anything that
+    /// compiles more than once - a language server, hot reload, a tool walking a
+    /// directory of programs.
+    ///
+    /// # Safety
+    /// `free_memory` requires that no compiled function is called afterwards.
+    /// That is what [`Entry`]'s lifetime enforces: no address escapes a `&self`
+    /// method, so none can outlive the `Jit` being dropped here.
+    fn drop(&mut self) {
+        if let Some(m) = self.module.take() {
+            unsafe { m.free_memory() };
+        }
+    }
+}
+
 impl Jit {
-    fn entry_ptr(&self, name: &str, want_int: bool) -> Result<(*const u8, usize), String> {
+    /// The address of a compiled all-`i64` (or all-`f64`) entry point, borrowed
+    /// from this `Jit`.
+    fn entry_ptr(&self, name: &str, want_int: bool) -> Result<Entry<'_>, String> {
         if let Some(reason) = self.failed.get(name) {
             return Err(format!("`{name}` did not compile: {reason}"));
         }
@@ -1765,14 +1955,22 @@ impl Jit {
                 "`{name}` is not callable through this entry helper"
             ));
         }
-        Ok((
-            self.module.get_finalized_function(info.id),
-            info.params.len(),
-        ))
+        Ok(Entry {
+            ptr: self.module().get_finalized_function(info.id),
+            arity: info.params.len(),
+            _owner: std::marker::PhantomData,
+        })
+    }
+
+    /// The module, which is only ever `None` inside `drop`.
+    fn module(&self) -> &JITModule {
+        self.module
+            .as_ref()
+            .expect("the JIT module is taken only by Drop")
     }
 
     pub fn call_i64(&self, name: &str, args: &[i64]) -> Result<i64, String> {
-        let (ptr, arity) = self.entry_ptr(name, true)?;
+        let Entry { ptr, arity, .. } = self.entry_ptr(name, true)?;
         if args.len() != arity {
             return Err(format!("`{name}` expects {arity} args, got {}", args.len()));
         }
@@ -1793,7 +1991,7 @@ impl Jit {
     }
 
     pub fn call_f64(&self, name: &str, args: &[f64]) -> Result<f64, String> {
-        let (ptr, arity) = self.entry_ptr(name, false)?;
+        let Entry { ptr, arity, .. } = self.entry_ptr(name, false)?;
         if args.len() != arity {
             return Err(format!("`{name}` expects {arity} args, got {}", args.len()));
         }
@@ -1847,6 +2045,14 @@ struct Locals {
     /// exactly as an open query loop has to be closed: a scope that gives its
     /// memory back only on the happy path is a leak with extra steps.
     arenas: Vec<(String, Value, Value)>,
+    /// `defer <expr>` statements still owed, innermost-block last.
+    ///
+    /// A defer runs when the scope it was written in EXITS, on every path out -
+    /// normal completion, `break`, `continue` and `return` - and in LIFO order,
+    /// exactly like `arenas` above, which is the same shape of obligation. It
+    /// used to be a hard backend error, so `defer` was a keyword with a grammar
+    /// production that no compiled program could contain.
+    defers: Vec<Expr>,
     /// For an sret (aggregate-returning) function: the caller's result pointer
     /// and the return type, so an early `return <aggregate>` can copy into it.
     sret: Option<(Value, Cty)>,
@@ -1888,6 +2094,17 @@ struct LoopFrame {
     /// releases exactly those opened inside it - the same reasoning as
     /// `query_depth`, for the same class of leak.
     arena_depth: usize,
+    /// Defers owed when this loop was entered, so `break`/`continue` runs
+    /// exactly those written inside it - same reasoning as `arena_depth`.
+    defer_depth: usize,
+    /// Where `break <expr>` puts the loop's value, and its type.
+    ///
+    /// `Some` only for a `loop { .. }` whose body contains a value-bearing
+    /// `break` - a `while`/`for` completes without one, so it has no value to
+    /// carry (the interpreter agrees: `while` yields Unit, `loop` yields the
+    /// break value). Before this existed the loop's result was a hardcoded
+    /// `iconst 0` and `let v = loop { break 77 }` compiled to 0.
+    value: Option<(Variable, Cty)>,
     /// Is this loop itself a query loop?
     ///
     /// If it is, its own exit block closes its set - so a `break` TO it must
@@ -1896,6 +2113,49 @@ struct LoopFrame {
     /// immediately and which it did.
     is_query: bool,
 }
+
+/// The first value-bearing `break` that belongs to THIS loop.
+///
+/// A `break` inside a NESTED loop belongs to that loop, and one inside a closure
+/// body belongs to a loop in the closure, so neither is descended into. Built on
+/// `aurora_ast::visit`, which has no catch-all arm - a new expression form
+/// therefore cannot hide a `break` from this without breaking the build.
+fn first_break_value(body: &Block) -> Option<&Expr> {
+    struct Find<'a> {
+        found: Option<&'a Expr>,
+    }
+    impl<'a> aurora_ast::Visitor<'a> for Find<'a> {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if self.found.is_some() {
+                return;
+            }
+            match &e.kind {
+                ExprKind::Break(Some(x)) => self.found = Some(x),
+                ExprKind::Loop(_)
+                | ExprKind::While { .. }
+                | ExprKind::For { .. }
+                | ExprKind::Closure { .. } => {}
+                _ => aurora_ast::visit::walk_expr(self, e),
+            }
+        }
+    }
+    let mut f = Find { found: None };
+    aurora_ast::Visitor::visit_block(&mut f, body);
+    f.found
+}
+
+/// Trap codes for the aborts this backend emits. The host function called just
+/// before each one exits the process, so the trap itself is unreachable - it is
+/// the terminator the block still needs. Naming them means a disassembly says
+/// WHICH abort a `ud2` belongs to.
+const TRAP_NO_MATCH: TrapCode = match TrapCode::user(1) {
+    Some(t) => t,
+    None => TrapCode::HEAP_OUT_OF_BOUNDS,
+};
+const TRAP_OVERFLOW: TrapCode = match TrapCode::user(2) {
+    Some(t) => t,
+    None => TrapCode::HEAP_OUT_OF_BOUNDS,
+};
 
 /// Close `n` open query loops, innermost first.
 ///
@@ -2142,7 +2402,7 @@ fn emit_dbg_value(
         return;
     }
     match cty {
-        Cty::I64 => {
+        Cty::I64 | Cty::Bool | Cty::Char => {
             if let Ok((ptr, len)) = emit_str_data(m, b, env, name) {
                 let f = m.declare_func_in_func(env.hosts["dbg_var"], b.func);
                 b.ins().call(f, &[ptr, len, val]);
@@ -2249,7 +2509,12 @@ fn tr_block(
     // still persist - only NAME resolution is unwound. A name declared inside a block and
     // referenced after it is now a compile error, as it should be.
     let outer = l.scope.clone();
-    let result = tr_block_inner(m, b, l, env, block);
+    let ddepth = l.defers.len();
+    let result = tr_block_inner(m, b, l, env, block, ddepth);
+    // The obligations this block recorded are discharged (or, on a diverging
+    // path, were discharged by whatever diverged). Either way they are no longer
+    // owed, so the stack unwinds with the scope.
+    l.defers.truncate(ddepth);
     l.scope = outer;
     result
 }
@@ -2260,6 +2525,7 @@ fn tr_block_inner(
     l: &mut Locals,
     env: &Env,
     block: &Block,
+    ddepth: usize,
 ) -> Result<Term, String> {
     for stmt in &block.stmts {
         if env.debug {
@@ -2305,10 +2571,14 @@ fn tr_block_inner(
                     return Ok(Term::Diverged);
                 }
             }
-            Stmt::Defer(_) => return Err("`defer` is not supported by the JIT".into()),
+            // Recorded, not emitted: a `defer` runs when the SCOPE exits, on
+            // every path out, which is below and in `break`/`continue`/`return`.
+            Stmt::Defer(e) => l.defers.push(e.clone()),
         }
     }
-    match &block.tail {
+    // The tail is evaluated FIRST and the defers run after it, so a defer can
+    // clean up something the block's value was computed from.
+    let term = match &block.tail {
         Some(e) => {
             if env.debug {
                 emit_dbg_stmt(m, b, env, env.line_of(e.span.lo));
@@ -2318,13 +2588,43 @@ fn tr_block_inner(
             if let ExprKind::If(ifx) = &e.kind {
                 if ifx.else_branch.is_none() {
                     tr_stmt_if(m, b, l, env, ifx)?;
-                    return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
+                    Term::Val(b.ins().iconst(types::I64, 0), Cty::I64)
+                } else {
+                    tr_expr(m, b, l, env, e)?
                 }
+            } else {
+                tr_expr(m, b, l, env, e)?
             }
-            tr_expr(m, b, l, env, e)
         }
-        None => Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64)),
+        None => Term::Val(b.ins().iconst(types::I64, 0), Cty::I64),
+    };
+    // A diverging tail already left through `return`/`break`/`continue`, and
+    // each of those ran the defers it was leaving.
+    if let Term::Val(..) = term {
+        run_defers(m, b, l, env, ddepth)?;
     }
+    Ok(term)
+}
+
+/// Emit every `defer` owed above `depth`, innermost first (LIFO).
+///
+/// The stack is NOT truncated: this only emits code onto the path being lowered,
+/// and other paths out of the same scope still owe the same obligations.
+fn run_defers(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    l: &mut Locals,
+    env: &Env,
+    depth: usize,
+) -> Result<(), String> {
+    if l.defers.len() <= depth {
+        return Ok(());
+    }
+    let owed: Vec<Expr> = l.defers[depth..].iter().rev().cloned().collect();
+    for e in &owed {
+        tr_expr(m, b, l, env, e)?;
+    }
+    Ok(())
 }
 
 /// Bind a `let` pattern (a simple name or a tuple destructure).
@@ -2428,7 +2728,10 @@ fn tr_expr(
 ) -> Result<Term, String> {
     let (v, t) = match &e.kind {
         ExprKind::Int(n, _) => (b.ins().iconst(types::I64, *n as i64), Cty::I64),
-        ExprKind::Bool(x) => (b.ins().iconst(types::I64, *x as i64), Cty::I64),
+        ExprKind::Bool(x) => (b.ins().iconst(types::I64, *x as i64), Cty::Bool),
+        // A `char` is its Unicode scalar value in an integer slot, with its own
+        // static type so it PRINTS as a character rather than a number.
+        ExprKind::Char(c) => (b.ins().iconst(types::I64, *c as u32 as i64), Cty::Char),
         ExprKind::Float(x, suffix) => match suffix {
             Some(FloatTy::F32) => (b.ins().f32const(*x as f32), Cty::F32),
             _ => (b.ins().f64const(*x), Cty::F64),
@@ -2701,7 +3004,7 @@ fn tr_expr(
                 UnOp::Not => {
                     let zero = b.ins().iconst(types::I64, 0);
                     let c = b.ins().icmp(IntCC::Equal, xv, zero);
-                    (b.ins().uextend(types::I64, c), Cty::I64)
+                    (b.ins().uextend(types::I64, c), Cty::Bool)
                 }
                 // An aggregate is already held as a pointer to its storage, so
                 // `&x` / `&mut x` IS that pointer - the marker's job is to say
@@ -2748,6 +3051,8 @@ fn tr_expr(
                 continue_to: header,
                 break_to: exit,
                 cont_used: std::rc::Rc::new(std::cell::Cell::new(false)),
+                value: None,
+                defer_depth: l.defers.len(),
                 query_depth: l.query_depth,
                 arena_depth: l.arenas.len(),
                 is_query: false,
@@ -2767,12 +3072,30 @@ fn tr_expr(
             // reachable from a `break`, so it is dead if the loop has none.
             let header = b.create_block();
             let exit = b.create_block();
+            // A `loop` IS value-bearing: `let v = loop { .. break 77 }` is 77.
+            // The type is fixed here, before the body is lowered, because every
+            // `break` has to agree on it - so it is read off the first
+            // value-bearing `break` this loop owns.
+            let value = match first_break_value(body) {
+                Some(e) => {
+                    let scope: HashMap<String, Cty> = l
+                        .scope
+                        .iter()
+                        .map(|(k, (_, c))| (k.clone(), c.clone()))
+                        .collect();
+                    let cty = infer_cty(e, &scope, env).unwrap_or(Cty::I64);
+                    Some((b.declare_var(cty.clif(env.ptr_ty)), cty))
+                }
+                None => None,
+            };
             b.ins().jump(header, &[]);
             b.switch_to_block(header);
             l.loops.push(LoopFrame {
                 continue_to: header,
                 break_to: exit,
                 cont_used: std::rc::Rc::new(std::cell::Cell::new(false)),
+                value: value.clone(),
+                defer_depth: l.defers.len(),
                 query_depth: l.query_depth,
                 arena_depth: l.arenas.len(),
                 is_query: false,
@@ -2785,14 +3108,58 @@ fn tr_expr(
             b.seal_block(header);
             b.switch_to_block(exit);
             b.seal_block(exit);
-            (b.ins().iconst(types::I64, 0), Cty::I64)
+            match value {
+                // Every edge into `exit` is a `break`, and every `break` defines
+                // this variable, so the read is always dominated by a write.
+                Some((var, cty)) => (b.use_var(var), cty),
+                None => (b.ins().iconst(types::I64, 0), Cty::I64),
+            }
         }
         ExprKind::Break(opt) => {
-            // Evaluate any break value for its side effects (value-bearing
-            // `break expr` is not yet wired to a loop result).
-            if let Some(x) = opt {
-                val(m, b, l, env, x)?;
+            // The loop's value, if this loop has one. A `while`/`for` does not
+            // (it can finish without ever breaking, and the interpreter yields
+            // Unit for it), so there a break value is evaluated for its side
+            // effects only - which is exactly what the interpreter does.
+            let slot = l
+                .loops
+                .last()
+                .ok_or("`break` used outside of a loop")?
+                .value
+                .clone();
+            match (&slot, opt) {
+                (Some((var, cty)), Some(x)) => {
+                    let (xv, xt) = val(m, b, l, env, x)?;
+                    let xv = if &xt == cty {
+                        xv
+                    } else if xt.is_scalar() && cty.is_scalar() {
+                        cast(b, xv, &xt, cty)?
+                    } else {
+                        return Err(format!(
+                            "`break` yields `{xt:?}` but this loop's value is `{cty:?}` (JIT)"
+                        ));
+                    };
+                    let var = *var;
+                    b.def_var(var, xv);
+                }
+                // A bare `break` out of a value-bearing loop: the loop still has
+                // to produce something on this edge, and zero is the only
+                // answer nothing else names.
+                (Some((var, cty)), None) => {
+                    let z = zero_scalar(b, cty);
+                    let var = *var;
+                    b.def_var(var, z);
+                }
+                (None, Some(x)) => {
+                    val(m, b, l, env, x)?;
+                }
+                (None, None) => {}
             }
+            let ddepth = l
+                .loops
+                .last()
+                .ok_or("`break` used outside of a loop")?
+                .defer_depth;
+            run_defers(m, b, l, env, ddepth)?;
             let frame = l.loops.last().ok_or("`break` used outside of a loop")?;
             let target = frame.break_to;
             // Everything opened SINCE the target loop. A query loop's own set is
@@ -2809,6 +3176,12 @@ fn tr_expr(
             return Ok(Term::Diverged);
         }
         ExprKind::Continue => {
+            let ddepth = l
+                .loops
+                .last()
+                .ok_or("`continue` used outside of a loop")?
+                .defer_depth;
+            run_defers(m, b, l, env, ddepth)?;
             let frame = l.loops.last().ok_or("`continue` used outside of a loop")?;
             frame.cont_used.set(true);
             let target = frame.continue_to;
@@ -2821,8 +3194,15 @@ fn tr_expr(
         ExprKind::For { pat, iter, body } => return tr_for(m, b, l, env, pat, iter, body),
         ExprKind::Call { callee, args, .. } => return tr_call(m, b, l, env, callee, args),
         ExprKind::Block(block) => return tr_block(m, b, l, env, block),
+        // `unsafe { .. }` is a block that turns OFF front-end checks; it changes
+        // nothing about lowering. Every other walker in the tree (typeck, moves,
+        // regions, escape, walk, the interpreter) already said so; this backend
+        // was the one that could not compile the keyword at all.
+        ExprKind::Unsafe(block) => return tr_block(m, b, l, env, block),
         ExprKind::If(ifx) => return tr_value_if(m, b, l, env, ifx),
-        ExprKind::Struct { path, fields, .. } => return tr_struct(m, b, l, env, path, fields),
+        ExprKind::Struct { path, fields, base } => {
+            return tr_struct(m, b, l, env, path, fields, base.as_deref())
+        }
         ExprKind::Tuple(items) => return tr_tuple(m, b, l, env, items),
         ExprKind::Array(items) => return tr_array(m, b, l, env, items),
         ExprKind::ArrayRepeat { value, count } => {
@@ -2835,6 +3215,9 @@ fn tr_expr(
                 Some(inner) => val(m, b, l, env, inner)?.0,
                 None => b.ins().iconst(types::I64, 0),
             };
+            // Every `defer` this return is leaving, innermost first - the value
+            // is already computed, so a defer cannot change it.
+            run_defers(m, b, l, env, 0)?;
             // Every query loop this return is leaving. A callee's own loops are
             // balanced within it, so only THIS function's are open here.
             end_queries(m, b, env, l.query_depth);
@@ -2858,6 +3241,15 @@ fn tr_expr(
     Ok(Term::Val(v, t))
 }
 
+/// A struct or enum-variant literal.
+///
+/// `base` is the `..expr` spread. Three sources fill a field, most specific
+/// first: the literal's own initializer, then `..base`, then the declaration's
+/// default. Anything left has no value at all, and that is an internal error -
+/// typeck raises E0302 for it - not a zero. Silently zeroing it is what made
+/// `Cfg { hp: 900, ..base }` come back with dmg = 0 from a compiled program and
+/// dmg = 12 from every other tool.
+#[allow(clippy::too_many_arguments)]
 fn tr_struct(
     m: &mut dyn Module,
     b: &mut FunctionBuilder,
@@ -2865,6 +3257,7 @@ fn tr_struct(
     env: &Env,
     path: &aurora_ast::Path,
     fields: &[aurora_ast::FieldInit],
+    base: Option<&Expr>,
 ) -> Result<Term, String> {
     // Enum struct-variant `Enum::Variant { field: .. }`.
     if let Some((enm, idx)) = env.enum_variant(path) {
@@ -2874,13 +3267,36 @@ fn tr_struct(
         let ptr = alloc(b, env, slots);
         let tag = b.ins().iconst(types::I64, idx as i64);
         store_at(b, ptr, 0, tag);
-        for (i, (fname, _)) in var_fields.iter().enumerate() {
+        // `..base` on an enum literal: the base is the same enum, and only the
+        // fields of THIS variant are copied.
+        let base_ptr = match base {
+            Some(e) => Some(val(m, b, l, env, e)?.0),
+            None => None,
+        };
+        for (i, (fname, fcty)) in var_fields.iter().enumerate() {
             let init = fields
                 .iter()
                 .find(|fi| Some(&fi.name.name) == fname.as_ref());
-            let v = match init.and_then(|fi| fi.value.as_ref()) {
-                Some(e) => val(m, b, l, env, e)?.0,
-                None => b.ins().iconst(types::I64, 0),
+            let v = match init {
+                Some(fi) => match fi.value.as_ref() {
+                    Some(e) => val(m, b, l, env, e)?.0,
+                    // shorthand `{ x }` -> the variable `x`
+                    None => {
+                        let (var, _) = l.scope.get(&fi.name.name).cloned().ok_or_else(|| {
+                            format!("unknown field init `{}` in JIT", fi.name.name)
+                        })?;
+                        b.use_var(var)
+                    }
+                },
+                None => match base_ptr {
+                    Some(bp) => load_at(b, bp, 1 + i, fcty.clif(env.ptr_ty)),
+                    None => {
+                        return Err(format!(
+                            "internal: enum variant field `{}` has no initializer and no `..base`                              (typeck should have reported E0302)",
+                            fname.clone().unwrap_or_else(|| i.to_string())
+                        ))
+                    }
+                },
             };
             store_at(b, ptr, 1 + i, v);
         }
@@ -2910,43 +3326,77 @@ fn tr_struct(
         .clone();
     let cty = Cty::Struct(name.clone());
     let ptr = alloc(b, env, agg_slots(env, &cty));
+    // The base is evaluated ONCE, before any field, so `Cfg { hp: 1, ..f() }`
+    // calls `f` once no matter how many fields it fills.
+    let base_ptr = match base {
+        Some(e) => {
+            let (bv, bt) = val(m, b, l, env, e)?;
+            if bt != cty {
+                return Err(format!(
+                    "`..base` in a `{name}` literal has type `{bt:?}`, not `{name}` (JIT)"
+                ));
+            }
+            Some(bv)
+        }
+        None => None,
+    };
+    let defaults = env.struct_defaults.get(&name);
     let mut off = 0u32;
     for (fname, fcty) in &layout {
         let init = fields.iter().find(|fi| &fi.name.name == fname);
-        match init.and_then(|fi| fi.value.as_ref()) {
-            Some(e) => {
-                let (v, _) = val(m, b, l, env, e)?;
-                if fcty.is_scalar() {
-                    store_b(b, ptr, off, v);
-                } else {
-                    copy_agg(b, env, ptr, off, v, fcty);
-                }
-            }
-            None => match init {
+        // Most specific source first: the literal, then `..base`, then the
+        // declared default. Nothing left is an internal error - never a zero.
+        let written = match init {
+            Some(fi) => match fi.value.as_ref() {
+                Some(e) => Some(val(m, b, l, env, e)?.0),
                 // shorthand `{ x }` -> variable `x`
-                Some(fi) => {
+                None => {
                     let (var, _) = l
                         .scope
                         .get(&fi.name.name)
                         .cloned()
                         .ok_or_else(|| format!("unknown field init `{}`", fi.name.name))?;
-                    let v = b.use_var(var);
-                    if fcty.is_scalar() {
-                        store_b(b, ptr, off, v);
-                    } else {
-                        copy_agg(b, env, ptr, off, v, fcty);
-                    }
+                    Some(b.use_var(var))
                 }
-                None if fcty.is_scalar() => {
-                    let z = zero_scalar(b, fcty);
-                    store_b(b, ptr, off, z);
-                }
-                None => return Err("missing aggregate field in JIT".into()),
             },
+            None => None,
+        };
+        let v = match written {
+            Some(v) => v,
+            None => match base_ptr {
+                // A base field is a place someone else still names, so an
+                // aggregate one is copied by `copy_agg` below exactly like an
+                // explicit initializer; here we only take its address.
+                Some(bp) => sub_place(b, env, bp, off, fcty),
+                None => match defaults.and_then(|d| d.get(fname)) {
+                    Some(dexpr) => val(m, b, l, env, dexpr)?.0,
+                    None => {
+                        return Err(format!(
+                            "internal: field `{fname}` of `{name}` has no initializer, no                              `..base` and no declared default (typeck should have reported E0302)"
+                        ))
+                    }
+                },
+            },
+        };
+        if fcty.is_scalar() {
+            store_b(b, ptr, off, v);
+        } else {
+            copy_agg(b, env, ptr, off, v, fcty);
         }
         off += byte_size(env, fcty);
     }
     Ok(Term::Val(ptr, cty))
+}
+
+/// The value of the field at `off` inside the aggregate at `base`: the loaded
+/// scalar, or the ADDRESS of a nested aggregate (which is how an aggregate
+/// value is represented everywhere in this backend).
+fn sub_place(b: &mut FunctionBuilder, env: &Env, base: Value, off: u32, cty: &Cty) -> Value {
+    if cty.is_scalar() {
+        load_b(b, base, off, cty.clif(env.ptr_ty))
+    } else {
+        agg_ptr(b, base, off)
+    }
 }
 
 fn tr_tuple(
@@ -3245,6 +3695,8 @@ fn tr_for(
         continue_to: step,
         break_to: exit,
         cont_used: cont_used.clone(),
+        value: None,
+        defer_depth: l.defers.len(),
         query_depth: l.query_depth,
         arena_depth: l.arenas.len(),
         is_query: false,
@@ -3381,12 +3833,27 @@ fn tr_match(
         b.seal_block(next_blk);
     }
 
-    // Non-exhaustive fall-through: provide a default so the merge is well-formed.
-    if let Some((v, cty)) = &result {
-        let z = zero_scalar(b, cty);
-        b.def_var(*v, z);
+    // Nothing matched. This used to define the result as zero and CARRY ON,
+    // which is the dangerous half of a missing exhaustiveness check: the
+    // program keeps running on a value nobody wrote, and the interpreter - which
+    // raised "no match arm matched the value" - disagreed silently. The
+    // exhaustiveness CHECK belongs to typeck; this is the backstop for the hole
+    // in it, and a backstop that defines an answer is not one.
+    let f = m.declare_func_in_func(env.hosts["no_match"], b.func);
+    b.ins().call(f, &[]);
+    // `aurora_no_match` exits the process, so whatever terminates this block is
+    // unreachable - but the block still needs a terminator, and `merge` still
+    // needs to be well formed. When some arm produced a value, `merge` already
+    // has that predecessor and a `trap` here says exactly what this path is.
+    // When NO arm did (every arm diverged), `merge` would have no predecessors
+    // at all, and reading a variable in a block nothing reaches is not something
+    // the SSA builder can answer - so this edge keeps it reachable. Nothing can
+    // observe the difference: the call above does not return.
+    if result.is_some() {
+        b.ins().trap(TRAP_NO_MATCH);
+    } else {
+        b.ins().jump(merge, &[]);
     }
-    b.ins().jump(merge, &[]);
 
     b.switch_to_block(merge);
     b.seal_block(merge);
@@ -3460,8 +3927,19 @@ fn bind_pattern(
         PatKind::TupleStruct { path, elems } => {
             let (enm, idx) = env.enum_variant(path).ok_or("not an enum variant")?;
             let fields = env.enums[&enm].variants[idx].fields.clone();
+            // A pattern with MORE elements than the variant has fields used to
+            // fall back to `Cty::I64` and load slot `1 + i` anyway - a read past
+            // the end of the value's storage, from a program the front end had
+            // already accepted. The arity is known here; refuse instead.
+            if elems.len() > fields.len() {
+                return Err(format!(
+                    "pattern binds {} field(s) of `{enm}` variant {idx}, which has {} (JIT)",
+                    elems.len(),
+                    fields.len()
+                ));
+            }
             for (i, ep) in elems.iter().enumerate() {
-                let fcty = fields.get(i).map(|f| f.1.clone()).unwrap_or(Cty::I64);
+                let fcty = fields[i].1.clone();
                 let pv = load_at(b, sv, 1 + i, fcty.clif(env.ptr_ty));
                 if let PatKind::Binding { name, .. } = &ep.kind {
                     bind_name(b, l, env, name.name.clone(), pv, fcty);
@@ -3671,6 +4149,8 @@ fn tr_query_loop(
         continue_to: step,
         break_to: exit,
         cont_used: cont_used.clone(),
+        value: None,
+        defer_depth: l.defers.len(),
         query_depth: l.query_depth,
         arena_depth: l.arenas.len(),
         // This one IS a query loop: its exit block closes its own set, so a
@@ -3681,6 +4161,31 @@ fn tr_query_loop(
     // anything nested inside it is one deeper - and a `return` or a `break` out
     // of here has to close it on the way.
     l.query_depth += 1;
+    // THE `where` FILTER, as a guard on the entity, after its bindings exist.
+    //
+    // `QueryExpr::filter` is in the grammar, parsed, name-resolved, and honoured
+    // by the interpreter - and this backend never read it. `grep -n filter` had
+    // no hit anywhere in the query lowering, so every COMPILED program iterated
+    // the unfiltered match set. Measured: entities with x = 1, 2, 3 and
+    // `for p in query<&Pos> where p.x > 2 { n += 1 }` printed 3.
+    //
+    // HERE and not in `query_begin`, and that is the design decision rather than
+    // a convenience: the filter is a language expression over the loop's own
+    // bindings, so it cannot be evaluated until they are bound. Making it a
+    // match-set filter would mean handing an arbitrary expression to the runtime
+    // and putting it in the query cache's key.
+    //
+    // After `loops.push` and the `query_depth` bump, so a filter containing
+    // `continue`, `break` or a nested query is lowered against THIS loop.
+    // False jumps to `step` - exactly where `continue` goes - so the entity is
+    // skipped and the next one is tried.
+    if let Some(filter) = &q.filter {
+        let (cond, _) = val(m, b, l, env, filter)?;
+        let keep = b.create_block();
+        b.ins().brif(cond, keep, &[], step, &[]);
+        b.switch_to_block(keep);
+        b.seal_block(keep);
+    }
     let term = tr_block(m, b, l, env, body)?;
     l.query_depth -= 1;
     l.loops.pop();
@@ -3744,6 +4249,8 @@ fn loop_count(
         continue_to: step,
         break_to: exit,
         cont_used: cont_used.clone(),
+        value: None,
+        defer_depth: l.defers.len(),
         query_depth: l.query_depth,
         arena_depth: l.arenas.len(),
         is_query: false,
@@ -3871,6 +4378,35 @@ fn cond_addr(m: &mut dyn Module, b: &mut FunctionBuilder, env: &Env, si: usize) 
     }
 }
 
+/// The `n`th argument of a builtin call, or a diagnostic instead of a panic.
+///
+/// 64 sites in `tr_call`'s builtin dispatch wrote `args[n]` directly, and 34 of
+/// the table's `special` rows reached one of them with no arity check in front.
+/// A short call therefore panicked `aurorac` ITSELF with a Rust
+/// `index out of bounds` and a backtrace - while `aurorac check` printed
+/// "ok: checked 1 item(s), no errors" for the same file, which breaks the
+/// invariant ARCHITECTURE.md states, that `check` compiles the same program
+/// `run` and `build` do.
+///
+/// The RULE lives in one place (the arity guard at the top of the builtin
+/// dispatch, driven off `Builtin::arity`); this is only what makes reading an
+/// argument incapable of aborting the compiler even if some future row escapes
+/// that guard. A compiler that panics on bad input reports its own stack
+/// instead of the user's mistake.
+fn arg_at<'a>(
+    name: &str,
+    args: &'a [aurora_ast::Arg],
+    n: usize,
+) -> Result<&'a aurora_ast::Arg, String> {
+    args.get(n).ok_or_else(|| {
+        format!(
+            "`{name}` needs at least {} argument(s), but the call passes {}",
+            n + 1,
+            args.len()
+        )
+    })
+}
+
 fn tr_call(
     m: &mut dyn Module,
     b: &mut FunctionBuilder,
@@ -3953,6 +4489,60 @@ fn tr_call(
             .unwrap_or_default()
     };
 
+    // ONE ARITY GUARD, for every builtin the table can describe.
+    //
+    // 34 `special` rows indexed `args[N]` in their own lowering with nothing in
+    // front of it, so `navmesh_build()` - no arguments - panicked the compiler
+    // with a Rust `index out of bounds`, and `aurorac check` reported the same
+    // file as clean. One guard here, reading the ARITY OFF THE TABLE, is what
+    // makes a new builtin covered the day its row lands instead of the day
+    // somebody remembers to add a case.
+    //
+    // `Builtin::arity` answers `None` for a row whose call the table does not
+    // fully describe; those fall through exactly as before, and `arg_at` below
+    // keeps them from aborting the process. It answers for more rows as the
+    // table gains the types to describe them, and this guard covers each one
+    // the moment it does, with no edit here.
+    //
+    // Skipped when a user function owns the name: a program may define `fn
+    // len(a, b)` of its own, and refusing it against a builtin's arity would be
+    // a new bug in place of the old one.
+    if !env.fns.contains_key(&name) {
+        if let Some(want) = aurora_abi::lookup(name.as_str()).and_then(|r| r.arity()) {
+            if args.len() != want {
+                return Err(format!(
+                    "`{name}` takes {want} argument(s), but the call passes {}",
+                    args.len()
+                ));
+            }
+        }
+    }
+
+    // The two surface handles on the build profile. Both are decided HERE, at
+    // compile time, so `is_debug()` is a constant and `debug_assert(..)` emits
+    // nothing at all in a Release build - not even the evaluation of its
+    // argument, which is the whole reason it is not just `assert`.
+    if name == "is_debug" {
+        if !args.is_empty() {
+            return Err("`is_debug()` takes no arguments".into());
+        }
+        let v = b
+            .ins()
+            .iconst(types::I64, i64::from(env.build_profile == Profile::Debug));
+        return Ok(Term::Val(v, Cty::Bool));
+    }
+    if name == "debug_assert" {
+        if args.len() != 1 {
+            return Err("`debug_assert(cond)` takes exactly one argument".into());
+        }
+        if env.build_profile == Profile::Debug {
+            let (cv, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+            let f = m.declare_func_in_func(env.hosts["assert"], b.func);
+            b.ins().call(f, &[cv]);
+        }
+        return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
+    }
+
     if name == "print" || name == "println" {
         emit_print(m, b, l, env, args)?;
         if name == "println" {
@@ -3996,7 +4586,7 @@ fn tr_call(
     // Data builtins with string arguments and/or string results.
     // `read_file(path) -> str` (out-param [ptr,len] like substr).
     if name == "read_file" {
-        let (pp, pl) = str_arg(m, b, l, env, &args[0].value)?;
+        let (pp, pl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let out = alloc(b, env, 2);
         let f = m.declare_func_in_func(env.hosts["read_file"], b.func);
         b.ins().call(f, &[out, pp, pl]);
@@ -4004,8 +4594,8 @@ fn tr_call(
     }
     // `write_file(path, contents) -> 1|0`.
     if name == "write_file" {
-        let (pp, pl) = str_arg(m, b, l, env, &args[0].value)?;
-        let (dp, dl) = str_arg(m, b, l, env, &args[1].value)?;
+        let (pp, pl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (dp, dl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["write_file"], b.func);
         let call = b.ins().call(f, &[pp, pl, dp, dl]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
@@ -4034,10 +4624,10 @@ fn tr_call(
     }
     // `r3d_capture_size(path, w, h) -> 1|0`.
     if name == "r3d_capture_size" {
-        let (pp, pl) = str_arg(m, b, l, env, &args[0].value)?;
-        let (w, wt) = val(m, b, l, env, &args[1].value)?;
+        let (pp, pl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (w, wt) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let w = cast(b, w, &wt, &Cty::I64)?;
-        let (h, ht) = val(m, b, l, env, &args[2].value)?;
+        let (h, ht) = val(m, b, l, env, &arg_at(&name, args, 2)?.value)?;
         let h = cast(b, h, &ht, &Cty::I64)?;
         let f = m.declare_func_in_func(env.hosts["r3d_capture_size"], b.func);
         let call = b.ins().call(f, &[pp, pl, w, h]);
@@ -4045,15 +4635,15 @@ fn tr_call(
     }
     // `json_get(h, key)` / `json_has(h, key)` -> i64.
     if name == "json_get" || name == "json_has" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
-        let (kp, kl) = str_arg(m, b, l, env, &args[1].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (kp, kl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts[name.as_str()], b.func);
         let call = b.ins().call(f, &[h, kp, kl]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
     }
     // `json_str(h)` / `json_to_str(h)` -> str.
     if name == "json_str" || name == "json_to_str" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let out = alloc(b, env, 2);
         let f = m.declare_func_in_func(env.hosts[name.as_str()], b.func);
         b.ins().call(f, &[out, h]);
@@ -4061,8 +4651,8 @@ fn tr_call(
     }
     // `json_key(h, i) -> str`.
     if name == "json_key" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
-        let (idx, _) = val(m, b, l, env, &args[1].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (idx, _) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let out = alloc(b, env, 2);
         let f = m.declare_func_in_func(env.hosts["json_key"], b.func);
         b.ins().call(f, &[out, h, idx]);
@@ -4070,9 +4660,9 @@ fn tr_call(
     }
     // `json_set(h, key, child)` / `json_set_bool(h, key, b)` (both end in i64).
     if name == "json_set" || name == "json_set_bool" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
-        let (kp, kl) = str_arg(m, b, l, env, &args[1].value)?;
-        let (v, vt) = val(m, b, l, env, &args[2].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (kp, kl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
+        let (v, vt) = val(m, b, l, env, &arg_at(&name, args, 2)?.value)?;
         let v = cast(b, v, &vt, &Cty::I64)?;
         let f = m.declare_func_in_func(env.hosts[name.as_str()], b.func);
         b.ins().call(f, &[h, kp, kl, v]);
@@ -4080,9 +4670,9 @@ fn tr_call(
     }
     // `json_set_num(h, key, x)`.
     if name == "json_set_num" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
-        let (kp, kl) = str_arg(m, b, l, env, &args[1].value)?;
-        let (v, vt) = val(m, b, l, env, &args[2].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (kp, kl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
+        let (v, vt) = val(m, b, l, env, &arg_at(&name, args, 2)?.value)?;
         let v = cast(b, v, &vt, &Cty::F64)?;
         let f = m.declare_func_in_func(env.hosts["json_set_num"], b.func);
         b.ins().call(f, &[h, kp, kl, v]);
@@ -4090,25 +4680,25 @@ fn tr_call(
     }
     // `json_set_str(h, key, s)`.
     if name == "json_set_str" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
-        let (kp, kl) = str_arg(m, b, l, env, &args[1].value)?;
-        let (sp, sl) = str_arg(m, b, l, env, &args[2].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (kp, kl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
+        let (sp, sl) = str_arg(m, b, l, env, &arg_at(&name, args, 2)?.value)?;
         let f = m.declare_func_in_func(env.hosts["json_set_str"], b.func);
         b.ins().call(f, &[h, kp, kl, sp, sl]);
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
     }
     // `json_push_str(h, s)`.
     if name == "json_push_str" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
-        let (sp, sl) = str_arg(m, b, l, env, &args[1].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (sp, sl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["json_push_str"], b.func);
         b.ins().call(f, &[h, sp, sl]);
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
     }
     // `json_write(h, path) -> 1|0`.
     if name == "json_write" {
-        let (h, _) = val(m, b, l, env, &args[0].value)?;
-        let (pp, pl) = str_arg(m, b, l, env, &args[1].value)?;
+        let (h, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (pp, pl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["json_write"], b.func);
         let call = b.ins().call(f, &[h, pp, pl]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
@@ -4125,8 +4715,8 @@ fn tr_call(
     // `net_set_bot_name(i, "...")` - host sets bot i's replicated display name.
     if name == "net_set_bot_name" {
         if args.len() == 2 {
-            let (idx, _) = val(m, b, l, env, &args[0].value)?;
-            let (ptr, len) = str_arg(m, b, l, env, &args[1].value)?;
+            let (idx, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+            let (ptr, len) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
             let f = m.declare_func_in_func(env.hosts["net_set_bot_name"], b.func);
             b.ins().call(f, &[idx, ptr, len]);
         }
@@ -4137,11 +4727,11 @@ fn tr_call(
     if name == "draw_text" {
         // draw_text(x, y, text, px, color)
         if args.len() == 5 {
-            let (x, _) = val(m, b, l, env, &args[0].value)?;
-            let (y, _) = val(m, b, l, env, &args[1].value)?;
-            let (tp, tl) = str_arg(m, b, l, env, &args[2].value)?;
-            let (px, _) = val(m, b, l, env, &args[3].value)?;
-            let (col, _) = val(m, b, l, env, &args[4].value)?;
+            let (x, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+            let (y, _) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
+            let (tp, tl) = str_arg(m, b, l, env, &arg_at(&name, args, 2)?.value)?;
+            let (px, _) = val(m, b, l, env, &arg_at(&name, args, 3)?.value)?;
+            let (col, _) = val(m, b, l, env, &arg_at(&name, args, 4)?.value)?;
             let f = m.declare_func_in_func(env.hosts["draw_text"], b.func);
             b.ins().call(f, &[x, y, tp, tl, px, col]);
         }
@@ -4153,7 +4743,7 @@ fn tr_call(
         name.as_str(),
         "r3d_clip_rig" | "r3d_clip_add" | "r3d_clip_root"
     ) {
-        let (ptr, len) = str_arg(m, b, l, env, &args[0].value)?;
+        let (ptr, len) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let f = m.declare_func_in_func(env.hosts[name.as_str()], b.func);
         b.ins().call(f, &[ptr, len]);
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
@@ -4161,8 +4751,8 @@ fn tr_call(
 
     // Two strings, returning nothing: a bone rename, an atlas by material name.
     if matches!(name.as_str(), "r3d_bone_map" | "r3d_material_texture") {
-        let (ap, al) = str_arg(m, b, l, env, &args[0].value)?;
-        let (bp, bl) = str_arg(m, b, l, env, &args[1].value)?;
+        let (ap, al) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (bp, bl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts[name.as_str()], b.func);
         b.ins().call(f, &[ap, al, bp, bl]);
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
@@ -4170,8 +4760,8 @@ fn tr_call(
 
     // `r3d_load_part(path, host) -> i64`: a string and a handle.
     if name == "r3d_load_part" {
-        let (ptr, len) = str_arg(m, b, l, env, &args[0].value)?;
-        let (host, _) = val(m, b, l, env, &args[1].value)?;
+        let (ptr, len) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (host, _) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["r3d_load_part"], b.func);
         let call = b.ins().call(f, &[ptr, len, host]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
@@ -4199,23 +4789,23 @@ fn tr_call(
 
     // String operations on `Str` values.
     if name == "char_at" {
-        let (sp, sl) = str_arg(m, b, l, env, &args[0].value)?;
-        let (iv, _) = val(m, b, l, env, &args[1].value)?;
+        let (sp, sl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (iv, _) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["str_char_at"], b.func);
         let call = b.ins().call(f, &[sp, sl, iv]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
     }
     if name == "starts_with" {
-        let (sp, sl) = str_arg(m, b, l, env, &args[0].value)?;
-        let (pp, pl) = str_arg(m, b, l, env, &args[1].value)?;
+        let (sp, sl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (pp, pl) = str_arg(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let f = m.declare_func_in_func(env.hosts["str_starts_with"], b.func);
         let call = b.ins().call(f, &[sp, sl, pp, pl]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
     }
     if name == "substr" {
-        let (sp, sl) = str_arg(m, b, l, env, &args[0].value)?;
-        let (start, _) = val(m, b, l, env, &args[1].value)?;
-        let (n, _) = val(m, b, l, env, &args[2].value)?;
+        let (sp, sl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (start, _) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
+        let (n, _) = val(m, b, l, env, &arg_at(&name, args, 2)?.value)?;
         let out = alloc(b, env, 2);
         let f = m.declare_func_in_func(env.hosts["str_substr"], b.func);
         b.ins().call(f, &[out, sp, sl, start, n]);
@@ -4224,12 +4814,12 @@ fn tr_call(
 
     // `par_for(out_array, closure)` — fill `out[i] = closure(i)` across threads.
     if name == "par_for" {
-        let (out, oct) = val(m, b, l, env, &args[0].value)?;
+        let (out, oct) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let n = match &oct {
             Cty::Array(_, n) => *n as i64,
             _ => return Err("par_for expects an array as its first argument in JIT".into()),
         };
-        let (cl, _) = val(m, b, l, env, &args[1].value)?;
+        let (cl, _) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let fn_ptr = load_at(b, cl, 0, env.ptr_ty);
         let env_ptr = load_at(b, cl, 1, env.ptr_ty);
         let nv = b.ins().iconst(types::I64, n);
@@ -4242,12 +4832,12 @@ fn tr_call(
     // take an `[f64; N]` vertex array (N/3 vertices, xyz each) and an `[i64; M]`
     // triangle-index array; the counts are derived from the array lengths.
     if name == "navmesh_build" || name == "phys3d_add_trimesh" {
-        let (vp, vt) = val(m, b, l, env, &args[0].value)?;
+        let (vp, vt) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let vcount = match &vt {
             Cty::Array(_, n) => (*n as i64) / 3,
             _ => return Err(format!("{name} expects an [f64; N] vertex array in JIT")),
         };
-        let (ip, it) = val(m, b, l, env, &args[1].value)?;
+        let (ip, it) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let icount = match &it {
             Cty::Array(_, n) => *n as i64,
             _ => return Err(format!("{name} expects an [i64; M] index array in JIT")),
@@ -4262,8 +4852,8 @@ fn tr_call(
     // `gpu_compute(wgsl, arr)` — run a compute shader over an `[f64; n]` array
     // in place on the GPU; returns the (mutated) array.
     if name == "gpu_compute" {
-        let (wp, wl) = str_arg(m, b, l, env, &args[0].value)?;
-        let (arr, at) = val(m, b, l, env, &args[1].value)?;
+        let (wp, wl) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (arr, at) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let n = match &at {
             Cty::Array(_, n) => *n as i64,
             _ => return Err("gpu_compute expects an array argument in JIT".into()),
@@ -4276,13 +4866,13 @@ fn tr_call(
 
     // Networking builtins (reliable UDP messaging).
     if name == "net_bind" {
-        let (port, _) = val(m, b, l, env, &args[0].value)?;
+        let (port, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let f = m.declare_func_in_func(env.hosts["net_bind"], b.func);
         let call = b.ins().call(f, &[port]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
     }
     if name == "net_send" {
-        let (p, len) = str_arg(m, b, l, env, &args[0].value)?;
+        let (p, len) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let f = m.declare_func_in_func(env.hosts["net_send"], b.func);
         let call = b.ins().call(f, &[p, len]);
         return Ok(Term::Val(b.inst_results(call)[0], Cty::I64));
@@ -4293,8 +4883,8 @@ fn tr_call(
     // the port never reached the runtime and the host alone was parsed as a socket address -
     // "127.0.0.1" is not one, so every call failed. It takes the same shape as net_join now.
     if name == "net_connect" || name == "net_join" {
-        let (p, len) = str_arg(m, b, l, env, &args[0].value)?;
-        let (port, pt) = val(m, b, l, env, &args[1].value)?;
+        let (p, len) = str_arg(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let (port, pt) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
         let port = if pt == Cty::F32 || pt == Cty::F64 {
             b.ins().fcvt_to_sint_sat(types::I64, port)
         } else {
@@ -4334,7 +4924,7 @@ fn tr_call(
                 }
             }
         }
-        let (cl, _) = val(m, b, l, env, &args[0].value)?;
+        let (cl, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let fn_ptr = load_at(b, cl, 0, env.ptr_ty);
         let env_ptr = load_at(b, cl, 1, env.ptr_ty);
         let to_i = |b: &mut FunctionBuilder, v: Value, t: &Cty| {
@@ -4344,8 +4934,8 @@ fn tr_call(
                 v
             }
         };
-        let (sl, slt) = val(m, b, l, env, &args[1].value)?;
-        let (il, ilt) = val(m, b, l, env, &args[2].value)?;
+        let (sl, slt) = val(m, b, l, env, &arg_at(&name, args, 1)?.value)?;
+        let (il, ilt) = val(m, b, l, env, &arg_at(&name, args, 2)?.value)?;
         let sl = to_i(b, sl, &slt);
         let il = to_i(b, il, &ilt);
         let f = m.declare_func_in_func(env.hosts["net_sim"], b.func);
@@ -4373,7 +4963,7 @@ fn tr_call(
                 }
             }
         }
-        let (cl, _) = val(m, b, l, env, &args[0].value)?;
+        let (cl, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let fn_ptr = load_at(b, cl, 0, env.ptr_ty);
         let env_ptr = load_at(b, cl, 1, env.ptr_ty);
         let f = m.declare_func_in_func(env.hosts["net_serve"], b.func);
@@ -4406,7 +4996,7 @@ fn tr_call(
     // `net_send_input(input_array)` - submit this tick's input blob from an
     // `[f64; n]` array (the length is taken from the array type).
     if name == "net_send_input" {
-        let (arr, at) = val(m, b, l, env, &args[0].value)?;
+        let (arr, at) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let n = match &at {
             Cty::Array(_, n) => *n as i64,
             _ => return Err("net_send_input expects an [f64; n] array in JIT".into()),
@@ -4420,7 +5010,7 @@ fn tr_call(
     // `save_settings(arr)` / `load_settings(arr)` - persist/restore an [f64; n] blob to
     // a fixed file. Length is taken from the array type (like net_send_input).
     if name == "save_settings" || name == "load_settings" {
-        let (arr, at) = val(m, b, l, env, &args[0].value)?;
+        let (arr, at) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let n = match &at {
             Cty::Array(_, n) => *n as i64,
             _ => return Err("save_settings/load_settings expect an [f64; n] array".into()),
@@ -4567,7 +5157,7 @@ fn tr_call(
         if args.is_empty() {
             return Err("attach needs an entity: attach(e, C { .. }) (JIT)".into());
         }
-        let (e, _) = val(m, b, l, env, &args[0].value)?;
+        let (e, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         for a in &args[1..] {
             let (cptr, cty) = val(m, b, l, env, &a.value)?;
             let Cty::Struct(cname) = &cty else {
@@ -4588,7 +5178,7 @@ fn tr_call(
         if args.is_empty() {
             return Err("detach needs an entity: detach(e, C) (JIT)".into());
         }
-        let (e, _) = val(m, b, l, env, &args[0].value)?;
+        let (e, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         for a in &args[1..] {
             let ExprKind::Path(p) = &a.value.kind else {
                 return Err("detach names a component type, not a value (JIT)".into());
@@ -4604,7 +5194,7 @@ fn tr_call(
         return Ok(Term::Val(e, Cty::I64));
     }
     if name == "despawn" {
-        let (e, _) = val(m, b, l, env, &args[0].value)?;
+        let (e, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let f = m.declare_func_in_func(env.hosts["despawn"], b.func);
         b.ins().call(f, &[e]);
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
@@ -4614,7 +5204,7 @@ fn tr_call(
     // Deliberately a question you have to ask: every other use of a stale handle
     // is loud, so code that keeps one has to say so.
     if name == "entity_alive" {
-        let (e, _) = val(m, b, l, env, &args[0].value)?;
+        let (e, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
         let f = m.declare_func_in_func(env.hosts["entity_alive"], b.func);
         let call = b.ins().call(f, &[e]);
         let n = b.inst_results(call)[0];
@@ -4826,7 +5416,13 @@ fn tr_call(
                 return Ok(Term::Val(v, Cty::Str));
             }
             let out = alloc(b, env, 2);
-            if t == Cty::F32 || t == Cty::F64 {
+            if t == Cty::Bool {
+                let f = m.declare_func_in_func(env.hosts["bool_to_str"], b.func);
+                b.ins().call(f, &[out, v]);
+            } else if t == Cty::Char {
+                let f = m.declare_func_in_func(env.hosts["char_to_str"], b.func);
+                b.ins().call(f, &[out, v]);
+            } else if t == Cty::F32 || t == Cty::F64 {
                 let v64 = if t == Cty::F32 {
                     b.ins().fpromote(types::F64, v)
                 } else {
@@ -4915,7 +5511,7 @@ fn assign(
                 None => rv,
                 Some(binop) => {
                     let cur = b.use_var(var);
-                    apply_bin(b, *binop, cur, vty, rv, rt)?.0
+                    apply_bin(m, b, env, *binop, cur, vty, rv, rt)?.0
                 }
             };
             if is_aggregate(&report_cty) {
@@ -4954,7 +5550,7 @@ fn assign(
                 None => rv,
                 Some(binop) => {
                     let cur = load_b(b, ptr, off, fcty.clif(env.ptr_ty));
-                    apply_bin(b, *binop, cur, fcty, rv, rt)?.0
+                    apply_bin(m, b, env, *binop, cur, fcty, rv, rt)?.0
                 }
             };
             store_b(b, ptr, off, newv);
@@ -4986,7 +5582,7 @@ fn assign(
                     let cur = b
                         .ins()
                         .load(elem.clif(env.ptr_ty), MemFlags::new(), addr, 0);
-                    apply_bin(b, *binop, cur, elem, rv, rt)?.0
+                    apply_bin(m, b, env, *binop, cur, elem, rv, rt)?.0
                 }
             };
             b.ins().store(MemFlags::new(), newv, addr, 0);
@@ -5039,6 +5635,14 @@ fn emit_print(
                 let len = load_at(b, v, 1, types::I64);
                 let f = m.declare_func_in_func(env.hosts["print_str"], b.func);
                 b.ins().call(f, &[dptr, len]);
+            } else if t == Cty::Bool {
+                // `true` / `false`, not `1` / `0`. One ABI row decides this for
+                // every backend and every tool.
+                let f = m.declare_func_in_func(env.hosts["print_bool"], b.func);
+                b.ins().call(f, &[v]);
+            } else if t == Cty::Char {
+                let f = m.declare_func_in_func(env.hosts["print_char"], b.func);
+                b.ins().call(f, &[v]);
             } else if t == Cty::F32 || t == Cty::F64 {
                 let v64 = if t == Cty::F32 {
                     b.ins().fpromote(types::F64, v)
@@ -5137,7 +5741,7 @@ fn tr_binary(
         b.ins().jump(merge, &[]);
         b.switch_to_block(merge);
         b.seal_block(merge);
-        return Ok((b.use_var(result), Cty::I64));
+        return Ok((b.use_var(result), Cty::Bool));
     }
 
     let (av, at) = val(m, b, l, env, a)?;
@@ -5161,9 +5765,30 @@ fn tr_binary(
                     let one = b.ins().iconst(types::I64, 1);
                     eq = b.ins().bxor(eq, one);
                 }
-                return Ok((eq, Cty::I64));
+                return Ok((eq, Cty::Bool));
             }
-            _ => return Err("unsupported string operator in JIT".into()),
+            // Byte-lexicographic ordering. These typecheck and the interpreter
+            // answers them, so a backend that refuses is a hole - `check` green
+            // plus a backend failure is not a third option.
+            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                let f = m.declare_func_in_func(env.hosts["str_cmp"], b.func);
+                let call = b.ins().call(f, &[ap, al, cp, cl]);
+                let ord = b.inst_results(call)[0];
+                let zero = b.ins().iconst(types::I64, 0);
+                let cc = match op {
+                    BinOp::Lt => IntCC::SignedLessThan,
+                    BinOp::Gt => IntCC::SignedGreaterThan,
+                    BinOp::Le => IntCC::SignedLessThanOrEqual,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                let c = b.ins().icmp(cc, ord, zero);
+                return Ok((b.ins().uextend(types::I64, c), Cty::Bool));
+            }
+            _ => {
+                return Err(format!(
+                    "`{op:?}` is not defined on `str` (JIT): only `+`, `==`, `!=` and ordering are"
+                ))
+            }
         }
     }
 
@@ -5205,11 +5830,196 @@ fn tr_binary(
             // fall through to apply_bin for the actual sdiv/srem
         }
     }
-    apply_bin(b, op, av, at, cv, ct)
+    // Structural equality on aggregates. typeck accepts `struct == struct`,
+    // tuples, arrays and enums, and the interpreter answers them structurally;
+    // this backend used to refuse to compile the program at all.
+    if matches!(op, BinOp::Eq | BinOp::Ne) && at == ct && is_aggregate(&at) {
+        let eq = emit_eq(m, b, env, av, cv, &at)?;
+        let v = if op == BinOp::Ne {
+            let one = b.ins().iconst(types::I64, 1);
+            b.ins().bxor(eq, one)
+        } else {
+            eq
+        };
+        return Ok((v, Cty::Bool));
+    }
+
+    apply_bin(m, b, env, op, av, at, cv, ct)
 }
 
-fn apply_bin(
+/// `a op c` with a Debug-build overflow check: the wrapping result on the happy
+/// path, and an abort through `fatal()` when the signed operation overflowed.
+///
+/// Emitted ONLY for [`Profile::Debug`]; a Release build has no branch at all.
+fn emit_checked_arith(
+    m: &mut dyn Module,
     b: &mut FunctionBuilder,
+    env: &Env,
+    op: BinOp,
+    av: Value,
+    cv: Value,
+) -> Result<Value, String> {
+    let (res, ovf) = match op {
+        BinOp::Add => b.ins().sadd_overflow(av, cv),
+        BinOp::Sub => b.ins().ssub_overflow(av, cv),
+        BinOp::Mul => b.ins().smul_overflow(av, cv),
+        _ => return Err(format!("`{op:?}` has no overflow check (JIT)")),
+    };
+    let what = match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        _ => "*",
+    };
+    let fail = b.create_block();
+    let ok = b.create_block();
+    b.ins().brif(ovf, fail, &[], ok, &[]);
+    b.switch_to_block(fail);
+    b.seal_block(fail);
+    let (ptr, len) = emit_str_data(m, b, env, what)?;
+    let f = m.declare_func_in_func(env.hosts["overflow"], b.func);
+    b.ins().call(f, &[ptr, len]);
+    // `aurora_overflow` exits the process; the block still needs a terminator.
+    b.ins().trap(TRAP_OVERFLOW);
+    b.switch_to_block(ok);
+    b.seal_block(ok);
+    Ok(res)
+}
+
+/// Structural equality, lowered inline: 1 if the two values are equal, else 0.
+///
+/// `a` and `c` are the VALUE for a scalar and the ADDRESS of the storage for
+/// everything else, which is how this backend represents every aggregate.
+/// Recursive, so nesting works, and enum payloads are compared per VARIANT -
+/// comparing the raw payload slots would read the slots a narrow variant never
+/// wrote.
+fn emit_eq(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    env: &Env,
+    a: Value,
+    c: Value,
+    cty: &Cty,
+) -> Result<Value, String> {
+    match cty {
+        Cty::I64 | Cty::Bool | Cty::Char => {
+            let e = b.ins().icmp(IntCC::Equal, a, c);
+            Ok(b.ins().uextend(types::I64, e))
+        }
+        Cty::F32 | Cty::F64 => {
+            let e = b.ins().fcmp(FloatCC::Equal, a, c);
+            Ok(b.ins().uextend(types::I64, e))
+        }
+        Cty::Str => {
+            let (ap, al) = (load_at(b, a, 0, env.ptr_ty), load_at(b, a, 1, types::I64));
+            let (cp, cl) = (load_at(b, c, 0, env.ptr_ty), load_at(b, c, 1, types::I64));
+            let f = m.declare_func_in_func(env.hosts["str_eq"], b.func);
+            let call = b.ins().call(f, &[ap, al, cp, cl]);
+            Ok(b.inst_results(call)[0])
+        }
+        Cty::Struct(n) => {
+            let fields = env
+                .structs
+                .get(n)
+                .cloned()
+                .ok_or_else(|| format!("unknown struct `{n}` in JIT"))?;
+            emit_eq_fields(m, b, env, a, c, fields.iter().map(|(_, t)| t.clone()))
+        }
+        Cty::Tuple(ts) => emit_eq_fields(m, b, env, a, c, ts.iter().cloned()),
+        Cty::Array(elem, n) => {
+            emit_eq_fields(m, b, env, a, c, std::iter::repeat_n((**elem).clone(), *n))
+        }
+        Cty::Enum(n) => {
+            let layout = env
+                .enums
+                .get(n)
+                .ok_or_else(|| format!("unknown enum `{n}` in JIT"))?;
+            let variants = layout.variants.clone();
+            let atag = load_at(b, a, 0, types::I64);
+            let ctag = load_at(b, c, 0, types::I64);
+            let result = b.declare_var(types::I64);
+            let same = b.ins().icmp(IntCC::Equal, atag, ctag);
+            let payload_b = b.create_block();
+            let done = b.create_block();
+            let diff_b = b.create_block();
+            b.ins().brif(same, payload_b, &[], diff_b, &[]);
+            b.switch_to_block(diff_b);
+            b.seal_block(diff_b);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.def_var(result, zero);
+            b.ins().jump(done, &[]);
+
+            // Same tag: compare THAT variant's fields. A chain rather than a
+            // jump table, because each arm compares a different shape.
+            b.switch_to_block(payload_b);
+            b.seal_block(payload_b);
+            let mut cur = payload_b;
+            for (i, v) in variants.iter().enumerate() {
+                let _ = cur;
+                let hit = b.create_block();
+                let miss = b.create_block();
+                let want = b.ins().iconst(types::I64, i as i64);
+                let is_i = b.ins().icmp(IntCC::Equal, atag, want);
+                b.ins().brif(is_i, hit, &[], miss, &[]);
+                b.switch_to_block(hit);
+                b.seal_block(hit);
+                let mut acc = b.ins().iconst(types::I64, 1);
+                for (slot, (_, fcty)) in v.fields.iter().enumerate() {
+                    let av = load_at(b, a, 1 + slot, fcty.clif(env.ptr_ty));
+                    let cvv = load_at(b, c, 1 + slot, fcty.clif(env.ptr_ty));
+                    let e = emit_eq(m, b, env, av, cvv, fcty)?;
+                    acc = b.ins().band(acc, e);
+                }
+                b.def_var(result, acc);
+                b.ins().jump(done, &[]);
+                b.switch_to_block(miss);
+                b.seal_block(miss);
+                cur = miss;
+            }
+            // Tags matched but named no variant: impossible unless the value was
+            // never constructed by this backend. Equal tags, no payload.
+            let one = b.ins().iconst(types::I64, 1);
+            b.def_var(result, one);
+            b.ins().jump(done, &[]);
+
+            b.switch_to_block(done);
+            b.seal_block(done);
+            Ok(b.use_var(result))
+        }
+        Cty::Dyn(_) | Cty::Fn(..) => Err(format!(
+            "`==` is not defined on `{cty:?}` (JIT): compare the data, not the vtable"
+        )),
+    }
+}
+
+/// AND together the field-by-field equality of an inline-laid-out aggregate.
+fn emit_eq_fields(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    env: &Env,
+    a: Value,
+    c: Value,
+    fields: impl Iterator<Item = Cty>,
+) -> Result<Value, String> {
+    let mut acc: Option<Value> = None;
+    let mut off = 0u32;
+    for fcty in fields {
+        let av = sub_place(b, env, a, off, &fcty);
+        let cv = sub_place(b, env, c, off, &fcty);
+        let e = emit_eq(m, b, env, av, cv, &fcty)?;
+        acc = Some(match acc {
+            None => e,
+            Some(prev) => b.ins().band(prev, e),
+        });
+        off += byte_size(env, &fcty);
+    }
+    Ok(acc.unwrap_or_else(|| b.ins().iconst(types::I64, 1)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_bin(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    env: &Env,
     op: BinOp,
     av: Value,
     at: Cty,
@@ -5219,7 +6029,16 @@ fn apply_bin(
     if at != ct || !at.is_scalar() {
         return Err("binary op needs matching scalar operands (JIT)".into());
     }
-    let is_float = at == Cty::F32 || at == Cty::F64;
+    let is_float = matches!(at, Cty::F32 | Cty::F64);
+    // THE one deliberate difference a profile makes. Release wraps (documented
+    // two's-complement semantics); Debug stops on the overflow, because a build
+    // whose job is to find bugs should not carry on with a wrong number.
+    if env.build_profile == Profile::Debug
+        && at.is_int()
+        && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+    {
+        return Ok((emit_checked_arith(m, b, env, op, av, cv)?, at));
+    }
     let v = match op {
         BinOp::Add if is_float => b.ins().fadd(av, cv),
         BinOp::Sub if is_float => b.ins().fsub(av, cv),
@@ -5257,7 +6076,7 @@ fn apply_bin(
                 };
                 b.ins().icmp(cc, av, cv)
             };
-            return Ok((b.ins().uextend(types::I64, cmp), Cty::I64));
+            return Ok((b.ins().uextend(types::I64, cmp), Cty::Bool));
         }
     };
     Ok((v, at))
@@ -5416,7 +6235,9 @@ fn ty_to_cty(kind: &TypeKind) -> Cty {
         {
             "f32" => Cty::F32,
             "f64" => Cty::F64,
-            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "bool" => Cty::I64,
+            "bool" => Cty::Bool,
+            "char" => Cty::Char,
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => Cty::I64,
             "str" | "String" => Cty::Str,
             // A struct/enum type: use the FULL module-qualified path (joined with `::`) so it
             // matches the flattened, mangled layout key (e.g. `world::World`). Primitives are
@@ -5564,10 +6385,9 @@ fn abi_cty(t: aurora_abi::Ty) -> Cty {
     match t {
         aurora_abi::Ty::F64 => Cty::F64,
         aurora_abi::Ty::Str => Cty::Str,
+        aurora_abi::Ty::Bool => Cty::Bool,
         // An `Arr` argument is an address at the call site, like `Ptr`.
-        aurora_abi::Ty::I64 | aurora_abi::Ty::Ptr | aurora_abi::Ty::Bool | aurora_abi::Ty::Arr => {
-            Cty::I64
-        }
+        aurora_abi::Ty::I64 | aurora_abi::Ty::Ptr | aurora_abi::Ty::Arr => Cty::I64,
     }
 }
 
@@ -5579,7 +6399,7 @@ fn ffi_layout_ok(c: &Cty, structs: &HashMap<String, Vec<(String, Cty)>>) -> bool
     match c {
         // `f32` leaves are allowed too: the aggregate is marshaled to C's packed
         // layout at the call site (see `marshal_to_c`).
-        Cty::I64 | Cty::F64 | Cty::F32 => true,
+        Cty::I64 | Cty::Bool | Cty::Char | Cty::F64 | Cty::F32 => true,
         Cty::Struct(n) => structs
             .get(n)
             .map(|fs| fs.iter().all(|(_, t)| ffi_layout_ok(t, structs)))
@@ -5622,7 +6442,7 @@ fn flatten_ffi(
     out: &mut Vec<(u32, u32, Cty)>,
 ) {
     match cty {
-        Cty::I64 | Cty::F64 => {
+        Cty::I64 | Cty::Bool | Cty::Char | Cty::F64 => {
             *c_off = align_up(*c_off, 8);
             out.push((*aurora_off, *c_off, cty.clone()));
             *c_off += 8;

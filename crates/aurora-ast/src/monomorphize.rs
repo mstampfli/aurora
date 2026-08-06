@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::visit::forwarded_values;
 use crate::{
     AssocItem, Block, Expr, ExprKind, FnDecl, ImplDecl, Item, ItemKind, MatchArm, Pat, PatKind,
     Stmt, StructBody, StructDecl, Type, TypeKind, Vis,
@@ -555,7 +556,24 @@ impl CtorCollect<'_> {
                 }
             }
             ExprKind::Return(Some(x)) | ExprKind::Break(Some(x)) => self.expr(x),
-            _ => {}
+            // A `where` FILTER IS AN EXPRESSION and it reaches the same names the rest of the body does.
+            ExprKind::Query(q) => {
+                if let Some(f) = &q.filter {
+                    self.expr(f);
+                }
+            }
+            ExprKind::Return(None)
+            | ExprKind::Break(None)
+            | ExprKind::Path(_)
+            | ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Str(_)
+            | ExprKind::Char(_)
+            | ExprKind::Bool(_)
+            | ExprKind::SelfExpr
+            | ExprKind::Dot(_)
+            | ExprKind::Continue
+            | ExprKind::Error => {}
         }
     }
 }
@@ -1170,7 +1188,33 @@ fn walk_expr_types_mut(e: &mut Expr, f: &mut impl FnMut(&mut Type)) {
         ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => walk_block_types_mut(b, f),
         ExprKind::Arena { body, .. } => walk_block_types_mut(body, f),
         ExprKind::Return(Some(x)) | ExprKind::Break(Some(x)) => walk_expr_types_mut(x, f),
-        _ => {}
+        // A range's ends are ordinary expressions.
+        ExprKind::Range { start, end, .. } => {
+            if let Some(x) = start {
+                walk_expr_types_mut(x, f);
+            }
+            if let Some(x) = end {
+                walk_expr_types_mut(x, f);
+            }
+        }
+        // A `where` FILTER IS AN EXPRESSION and it reaches the same names the rest of the body does.
+        ExprKind::Query(q) => {
+            if let Some(x) = &mut q.filter {
+                walk_expr_types_mut(x, f);
+            }
+        }
+        ExprKind::Return(None)
+        | ExprKind::Break(None)
+        | ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_)
+        | ExprKind::SelfExpr
+        | ExprKind::Dot(_)
+        | ExprKind::Continue
+        | ExprKind::Error => {}
     }
 }
 
@@ -1419,13 +1463,46 @@ fn remap_expr_enums(e: &mut Expr, remap: &HashMap<String, (String, Vec<String>)>
             remap_block_enums(body, remap);
         }
         ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => remap_block_enums(b, remap),
+        // AN ARENA BLOCK IS A BLOCK. Without this arm monomorphisation
+        // stopped dead at `arena t {`: `fn half(n) -> Opt<f64> { .. }` ran
+        // and printed 3.5, and the identical body wrapped in `arena t { }`
+        // failed with "cannot find function `Opt::Some`".
+        ExprKind::Arena { body, .. } => remap_block_enums(body, remap),
         ExprKind::Closure { body, .. } => remap_expr_enums(body, remap),
         ExprKind::Return(o) | ExprKind::Break(o) => {
             if let Some(x) = o {
                 remap_expr_enums(x, remap);
             }
         }
-        _ => {}
+        // A range's ends are ordinary expressions.
+        ExprKind::Range { start, end, .. } => {
+            if let Some(x) = start {
+                remap_expr_enums(x, remap);
+            }
+            if let Some(x) = end {
+                remap_expr_enums(x, remap);
+            }
+        }
+        // A `where` FILTER IS AN EXPRESSION and it reaches the same names the rest of the body does.
+        ExprKind::Query(q) => {
+            if let Some(x) = &mut q.filter {
+                remap_expr_enums(x, remap);
+            }
+        }
+        ExprKind::Spawn(args) => {
+            for a in args {
+                remap_expr_enums(&mut a.value, remap);
+            }
+        }
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::SelfExpr
+        | ExprKind::Dot(_)
+        | ExprKind::Continue
+        | ExprKind::Error => {}
     }
 }
 
@@ -1450,7 +1527,6 @@ fn guess_type(e: &Expr, gen: &Gen, vars: &HashMap<String, String>) -> Option<Str
         ExprKind::Int(..) | ExprKind::Bool(_) => Some("i64".to_string()),
         ExprKind::Float(..) => Some("f64".to_string()),
         ExprKind::Str(_) => Some("str".to_string()),
-        ExprKind::Paren(inner) => guess_type(inner, gen, vars),
         ExprKind::Cast(_, ty) => type_head(ty),
         // A variable whose type we've tracked (parameter / `let`).
         ExprKind::Path(p) if p.segments.len() == 1 => vars.get(&p.segments[0].ident.name).cloned(),
@@ -1466,7 +1542,10 @@ fn guess_type(e: &Expr, gen: &Gen, vars: &HashMap<String, String>) -> Option<Str
                 Some(name)
             }
         }
-        _ => None,
+        // Anything that merely forwards a value has that value's type. It named
+        // `(..)` alone, so `let a = { Box { v: 1 } }` guessed nothing and the
+        // generic was never instantiated.
+        _ => forwarded_values(e).find_map(|f| guess_type(f, gen, vars)),
     }
 }
 
@@ -1737,13 +1816,47 @@ fn subst_expr(e: &mut Expr, subst: &HashMap<String, String>) {
             subst_block(body, subst);
         }
         ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => subst_block(b, subst),
+        // AN ARENA BLOCK IS A BLOCK. Without this arm monomorphisation
+        // stopped dead at `arena t {`: `fn half(n) -> Opt<f64> { .. }` ran
+        // and printed 3.5, and the identical body wrapped in `arena t { }`
+        // failed with "cannot find function `Opt::Some`".
+        ExprKind::Arena { body, .. } => subst_block(body, subst),
         ExprKind::Closure { body, .. } => subst_expr(body, subst),
         ExprKind::Return(o) | ExprKind::Break(o) => {
             if let Some(x) = o {
                 subst_expr(x, subst);
             }
         }
-        _ => {}
+        // A range's ends are ordinary expressions.
+        ExprKind::Range { start, end, .. } => {
+            if let Some(x) = start {
+                subst_expr(x, subst);
+            }
+            if let Some(x) = end {
+                subst_expr(x, subst);
+            }
+        }
+        // A `where` FILTER IS AN EXPRESSION and it reaches the same names the rest of the body does.
+        ExprKind::Query(q) => {
+            if let Some(x) = &mut q.filter {
+                subst_expr(x, subst);
+            }
+        }
+        ExprKind::Spawn(args) => {
+            for a in args {
+                subst_expr(&mut a.value, subst);
+            }
+        }
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_)
+        | ExprKind::SelfExpr
+        | ExprKind::Dot(_)
+        | ExprKind::Continue
+        | ExprKind::Error => {}
     }
 }
 
@@ -1915,13 +2028,47 @@ fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted) {
             rewrite_block(body, gen, w);
         }
         ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => rewrite_block(b, gen, w),
+        // AN ARENA BLOCK IS A BLOCK. Without this arm monomorphisation
+        // stopped dead at `arena t {`: `fn half(n) -> Opt<f64> { .. }` ran
+        // and printed 3.5, and the identical body wrapped in `arena t { }`
+        // failed with "cannot find function `Opt::Some`".
+        ExprKind::Arena { body, .. } => rewrite_block(body, gen, w),
         ExprKind::Closure { body, .. } => rewrite_expr(body, gen, w),
         ExprKind::Return(o) | ExprKind::Break(o) => {
             if let Some(x) = o {
                 rewrite_expr(x, gen, w);
             }
         }
-        _ => {}
+        // A range's ends are ordinary expressions.
+        ExprKind::Range { start, end, .. } => {
+            if let Some(x) = start {
+                rewrite_expr(x, gen, w);
+            }
+            if let Some(x) = end {
+                rewrite_expr(x, gen, w);
+            }
+        }
+        // A `where` FILTER IS AN EXPRESSION and it reaches the same names the rest of the body does.
+        ExprKind::Query(q) => {
+            if let Some(x) = &mut q.filter {
+                rewrite_expr(x, gen, w);
+            }
+        }
+        ExprKind::Spawn(args) => {
+            for a in args {
+                rewrite_expr(&mut a.value, gen, w);
+            }
+        }
+        ExprKind::Path(_)
+        | ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::SelfExpr
+        | ExprKind::Dot(_)
+        | ExprKind::Continue
+        | ExprKind::Error => {}
     }
 }
 

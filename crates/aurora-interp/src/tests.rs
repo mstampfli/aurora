@@ -580,59 +580,590 @@ fn bitwise_builtins_work_in_interpreter() {
     assert_eq!(out("fn main() { println(shr(32, 2)) }"), "8\n");
 }
 
-// --- every raster row in the TABLE is handled here -----------------------
+// --- every Aurora-visible row in the TABLE, not just the raster ones -------
 //
 // The interpreter dispatches builtins from a hardcoded `match name`, which is a
 // second list of the same fact the ABI table already states. That is the exact
 // shape that shipped `fill_rect_alpha` as a table row the compiler refused to
-// find, and the standing audit recorded this crate as already drifted - it is
-// not, today, but nothing was making it agree.
+// find.
 //
-// So the test is DERIVED from the table: adding a `raster` row extends this
-// automatically, and it fails until the row has an arm. The call itself is
-// generated from the row's own parameter types, so a signature change cannot
-// leave the test calling the old shape.
+// This test used to filter to `Kind::Raster`, so it covered 7 rows and reported
+// nothing about the other 512. Measured with the table: 480 of the 519
+// Aurora-visible builtins have no arm at all, and a program calling one of them
+// dies at RUNTIME with "unknown function". `aurora-net`'s client prediction runs
+// this interpreter on a live game, so every one of those is a way for the client
+// and the server to disagree.
 //
-// Only the name has to resolve. Any other error - "no framebuffer", a bad index -
-// means dispatch found the arm, which is the whole question.
+// So the number is written down, as a list that may only SHRINK - the same
+// device `documentation_debt_only_shrinks` uses in `aurora-abi`. Implementing an
+// arm and forgetting to delete its entry fails too, so the list cannot rot.
+//
+// The call is generated from the row's own parameter types, so a signature
+// change cannot leave the test calling the old shape. Only the NAME has to
+// resolve: any other error means dispatch found the arm, which is the question.
+// Regenerating it when somebody adds a row: see
+// `.fleet/scratch/backends/regen_debt.py`, which only ever ADDS the names the
+// test just reported. A name that GAINS an arm is removed by the staleness half
+// below, not by that script.
+const NO_INTERPRETER_ARM: &[&str] = &[
+    "acos",
+    "ambience_stop",
+    "ambience_volume",
+    "asin",
+    "assert_msg",
+    "atan",
+    "atan2",
+    "audio_capture_save",
+    "audio_last_sound",
+    "audio_listener",
+    "audio_plays",
+    "audio_stop",
+    "audio_volume",
+    "char_at",
+    "draw_int",
+    "draw_text",
+    "exp",
+    "f32_blob",
+    "f32_blob_alive",
+    "f32_blob_free",
+    "f32_blob_len",
+    "f32_copy",
+    "f32_fill",
+    "f32_load",
+    "f32_store",
+    "fatal",
+    "fb_height",
+    "fb_width",
+    "file_exists",
+    "frame_dt",
+    "gpu_compute",
+    "gpu_render",
+    "grab_mouse",
+    "image_alive",
+    "image_diff",
+    "image_free",
+    "image_height",
+    "image_mean_luma",
+    "image_open",
+    "image_pixel",
+    "image_samples",
+    "image_width",
+    "inject_action",
+    "inject_char",
+    "inject_input",
+    "inject_key",
+    "inject_mouse_button",
+    "inject_mouse_move",
+    "inject_mouse_pos",
+    "inject_pad_axis",
+    "inject_pad_button",
+    "inject_pad_disconnect",
+    "inject_scroll",
+    "input_axis",
+    "input_bind",
+    "input_bind_also",
+    "input_binding",
+    "input_binding_at",
+    "input_binding_count",
+    "input_char",
+    "input_code",
+    "input_down",
+    "input_name",
+    "input_pressed",
+    "input_released",
+    "input_step",
+    "input_suppress",
+    "input_value",
+    "is_f64",
+    "is_i64",
+    "json_at",
+    "json_bool",
+    "json_free",
+    "json_get",
+    "json_has",
+    "json_int",
+    "json_key",
+    "json_kind",
+    "json_len",
+    "json_load",
+    "json_new_arr",
+    "json_new_obj",
+    "json_num",
+    "json_parse",
+    "json_push",
+    "json_push_num",
+    "json_push_str",
+    "json_set",
+    "json_set_bool",
+    "json_set_num",
+    "json_set_str",
+    "json_str",
+    "json_to_str",
+    "json_write",
+    "key_down",
+    "load_font",
+    "load_image",
+    "load_ppm",
+    "load_settings",
+    "load_sound",
+    "log",
+    "mouse_button",
+    "mouse_down",
+    "mouse_dx",
+    "mouse_dy",
+    "mouse_scroll",
+    "mouse_x",
+    "mouse_y",
+    "music_now",
+    "music_starts",
+    "music_stop",
+    "music_volume",
+    "nav3d_find",
+    "nav3d_init",
+    "nav3d_wall",
+    "nav3d_x",
+    "nav3d_y",
+    "nav3d_z",
+    "nav_find",
+    "nav_init",
+    "nav_wall",
+    "nav_x",
+    "nav_y",
+    "navmesh_build",
+    "navmesh_find",
+    "navmesh_x",
+    "navmesh_y",
+    "navmesh_z",
+    "net_bind",
+    "net_boom_count",
+    "net_boom_field",
+    "net_boom_source",
+    "net_booms_clear",
+    "net_bot_count",
+    "net_cfg_get",
+    "net_cfg_set",
+    "net_connect",
+    "net_connected",
+    "net_dedicated",
+    "net_dt_input_slot",
+    "net_fire",
+    "net_force_respawn",
+    "net_fx_count",
+    "net_fx_kind",
+    "net_fx_x",
+    "net_fx_y",
+    "net_fx_z",
+    "net_hit_player",
+    "net_hit_radius",
+    "net_hit_seq",
+    "net_hit_x",
+    "net_hit_y",
+    "net_hit_z",
+    "net_host",
+    "net_impulse_input_slot",
+    "net_interest",
+    "net_is_server",
+    "net_join",
+    "net_kill_count",
+    "net_kill_killer",
+    "net_kill_victim",
+    "net_kills_clear",
+    "net_leave",
+    "net_local_state",
+    "net_local_state_into",
+    "net_local_x",
+    "net_local_y",
+    "net_local_yaw",
+    "net_local_z",
+    "net_max_clients",
+    "net_melee",
+    "net_my_id",
+    "net_object_count",
+    "net_object_qw",
+    "net_object_qx",
+    "net_object_qy",
+    "net_object_qz",
+    "net_object_state",
+    "net_object_state_into",
+    "net_object_vx",
+    "net_object_vy",
+    "net_object_vz",
+    "net_object_x",
+    "net_object_y",
+    "net_object_z",
+    "net_owned_movement",
+    "net_player_count",
+    "net_player_id_at",
+    "net_player_input",
+    "net_player_input_into",
+    "net_player_meta",
+    "net_player_name_char",
+    "net_player_name_len",
+    "net_player_state",
+    "net_player_tag",
+    "net_player_x",
+    "net_player_y",
+    "net_player_yaw",
+    "net_player_z",
+    "net_projectile_intent",
+    "net_push_boom",
+    "net_push_impulse",
+    "net_push_kill",
+    "net_push_shot",
+    "net_recv",
+    "net_rejected",
+    "net_respawn_client",
+    "net_respawn_trigger_slot",
+    "net_send",
+    "net_send_input",
+    "net_send_input_blob",
+    "net_serve",
+    "net_server_hit_count",
+    "net_server_hit_shooter",
+    "net_server_hit_victim",
+    "net_server_hit_weapon",
+    "net_server_hit_x",
+    "net_server_hit_y",
+    "net_server_hit_z",
+    "net_server_hits_clear",
+    "net_server_projectile_count",
+    "net_server_projectile_kind",
+    "net_server_projectile_ox",
+    "net_server_projectile_oy",
+    "net_server_projectile_oz",
+    "net_server_projectile_shooter",
+    "net_server_projectile_vx",
+    "net_server_projectile_vy",
+    "net_server_projectile_vz",
+    "net_server_projectiles_clear",
+    "net_set_bot",
+    "net_set_bot_alive",
+    "net_set_bot_count",
+    "net_set_bot_input",
+    "net_set_bot_meta",
+    "net_set_bot_name",
+    "net_set_bot_state",
+    "net_set_fx",
+    "net_set_fx_count",
+    "net_set_local_state",
+    "net_set_local_state_from",
+    "net_set_meta",
+    "net_set_name",
+    "net_set_object",
+    "net_set_object_count",
+    "net_set_object_rot",
+    "net_set_object_size",
+    "net_set_object_state",
+    "net_set_object_state_from",
+    "net_set_object_vel",
+    "net_set_player_meta",
+    "net_set_tag",
+    "net_set_world",
+    "net_set_world_from",
+    "net_set_world_len",
+    "net_shot_count",
+    "net_shot_field",
+    "net_shot_shooter",
+    "net_shot_tolerance",
+    "net_shot_weapon",
+    "net_shots_clear",
+    "net_sim",
+    "net_spawn_at",
+    "net_spawn_input_slot",
+    "net_state",
+    "net_state_into",
+    "net_update",
+    "net_weapon",
+    "net_world",
+    "net_world_gen",
+    "net_world_into",
+    "net_world_len",
+    "now_ms",
+    "pad_axis",
+    "pad_button",
+    "pad_connected",
+    "pad_count",
+    "pad_rumble",
+    "par_for",
+    "parse_f64",
+    "parse_i64",
+    "phys3d_add_box",
+    "phys3d_add_box_rot",
+    "phys3d_add_capsule",
+    "phys3d_add_character",
+    "phys3d_add_model_collider",
+    "phys3d_add_sphere",
+    "phys3d_add_trimesh",
+    "phys3d_alive",
+    "phys3d_apply_force",
+    "phys3d_apply_impulse",
+    "phys3d_apply_torque",
+    "phys3d_character_blocking",
+    "phys3d_character_count",
+    "phys3d_character_solid",
+    "phys3d_debug_draw",
+    "phys3d_grounded",
+    "phys3d_hit_body",
+    "phys3d_hit_nx",
+    "phys3d_hit_ny",
+    "phys3d_hit_nz",
+    "phys3d_hit_x",
+    "phys3d_hit_y",
+    "phys3d_hit_z",
+    "phys3d_init",
+    "phys3d_move_character",
+    "phys3d_overlap_sphere",
+    "phys3d_overlap_world",
+    "phys3d_raycast",
+    "phys3d_raycast_ex",
+    "phys3d_raycast_full",
+    "phys3d_raycast_world",
+    "phys3d_remove",
+    "phys3d_rot_qw",
+    "phys3d_rot_qx",
+    "phys3d_rot_qy",
+    "phys3d_rot_qz",
+    "phys3d_separate_characters",
+    "phys3d_set_angvel",
+    "phys3d_set_pos",
+    "phys3d_set_rot",
+    "phys3d_set_vel",
+    "phys3d_spherecast",
+    "phys3d_step",
+    "phys3d_vel_x",
+    "phys3d_vel_y",
+    "phys3d_vel_z",
+    "phys3d_x",
+    "phys3d_y",
+    "phys3d_z",
+    "phys_add",
+    "phys_alive",
+    "phys_apply_force",
+    "phys_apply_impulse",
+    "phys_init",
+    "phys_raycast",
+    "phys_remove",
+    "phys_set_pos",
+    "phys_set_vel",
+    "phys_step",
+    "phys_vel_x",
+    "phys_vel_y",
+    "phys_x",
+    "phys_y",
+    "pin_frame_to_tick",
+    "play_ambience",
+    "play_music",
+    "play_noise",
+    "play_note",
+    "play_sound",
+    "play_sound_at",
+    "play_sound_handle",
+    "play_sound_handle_at",
+    "play_wav",
+    "r3d_anim_aim_upper",
+    "r3d_anim_blend",
+    "r3d_anim_blend_clip",
+    "r3d_anim_blend_space",
+    "r3d_anim_blend_weight",
+    "r3d_anim_clip",
+    "r3d_anim_clip_upper",
+    "r3d_anim_done",
+    "r3d_anim_done_upper",
+    "r3d_anim_play",
+    "r3d_anim_play_upper",
+    "r3d_anim_restart",
+    "r3d_anim_seek",
+    "r3d_anim_seek_upper",
+    "r3d_anim_speed",
+    "r3d_anim_stop_upper",
+    "r3d_anim_time",
+    "r3d_anim_update",
+    "r3d_begin",
+    "r3d_blur",
+    "r3d_bone_map",
+    "r3d_camera",
+    "r3d_camera_roll",
+    "r3d_capture",
+    "r3d_capture_size",
+    "r3d_clear",
+    "r3d_clear_lights",
+    "r3d_clear_pose",
+    "r3d_clip_add",
+    "r3d_clip_count",
+    "r3d_clip_duration",
+    "r3d_clip_index",
+    "r3d_clip_joint_basis",
+    "r3d_clip_joint_ok",
+    "r3d_clip_joint_world",
+    "r3d_clip_name",
+    "r3d_clip_rig",
+    "r3d_clip_root",
+    "r3d_damage",
+    "r3d_debug_line",
+    "r3d_debug_skeleton",
+    "r3d_draw",
+    "r3d_draw_billboard",
+    "r3d_draw_flash",
+    "r3d_draw_on_joint",
+    "r3d_draw_quat",
+    "r3d_draw_scaled",
+    "r3d_draw_shield",
+    "r3d_draw_skinned",
+    "r3d_draw_tint",
+    "r3d_fog",
+    "r3d_free_model",
+    "r3d_frustum_cull",
+    "r3d_hide_joint",
+    "r3d_joint_basis",
+    "r3d_joint_dump",
+    "r3d_joint_index",
+    "r3d_joint_name",
+    "r3d_joint_pos",
+    "r3d_joint_world",
+    "r3d_light",
+    "r3d_load_assembly",
+    "r3d_load_character",
+    "r3d_load_model",
+    "r3d_load_part",
+    "r3d_make_box",
+    "r3d_make_box_emissive",
+    "r3d_make_box_sized",
+    "r3d_make_plane",
+    "r3d_make_sphere",
+    "r3d_make_sprite",
+    "r3d_material_count",
+    "r3d_material_name",
+    "r3d_material_texture",
+    "r3d_mesh_bytes",
+    "r3d_mesh_count",
+    "r3d_mesh_slots",
+    "r3d_model_centre",
+    "r3d_model_extent",
+    "r3d_part_add",
+    "r3d_point_light",
+    "r3d_point_shadows",
+    "r3d_pose_bone",
+    "r3d_present",
+    "r3d_root_dx",
+    "r3d_root_dy",
+    "r3d_root_dz",
+    "r3d_screen_x",
+    "r3d_screen_y",
+    "r3d_shadows",
+    "r3d_show_joints",
+    "r3d_sky",
+    "r3d_speedlines",
+    "r3d_ssao",
+    "r3d_texture_bytes",
+    "r3d_texture_count",
+    "r3d_viewmodel",
+    "r3d_yaw_rotate",
+    "rand",
+    "rand_int",
+    "rand_range",
+    "read_file",
+    "region_alloc",
+    "region_mark",
+    "region_named",
+    "region_new",
+    "region_release",
+    "region_reset",
+    "region_used",
+    "save_png",
+    "save_settings",
+    "scene_load",
+    "scene_save",
+    "set_fixed_dt",
+    "set_tick_rate",
+    "sleep_ms",
+    "sound_alive",
+    "sound_free",
+    "srand",
+    "starts_with",
+    "substr",
+    "surface_h",
+    "surface_w",
+    "sys_arg",
+    "sys_argc",
+    "sys_env",
+    "terrain_collider",
+    "terrain_color",
+    "terrain_draw",
+    "terrain_generate",
+    "terrain_height",
+    "terrain_load",
+    "terrain_origin_x",
+    "terrain_origin_z",
+    "terrain_save",
+    "terrain_size",
+    "terrain_spacing",
+    "text_width",
+    "tick_alpha",
+    "tick_count",
+    "tick_delta",
+    "tick_rate",
+    "window_fullscreen",
+    "window_open",
+    "window_present",
+    "write_file",
+];
+
+/// The Aurora source of a call to `name`, built from the row's own parameters.
+/// `Ptr` is plumbing a call site never spells, so it contributes no argument.
+fn generated_call(b: &aurora_abi::Builtin) -> String {
+    let mut args: Vec<String> = Vec::new();
+    for t in b.params {
+        match t {
+            aurora_abi::Ty::Ptr => {}
+            aurora_abi::Ty::F64 => args.push("1.0".to_string()),
+            aurora_abi::Ty::Bool => args.push("true".to_string()),
+            // A path inside the OS temp dir: `save_ppm` and friends are real
+            // implementations, and a test must not write into the repo.
+            aurora_abi::Ty::Str => args.push(format!(
+                "{:?}",
+                std::env::temp_dir()
+                    .join("aurora-interp-arm-probe.tmp")
+                    .to_string_lossy()
+            )),
+            aurora_abi::Ty::Arr => args.push("[1, 2]".to_string()),
+            aurora_abi::Ty::I64 => args.push("1".to_string()),
+        }
+    }
+    format!("fn main() {{ {}({}) }}", b.name, args.join(", "))
+}
+
 #[test]
-fn every_raster_builtin_has_an_interpreter_arm() {
+fn every_builtin_arm_debt_only_shrinks() {
+    let allowed: std::collections::HashSet<&str> = NO_INTERPRETER_ARM.iter().copied().collect();
     let mut missing: Vec<String> = Vec::new();
     let mut checked = 0;
     for name in aurora_abi::builtin_names() {
         let Some(b) = aurora_abi::lookup(name) else {
             continue;
         };
-        if b.kind != aurora_abi::Kind::Raster {
-            continue;
-        }
         checked += 1;
-        let args: Vec<String> = b
-            .params
-            .iter()
-            .map(|t| match t {
-                aurora_abi::Ty::F64 => "1.0".to_string(),
-                _ => "1".to_string(),
-            })
-            .collect();
-        let src = format!("fn main() {{ {}({}) }}", name, args.join(", "));
+        let src = generated_call(&b);
         let (module, diags) = aurora_parser::parse_str(&src);
+        // A snippet that does not PARSE must FAIL, never quietly count as
+        // covered - that is how a probe passes by not looking.
         assert!(
             !diags.iter().any(|d| d.is_error()),
             "generated program for `{name}` did not parse: {src}"
         );
         let (result, _out) = run(&module, "main");
-        if let Err(e) = result {
+        let absent = match &result {
             // `call_named` is what the catch-all falls through to, and it is the
             // one failure that means "this interpreter has never heard of it".
-            if e.contains("unknown function") {
-                missing.push(format!("{name}  ({e})"));
-            }
+            Err(e) => e.contains("unknown function"),
+            Ok(_) => false,
+        };
+        if absent && !allowed.contains(*name) {
+            missing.push(format!("{name}  ({})", result.unwrap_err()));
         }
     }
     assert!(
-        checked > 0,
-        "no raster rows found - the table lookup is broken"
+        checked > 100,
+        "only {checked} builtin rows found - the table lookup is broken"
     );
     // And the detector DETECTS. A test whose failure condition is a substring
     // match is worthless if the substring never appears - "a grep that finds
@@ -647,10 +1178,181 @@ fn every_raster_builtin_has_an_interpreter_arm() {
     );
     assert!(
         missing.is_empty(),
-        "{} raster builtin(s) in the ABI table have no arm in the interpreter's \
-         dispatch, so a program using them dies at runtime rather than at build \
-         time:\n  {}",
+        "{} builtin(s) in the ABI table have no arm in the interpreter's dispatch \
+         and are not on NO_INTERPRETER_ARM, so a program using them dies at \
+         runtime rather than at build time:\n  {}",
         missing.len(),
         missing.join("\n  ")
     );
+
+    // The list may only SHRINK: an entry that now HAS an arm has to go, or the
+    // debt list slowly becomes fiction.
+    let mut stale: Vec<&str> = Vec::new();
+    for name in NO_INTERPRETER_ARM {
+        let Some(b) = aurora_abi::lookup(name) else {
+            stale.push(name);
+            continue;
+        };
+        let (module, diags) = aurora_parser::parse_str(&generated_call(&b));
+        if diags.iter().any(|d| d.is_error()) {
+            continue;
+        }
+        let (result, _out) = run(&module, "main");
+        let absent = matches!(&result, Err(e) if e.contains("unknown function"));
+        if !absent {
+            stale.push(name);
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "{} name(s) on NO_INTERPRETER_ARM now resolve (or are not builtins at \
+         all). Delete them: {:?}",
+        stale.len(),
+        stale
+    );
+}
+
+// --- a query loop's iteration invariants ----------------------------------
+//
+// The interpreter is a LIVE backend: `aurora-net`'s client-side prediction runs
+// the same systems the server compiles, so a rule the two backends disagree
+// about is a rule the prediction gets wrong every time it matters. Each case
+// below states the answer the compiled backend gives, verified by running the
+// same program with `aurorac run`.
+
+/// An entity the body despawns is not visited again.
+///
+/// The match set is fixed when the loop opens - that is what makes spawning
+/// during iteration harmless - but losing qualification is not symmetric. The
+/// interpreter had no liveness concept at all: it ran the body for all five
+/// corpses, and its post-body write-back then re-created a component on each.
+#[test]
+fn despawning_during_a_query_loop_stops_the_loop_visiting_the_corpse() {
+    let src = "component A { v: i64 }
+    fn main() {
+        let mut n = 0
+        for i in 0..5 { spawn(A { v: i }) }
+        for (e, a) in query<Entity, &mut A> {
+            n += 1
+            for (f, b) in query<Entity, &A> { despawn(f) }
+        }
+        println(n)
+        println(entity_count())
+    }";
+    // `aurorac run`: 1 and 0.
+    assert_eq!(out(src), "1\n0\n");
+}
+
+/// An entity that loses a REQUIRED component mid-loop is not visited again.
+#[test]
+fn detaching_a_required_component_during_a_query_loop_disqualifies_the_entity() {
+    let src = "component A { v: i64 }
+    component K { }
+    fn main() {
+        let mut n = 0
+        for i in 0..5 { spawn(A { v: i }, K { }) }
+        for (e, a) in query<Entity, &A, +K> {
+            n += 1
+            for (f, k) in query<Entity, &K> { detach(f, A) }
+        }
+        println(n)
+    }";
+    // `aurorac run`: 1.
+    assert_eq!(out(src), "1\n");
+}
+
+/// And an entity that GAINS an excluded one is not visited again either.
+///
+/// The symmetric half of the same rule, and the one both backends were missing:
+/// `!Dead` was tested when the loop opened and never again, so attaching `Dead`
+/// from inside the body left the loop visiting entities it had just excluded.
+#[test]
+fn attaching_an_excluded_component_during_a_query_loop_disqualifies_the_entity() {
+    let src = "component A { v: i64 }
+    component Dead { }
+    fn main() {
+        let mut n = 0
+        for i in 0..5 { spawn(A { v: i }) }
+        for (e, a) in query<Entity, &A, !Dead> {
+            n += 1
+            for (f, b) in query<Entity, &A> { attach(f, Dead { }) }
+        }
+        println(n)
+    }";
+    assert_eq!(out(src), "1\n");
+}
+
+/// `world_clear()` from inside a loop ends it rather than walking a world that
+/// no longer exists.
+#[test]
+fn world_clear_during_a_query_loop_ends_it() {
+    let src = "component A { v: i64 }
+    fn main() {
+        let mut n = 0
+        for i in 0..3 { spawn(A { v: i }) }
+        for a in query<&A> { n += 1; world_clear() }
+        println(n)
+    }";
+    // `aurorac run`: 1.
+    assert_eq!(out(src), "1\n");
+}
+
+/// A write through a `&mut` binding is visible AT ONCE, not after the body.
+///
+/// Natively the binding IS the row's address, so the nested query below reads
+/// the value that was just written. The interpreter bound a copy and wrote it
+/// back after the body, so the nested read saw the OLD value - and an outer
+/// loop's write-back then clobbered whatever the nested loop had written.
+#[test]
+fn a_write_through_a_mut_binding_is_visible_immediately() {
+    let src = "component A { v: i64 }
+    fn main() {
+        spawn(A { v: 1 })
+        for a in query<&mut A> {
+            a.v = 5
+            for b in query<&A> { println(b.v) }
+        }
+        for c in query<&A> { println(c.v) }
+    }";
+    // `aurorac run`: 5 and 5.
+    assert_eq!(out(src), "5\n5\n");
+}
+
+/// A nested loop's write is not undone by the outer loop's binding.
+///
+/// The write-back wrote the outer binding's stale copy over the row after the
+/// body had finished, so the inner loop's write vanished. Natively both
+/// bindings are the same address and the last write wins, which is the inner
+/// one's.
+#[test]
+fn a_nested_loops_write_survives_the_outer_loop() {
+    let src = "component A { v: i64 }
+    fn main() {
+        spawn(A { v: 1 })
+        for a in query<&mut A> {
+            for b in query<&mut A> { b.v = 9 }
+        }
+        for c in query<&A> { println(c.v) }
+    }";
+    // `aurorac run`: 9.
+    assert_eq!(out(src), "9\n");
+}
+
+/// A binding that merely SHADOWS a `&mut` component name is not written through.
+///
+/// The write-through is keyed on the scope the loop pushed, not on the name
+/// alone: an inner `let a` is a different binding in a different scope and has
+/// nothing to do with the row.
+#[test]
+fn a_shadowing_binding_is_not_written_into_the_world() {
+    let src = "component A { v: i64 }
+    fn main() {
+        spawn(A { v: 1 })
+        for a in query<&mut A> {
+            let mut a = A { v: 100 }
+            a.v = 200
+        }
+        for c in query<&A> { println(c.v) }
+    }";
+    assert_eq!(out(src), "1\n");
 }

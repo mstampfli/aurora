@@ -16,7 +16,8 @@
 use std::collections::HashMap;
 
 use aurora_ast::{
-    AssocItem, Block, Expr, ExprKind, FnDecl, ItemKind, Module, Param, Stmt, TypeKind, UnOp,
+    forwarded_values, AssocItem, Block, Expr, ExprKind, FnDecl, ItemKind, Module, Param, Stmt,
+    TypeKind, UnOp,
 };
 use aurora_diag::Diagnostic;
 use aurora_span::Span;
@@ -143,11 +144,23 @@ impl<'d> MoveChk<'d> {
         }
     }
 
+    /// Traversal order and the move/borrow context are load-bearing here (branch
+    /// snapshots, loop depth), so this walker keeps its own `match` rather than
+    /// delegating to [`aurora_ast::visit::walk_expr`] - but it names EVERY
+    /// `ExprKind` variant and has NO catch-all, so a new AST form is a compile
+    /// error here instead of a silently unchecked move.
+    ///
+    /// It was 29 of 40 + `_ => {}`, and the two it dropped both hid real moves:
+    /// `consume(m)?` made the whole subtree of `?` invisible, so a use-after-move
+    /// went unreported, and a `query<..> where` filter was checked by nothing at
+    /// all.
     fn expr(&mut self, e: &Expr, ctx: Ctx) {
         match &e.kind {
             ExprKind::Path(p) if p.is_single() => {
                 self.use_var(&p.segments[0].ident.name, ctx, e.span);
             }
+            // A multi-segment path is an item reference, not a local.
+            ExprKind::Path(_) => {}
             ExprKind::Unary(UnOp::RefShared | UnOp::RefMut, inner) => self.expr(inner, Ctx::Borrow),
             ExprKind::Unary(_, inner) => self.expr(inner, Ctx::Move),
             ExprKind::Binary(_, a, b) => {
@@ -276,7 +289,31 @@ impl<'d> MoveChk<'d> {
                     self.expr(inner, Ctx::Move);
                 }
             }
-            _ => {}
+            // `e?` YIELDS e's payload, so it is exactly e's context. Without this
+            // arm the entire subtree of `?` was invisible: `consume(m)?` followed
+            // by `consume(m)` was accepted, while the identical pair without the
+            // `?` was E0400.
+            ExprKind::Try(inner) => self.expr(inner, ctx),
+            // A `where` filter is an expression that RUNS, once per candidate
+            // entity, so a move written in one is a move inside a loop. It reads
+            // the components it filters on, hence Borrow.
+            ExprKind::Query(q) => {
+                if let Some(f) = &q.filter {
+                    self.loop_depth += 1;
+                    self.expr(f, Ctx::Borrow);
+                    self.loop_depth -= 1;
+                }
+            }
+            // Leaves: nothing to move, nothing to reach.
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Str(_)
+            | ExprKind::Char(_)
+            | ExprKind::Bool(_)
+            | ExprKind::SelfExpr
+            | ExprKind::Dot(_)
+            | ExprKind::Continue
+            | ExprKind::Error => {}
         }
     }
 
@@ -322,17 +359,19 @@ impl<'d> MoveChk<'d> {
     }
 
     /// Whether `e` yields an owned value (so a `let` binding of it is owned).
+    ///
+    /// The forwarding forms come from [`aurora_ast::forwarded_values`], not from a
+    /// list written here. It used to name two of them, so `let a = { ~x }` and
+    /// `let a = if c { ~x } else { ~y }` produced a binding this pass believed was
+    /// not owned - and an unowned binding is never move-checked at all.
     fn produces_owned(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Unary(UnOp::Own, _) => true,
-            ExprKind::Paren(inner) | ExprKind::Region { value: inner, .. } => {
-                self.produces_owned(inner)
-            }
             ExprKind::Path(p) if p.is_single() => self
                 .vars
                 .get(&p.segments[0].ident.name)
                 .is_some_and(|v| v.owned),
-            _ => false,
+            _ => forwarded_values(e).any(|f| self.produces_owned(f)),
         }
     }
 }

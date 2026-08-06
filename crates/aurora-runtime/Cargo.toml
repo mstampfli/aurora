@@ -39,3 +39,19 @@ pathfinding = "4"
 # whatever file the developer actually has - mp3, ogg, flac, m4a, wav - rather than
 # make them convert it first. "opt-simd" keeps the decode fast.
 symphonia = { version = "0.6.0", default-features = false, features = ["all", "opt-simd"] }
+
+[features]
+# Tell AddressSanitizer where the hand-rolled bump allocators' memory is live
+# (`src/asan.rs`). OFF by default and it must stay that way: the two
+# `__asan_*` symbols it declares only exist in a binary built with
+# `-Zsanitizer=address`, so enabling it alone is a link error. `tools/asan.sh`
+# passes both. It is a feature rather than `cfg(sanitize = "address")` because
+# that cfg is unstable and naming it breaks the build on stable for everyone.
+sanitizer = []
+
+[dev-dependencies]
+# So a test can assert what a `fatal()` abort SAYS. Every bounds and handle check
+# in this crate ends in `exit(101)`, which kills the test process - without a
+# child-process harness those paths can only be checked by the legal input not
+# aborting, which proves nothing about the diagnostic.
+aurora-fault.workspace = true

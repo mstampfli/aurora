@@ -740,16 +740,18 @@ fn main() {
 "#;
 
 /// What `TERRAIN_PROGRAM` prints when every check holds. A `bool` stringifies as
-/// `1`/`0`, so every `1` below is a passing comparison.
+/// `true`/`false` - it did say `1`/`0` here, which was the compiled backend
+/// printing a bool through `print_i64` because `aurora-abi` had no `print_bool`
+/// row. Every `true` below is a passing comparison.
 const TERRAIN_EXPECTED: &[&str] = &[
     "size=129",
     "spacing=1.5",
-    "roundtrip=1",
+    "roundtrip=true",
     "rays=400",
-    "agree=1",
-    "worldprobe=1",
-    "anyprobe=1",
-    "oob=1",
+    "agree=true",
+    "worldprobe=true",
+    "anyprobe=true",
+    "oob=true",
     "done",
 ];
 
@@ -895,4 +897,164 @@ fn a_real_codegen_gap_reports_its_reason() {
             "a real gap must carry its reason, not just the fact; stderr was: {err}"
         );
     }
+}
+
+// --- the driver ran a DIFFERENT PROGRAM -------------------------------------
+//
+// `aurorac run <flag> <file>` used to discard `<file>` entirely. The path was
+// picked with `args.get(1).filter(|a| !a.starts_with('-'))`, so any argument
+// beginning with `-` in that slot meant "no path given", and `resolve_entry`
+// then fell back to the `entry` of whatever `aurora.toml` happened to be in the
+// CURRENT DIRECTORY. It compiled that file, ran it, and exited 0.
+//
+// A compiler that silently compiles a file you did not name is the worst
+// failure a driver has, so this is stated in a vocabulary the driver does not
+// own: the two programs PRINT DIFFERENT THINGS, and the test asserts which came
+// out. It cannot pass by not looking - the decoy is in place and printing.
+
+/// Two programs in one directory plus a manifest pointing at the decoy, so
+/// "which file did it actually compile" is answerable from stdout alone.
+fn decoy_program(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("aurora_decoy_{}_{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    std::fs::write(dir.join("aurora.toml"), "entry = \"decoy.aur\"\n").expect("manifest");
+    std::fs::write(dir.join("decoy.aur"), "fn main() { println(\"DECOY\") }\n").expect("decoy");
+    std::fs::write(
+        dir.join("wanted.aur"),
+        "fn main() { println(\"WANTED\") }\n",
+    )
+    .expect("wanted");
+    dir
+}
+
+fn aurorac_args_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_aurorac"))
+        .args(args)
+        .current_dir(dir)
+        .env("AURORA_HEADLESS", "1")
+        .output()
+        .expect("run aurorac")
+}
+
+#[test]
+fn a_flag_before_the_path_does_not_discard_the_path() {
+    let dir = decoy_program("flag_first");
+
+    // The control: without a flag the named file is compiled. If this ever
+    // fails, the test below is meaningless.
+    let plain = aurorac_args_in(&dir, &["run", "wanted.aur"]);
+    assert!(
+        String::from_utf8_lossy(&plain.stdout).contains("WANTED"),
+        "control: `aurorac run wanted.aur` must run wanted.aur; stdout was {:?}, stderr {:?}",
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr)
+    );
+
+    // And the decoy really is reachable, so "it ran WANTED" is a choice the
+    // driver made rather than the only thing it could have done.
+    let manifest = aurorac_args_in(&dir, &["run"]);
+    assert!(
+        String::from_utf8_lossy(&manifest.stdout).contains("DECOY"),
+        "control: `aurorac run` with no path must use the manifest entry; stdout was {:?}",
+        String::from_utf8_lossy(&manifest.stdout)
+    );
+
+    for flag in ["--release", "--debug"] {
+        let out = aurorac_args_in(&dir, &["run", flag, "wanted.aur"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "`aurorac run {flag} wanted.aur` failed: {stderr}"
+        );
+        assert!(
+            stdout.contains("WANTED"),
+            "`aurorac run {flag} wanted.aur` ran the WRONG PROGRAM; stdout was {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("DECOY"),
+            "`aurorac run {flag} wanted.aur` fell back to the manifest entry; stdout was {stdout:?}"
+        );
+    }
+}
+
+/// An unknown compiler flag is REFUSED, rather than being handed to the program
+/// or silently ignored. A driver that accepts `--relesae` and quietly builds the
+/// other profile is the same defect wearing a typo.
+#[test]
+fn an_unknown_compiler_flag_is_refused() {
+    let dir = decoy_program("bad_flag");
+    let out = aurorac_args_in(&dir, &["run", "--relesae", "wanted.aur"]);
+    assert!(
+        !out.status.success(),
+        "an unknown flag must not be accepted; stdout was {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--relesae"),
+        "the refusal must name the flag; stderr was: {err}"
+    );
+}
+
+/// Everything AFTER the path belongs to the program, including things that look
+/// like compiler flags. That is cargo's rule and the reason the split is
+/// positional rather than a scan for known names.
+#[test]
+fn arguments_after_the_path_belong_to_the_program() {
+    let dir = decoy_program("prog_args");
+    std::fs::write(
+        dir.join("argv.aur"),
+        "fn main() {\n\
+         \x20 println(sys_argc())\n\
+         \x20 println(sys_arg(1))\n\
+         }\n",
+    )
+    .expect("argv program");
+    let out = aurorac_args_in(&dir, &["run", "--release", "argv.aur", "--debug", "x"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        stdout, "3\n--debug\n",
+        "argv[0] is the program, argv[1..] are its own arguments even when they \
+         look like compiler flags; stdout was {stdout:?}"
+    );
+}
+
+/// `aurorac parse` exists to show the tree. It used to print the DIAGNOSTICS
+/// instead the moment there were any, so the one command that shows the AST
+/// showed nothing in the one case you would reach for it.
+#[test]
+fn parse_prints_the_tree_even_when_the_source_has_errors() {
+    let entry = program(
+        "parse_errors",
+        &[("main.aur", "fn main() { let x = }\nfn ok() -> i64 { 1 }\n")],
+    );
+    let out = aurorac("parse", &entry);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a source with a parse error must still exit non-zero"
+    );
+    assert!(
+        stdout.contains("Module") || stdout.contains("items"),
+        "the AST must be on stdout even with diagnostics; stdout was {stdout:?}"
+    );
+    assert!(
+        !stderr.is_empty(),
+        "the diagnostics must still be reported, on stderr"
+    );
+
+    // The control: a clean source prints the tree too, so the assertion above is
+    // about the ERROR path specifically.
+    let clean = program("parse_clean", &[("main.aur", "fn main() { println(1) }\n")]);
+    let ok = aurorac("parse", &clean);
+    assert!(ok.status.success());
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("Module"));
 }

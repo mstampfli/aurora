@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 use aurora_diag::Diagnostic;
 use aurora_lexer::{lex, Keyword, TokenKind};
-use aurora_span::Span;
+use aurora_span::{SourceFile, SourceMap, Span};
 
 /// Extension of an Aurora source file.
 const EXT: &str = "aur";
@@ -64,8 +64,30 @@ struct ModDecl {
 /// expanded source plus any resolution errors, whose spans are byte offsets into
 /// that expanded source.
 pub fn load_file_modules(src: &str, path: &Path) -> (String, Vec<Diagnostic>) {
+    let (out, _map, diags) = load_file_modules_mapped(src, path);
+    (out, diags)
+}
+
+/// The same expansion, plus the map from the expanded buffer BACK to the files it
+/// was built from.
+///
+/// Every offset in the result is an offset into one concatenated string, and the
+/// mapping used to be computed and then dropped - so a diagnostic reported inside
+/// a file module was rendered against the entry file. Measured: an undefined name
+/// on line 4 of `helper.aur` printed `--> main.aur:13:5`, with `helper.aur`'s
+/// source text under the caret, and `main.aur` is five lines long. Line 13 is the
+/// offset in the concatenated buffer. Correct text under a wrong file and line is
+/// worse than no location, because it reads as authoritative.
+///
+/// A renderer resolves a span through [`SourceMap::resolve`]; a span that lands in
+/// the glue the expander injects belongs to no file and resolves to `None`, which
+/// is the honest answer.
+pub fn load_file_modules_mapped(src: &str, path: &Path) -> (String, SourceMap, Vec<Diagnostic>) {
     let mut out = String::from(src);
     let mut diags = Vec::new();
+    let mut map = SourceMap::new();
+    // The entry file starts the buffer at offset 0.
+    map.add_at(SourceFile::new(path.display().to_string(), src), 0);
     // Names already pulled in. This is the load-once guard: a second declaration
     // of the same module is a no-op, which is what makes diamonds and cyclic
     // declarations terminate instead of recursing forever.
@@ -124,6 +146,12 @@ pub fn load_file_modules(src: &str, path: &Path) -> (String, Vec<Diagnostic>) {
             let start = out.len();
             out.push_str(&text);
             let end = out.len();
+            // Record where this file landed BEFORE anything else is appended, so
+            // the map is built in buffer order and stays a binary search.
+            map.add_at(
+                SourceFile::new(target.display().to_string(), text.as_str()),
+                start as u32,
+            );
             out.push_str("\n}\n");
             queue.push(Pending {
                 range: start..end,
@@ -131,7 +159,7 @@ pub fn load_file_modules(src: &str, path: &Path) -> (String, Vec<Diagnostic>) {
             });
         }
     }
-    (out, diags)
+    (out, map, diags)
 }
 
 /// Directory a file's `mod` declarations resolve against (`""` means the CWD,

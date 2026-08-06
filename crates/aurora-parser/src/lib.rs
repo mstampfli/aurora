@@ -23,7 +23,7 @@ use aurora_lexer::{lex, Keyword, Token, TokenKind};
 use aurora_span::Span;
 
 pub use aurora_ast as ast;
-pub use modload::load_file_modules;
+pub use modload::{load_file_modules, load_file_modules_mapped};
 
 /// Lex and parse `src` into a [`Module`] plus all diagnostics from both phases.
 pub fn parse_str(src: &str) -> (Module, Vec<Diagnostic>) {
@@ -55,6 +55,28 @@ pub fn parse(tokens: Vec<Token>) -> (Module, Vec<Diagnostic>) {
 /// modest cap protects the whole pipeline. Real code never nests this deep.
 pub(crate) const MAX_PARSE_DEPTH: u32 = 100;
 
+/// The kind of item a token begins. See [`Parser::item_start`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ItemStart {
+    /// An `@attr`, which precedes some other item.
+    Attr,
+    /// A `pub`, which precedes some other item.
+    Vis,
+    Use,
+    Mod,
+    Fn,
+    Struct,
+    Enum,
+    Component,
+    System,
+    Trait,
+    Impl,
+    Pipeline,
+    Const,
+    Arena,
+    Comptime,
+}
+
 pub(crate) struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -64,6 +86,15 @@ pub(crate) struct Parser {
     restrict_struct: bool,
     /// Current expression/type recursion depth (see `MAX_PARSE_DEPTH`).
     depth: u32,
+    /// Whether the depth cap has already been reported.
+    ///
+    /// The cap returns an `Error` node WITHOUT consuming a token, so a loop that
+    /// keeps asking for another element gets one for free every time. Reporting
+    /// it once per attempt is what turned a 99-deep expression into "memory
+    /// allocation of 771751936 bytes failed", core dumped, in the SHIPPING
+    /// compiler: the diagnostics vector, not the parse, was the memory. The loops
+    /// are guarded too (see [`Parser::sep_list`]); this is the other half.
+    depth_capped: bool,
 }
 
 impl Parser {
@@ -79,6 +110,7 @@ impl Parser {
             diags: Vec::new(),
             restrict_struct: false,
             depth: 0,
+            depth_capped: false,
         }
     }
 
@@ -226,37 +258,166 @@ impl Parser {
 
     /// Skip tokens until a likely synchronization point: a top-level item
     /// keyword, a closing brace, or EOF. Used after a failed item/stmt.
+    ///
+    /// Whatever it discards is REPORTED. Silently eating source is how a stray
+    /// `%` between two functions deleted the `const` that sat between them and
+    /// left exactly one diagnostic, about the `%`.
     fn recover_to_item(&mut self) {
+        let first = self.cur_span();
+        let mut skipped = 0usize;
         while !self.is_eof() {
             if self.at(&TokenKind::RBrace) || self.starts_item() {
                 break;
             }
             // A `;` ends the broken construct; consume it and stop.
             if self.eat(&TokenKind::Semi) {
+                skipped += 1;
                 break;
             }
             self.bump();
+            skipped += 1;
+        }
+        if skipped > 0 {
+            let span = first.to(self.prev().span);
+            self.diags.push(
+                Diagnostic::warning(format!(
+                    "skipped {skipped} token(s) while recovering from the error above"
+                ))
+                .with_code("E0101")
+                .primary(span, "this text was discarded, not compiled")
+                .note("everything here is missing from the program; fix the error above and it comes back"),
+            );
         }
     }
 
+    /// What kind of item the current token BEGINS, if any.
+    ///
+    /// ONE classifier, read by both [`Parser::parse_item`]'s dispatch and
+    /// [`Parser::starts_item`]'s recovery test. They used to be two lists that
+    /// had to agree: recovery's omitted `Const` and the contextual `arena`, so
+    /// `recover_to_item` bumped straight through a `const` between two functions
+    /// and DELETED it, with no diagnostic. `pub const` survived, because `Pub`
+    /// was in the recovery list - the asymmetry that pinned it.
+    pub(crate) fn item_start(&self) -> Option<ItemStart> {
+        use Keyword as K;
+        let k = match self.kind() {
+            TokenKind::At => return Some(ItemStart::Attr),
+            TokenKind::Kw(K::Pub) => return Some(ItemStart::Vis),
+            // `arena Physics : #level`, contextual so `arena` stays an
+            // identifier everywhere else. `arena tmp {` is the EXPRESSION form
+            // and is not an item.
+            TokenKind::Ident(k)
+                if k == "arena"
+                    && matches!(self.nth_kind(1), TokenKind::Ident(_))
+                    && matches!(self.nth_kind(2), TokenKind::Colon) =>
+            {
+                return Some(ItemStart::Arena)
+            }
+            TokenKind::Kw(k) => *k,
+            _ => return None,
+        };
+        Some(match k {
+            K::Use => ItemStart::Use,
+            K::Mod => ItemStart::Mod,
+            K::Fn => ItemStart::Fn,
+            K::Struct => ItemStart::Struct,
+            K::Enum => ItemStart::Enum,
+            K::Component => ItemStart::Component,
+            K::System => ItemStart::System,
+            K::Trait => ItemStart::Trait,
+            K::Impl => ItemStart::Impl,
+            K::Pipeline => ItemStart::Pipeline,
+            K::Const => ItemStart::Const,
+            K::Comptime => ItemStart::Comptime,
+            _ => return None,
+        })
+    }
+
     fn starts_item(&self) -> bool {
-        use Keyword::*;
-        matches!(
-            self.kind(),
-            TokenKind::Kw(
-                Fn | Struct
-                    | Enum
-                    | Component
-                    | System
-                    | Trait
-                    | Impl
-                    | Pipeline
-                    | Use
-                    | Mod
-                    | Pub
-                    | Comptime
-            )
-        ) || matches!(self.kind(), TokenKind::At)
+        self.item_start().is_some()
+    }
+
+    // --- lists ---------------------------------------------------------------
+
+    /// Parse `f (sep f)* sep?` up to and including `close`.
+    ///
+    /// THE ONE SEPARATED-LIST LOOP. Six loops implemented `X ~ ","` three
+    /// different ways - break-on-missing-comma, loop-to-close-with-a-guard, and
+    /// break-then-expect - so the same production behaved differently depending
+    /// on which bracket it was inside. One missing comma in a struct LITERAL
+    /// broke out of the list, failed `expect(})` without advancing, unwound out
+    /// of the enclosing block and closed `fn main` at the literal's brace: three
+    /// `println` calls became zero Call nodes, and two whole statements vanished
+    /// with no diagnostic at all. The identical production in a struct
+    /// DECLARATION was fine, because that loop ran to the closing brace.
+    ///
+    /// Two invariants, both by construction:
+    ///
+    /// * It ALWAYS runs to `close`, so a list error can never escape its own
+    ///   brackets and destroy the enclosing construct.
+    /// * It ALWAYS makes forward progress, so no input can spin it - even when
+    ///   `f` consumes nothing, which is exactly what the expression depth cap
+    ///   does at 100 levels of nesting.
+    ///
+    /// `newline_separates` matches the ASI rule: where the language already lets
+    /// a newline stand in for the separator (struct fields, enum variants, match
+    /// arms), it does so here too rather than reporting an error the programmer
+    /// cannot see.
+    pub(crate) fn sep_list<T>(
+        &mut self,
+        close: &TokenKind,
+        sep: &TokenKind,
+        newline_separates: bool,
+        f: impl FnMut(&mut Parser) -> T,
+    ) -> Vec<T> {
+        self.sep_list_with(close, sep, newline_separates, |_| false, f)
+    }
+
+    /// [`Parser::sep_list`], plus: an element that ALREADY CLOSED ITSELF needs no
+    /// separator after it.
+    ///
+    /// `match k { 0 => { 1 } 1 => { 2 } }` is legal for the same reason
+    /// `if c { .. } next()` is: the `}` ended it. The rule is one function -
+    /// `stmt::is_block_expr` - so arm separation and statement separation cannot
+    /// answer it differently.
+    pub(crate) fn sep_list_with<T>(
+        &mut self,
+        close: &TokenKind,
+        sep: &TokenKind,
+        newline_separates: bool,
+        self_delimiting: impl Fn(&T) -> bool,
+        mut f: impl FnMut(&mut Parser) -> T,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut reported = false;
+        while !self.at(close) && !self.is_eof() {
+            let before = self.pos;
+            let elem = f(self);
+            let closed_itself = self_delimiting(&elem);
+            out.push(elem);
+            if self.at(close) || self.is_eof() {
+                if self.pos == before {
+                    self.bump();
+                    continue;
+                }
+                break;
+            }
+            if self.eat(sep) {
+                continue;
+            }
+            if !closed_itself && !(newline_separates && self.cur().nl_before) && !reported {
+                reported = true;
+                self.err_expected(&sep.describe());
+            }
+            // Deliberately NOT a `break`: the list runs to its closing delimiter
+            // so one missing separator costs one diagnostic, not the rest of the
+            // enclosing function.
+            if self.pos == before {
+                self.bump();
+            }
+        }
+        self.expect(close);
+        out
     }
 
     // --- entry ---------------------------------------------------------------

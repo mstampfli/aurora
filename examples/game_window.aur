@@ -12,13 +12,13 @@ fn main() {
     let mut x = 320
     let mut y = 240
 
-    // The game loop runs until the window is closed (window_present returns 0).
-    while window_present() == 1 {
-        if key_down(0) == 1 { x = x - 2 }   // Left  / arrow
-        if key_down(1) == 1 { x = x + 2 }   // Right / arrow
-        if key_down(2) == 1 { y = y - 2 }   // Up
-        if key_down(3) == 1 { y = y + 2 }   // Down
-        if key_down(4) == 1 { play_note(7, 80) }  // Space → play a note
+    // The game loop runs until the window is closed (`window_present` is a predicate).
+    while window_present() {
+        if key_down(0) { x = x - 2 }   // Left  / arrow
+        if key_down(1) { x = x + 2 }   // Right / arrow
+        if key_down(2) { y = y - 2 }   // Up
+        if key_down(3) { y = y + 2 }   // Down
+        if key_down(4) { play_note(7, 80) }  // Space → play a note
 
         clear(12, 14, 24)
         // Draw a box at (x, y).

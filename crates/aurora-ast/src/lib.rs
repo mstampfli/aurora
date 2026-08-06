@@ -19,10 +19,13 @@ mod constlen;
 pub use constlen::{array_len, const_lengths, eval_const};
 mod monomorphize;
 pub use monomorphize::monomorphize;
+pub mod visit;
+pub use visit::{forwarded_values, Visitor};
 mod schedule;
 pub use schedule::{
-    parallel_layers, parallel_layers_in, reachable_access, reachable_calls, reachable_queries,
-    run_condition, stage_of, DEFAULT_STAGE, FIXED_STAGE,
+    access_of_body, parallel_layers, parallel_layers_in, reachable, reachable_access,
+    reachable_calls, reachable_queries, run_condition, stage_of, Access, Conflict, Reach,
+    WorldAccess, DEFAULT_STAGE, FIXED_STAGE,
 };
 
 // ---------------------------------------------------------------------------
@@ -102,6 +105,51 @@ pub fn shader_stage_attr(attrs: &[Attr]) -> Option<&'static str> {
 /// Is this item a GPU shader stage rather than CPU code?
 pub fn is_shader_stage(attrs: &[Attr]) -> bool {
     shader_stage_attr(attrs).is_some()
+}
+
+/// Every attribute the compiler ACTS ON, and nothing else.
+///
+/// An attribute the compiler does not know used to check clean and then do
+/// nothing at all - `@replicated`, `@aos`, `@predict`, `@rpc` and `@derive` are
+/// all in `docs/02` describing a surface that was never built, and a program
+/// written against them compiled to a program with none of that behaviour and
+/// no diagnostic. `@totally_made_up` was equally silent, so a TYPO in a real
+/// attribute was silent too: `@noreplicat` simply replicated the field.
+///
+/// This is the one list, and every entry is a name some pass reads:
+///
+/// | attribute | who reads it |
+/// |---|---|
+/// | `extern` | `aurora-codegen` (`has_attr`/`extern_symbol`): a bodiless fn linked from outside |
+/// | `vertex`, `fragment`, `compute` | [`SHADER_STAGE_ATTRS`] - `aurora-shader` lowers the item to WGSL |
+/// | `noreplicate` | `aurora-net`: a field the replicator must not send |
+/// | `quantize` | `aurora-net`: the step a replicated field is quantized to |
+///
+/// Adding an attribute means adding a consumer AND a row here; the point is that
+/// a name with no consumer cannot look supported.
+pub const KNOWN_ATTRS: &[&str] = &[
+    "extern",
+    "vertex",
+    "fragment",
+    "compute",
+    "noreplicate",
+    "quantize",
+];
+
+/// Does the compiler act on `@name`?
+pub fn is_known_attr(name: &str) -> bool {
+    KNOWN_ATTRS.contains(&name)
+}
+
+/// Does this item declare an EXTERNAL symbol - a signature with no body, linked
+/// from outside?
+///
+/// The one place that fact is named. `@extern fn ffi_keep(t: #perm Thing)` is a
+/// complete top-level declaration precisely because it has no body; every rule
+/// that says "a function must have a body" has to know about it, and the parser
+/// learning it the hard way is what this exists to prevent.
+pub fn is_extern(attrs: &[Attr]) -> bool {
+    attrs.iter().any(|a| a.name.name == "extern")
 }
 
 // ---------------------------------------------------------------------------

@@ -2,16 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use aurora_ast::{ItemKind, Module, QTerm, QueryExpr, SysSched, SystemDecl};
+use aurora_ast::{Access, Conflict, ItemKind, Module, QTerm, QueryExpr, SysSched, SystemDecl};
 use aurora_diag::Diagnostic;
 use aurora_span::Span;
-
-/// Read/write component access derived from a system's queries.
-#[derive(Default)]
-struct Access {
-    reads: BTreeSet<String>,
-    writes: BTreeSet<String>,
-}
 
 struct SysInfo {
     name: String,
@@ -190,12 +183,21 @@ fn check_run_condition(
     }
 
     let Some(body) = &f.body else { return };
-    let (queries, structural) = aurora_ast::reachable_access(module, body);
-    let mut cond_access = Access::default();
-    for q in &queries {
-        accumulate(q, &mut cond_access);
+    // The SAME access set the scheduler proves over, so a condition and a system
+    // cannot be judged by two different rules about what a write is.
+    let cond_access = aurora_ast::access_of_body(module, body);
+    if let Some((builtin, aurora_ast::WorldAccess::Write)) = &cond_access.world {
+        diags.push(
+            Diagnostic::error(format!("`run_if({name})` reaches `{builtin}`"))
+                .with_code("E0317")
+                .primary(span, "a run condition may not change the world")
+                .note(
+                    "it runs while the scheduler is deciding what to run, so destroying \
+                     component rows here changes the answer for every system after it",
+                ),
+        );
     }
-    for w in cond_access.writes.iter().chain(structural.iter()) {
+    for w in cond_access.writes.iter() {
         diags.push(
             Diagnostic::error(format!("`run_if({name})` writes `{w}`"))
                 .with_code("E0317")
@@ -219,20 +221,21 @@ pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagno
             continue;
         };
 
-        // Every query the system can reach, including through the functions it
+        // Everything the system can reach, including through the functions it
         // calls. A helper that queries `&mut Player` gives its caller that access
         // just as surely as an inline query would, and attributing it only to the
         // body would let two systems that both reach `Player` through helpers be
         // declared independent - and then run concurrently over it.
-        let (queries, attaches) = aurora_ast::reachable_access(module, &sys.body);
-
-        // Intra-query aliasing + access-set union.
-        // Aliasing is checked once per query by `check_every_query`, not here:
-        // a helper two systems both call would otherwise be reported twice.
-        let mut access = Access::default();
-        for q in &queries {
-            accumulate(q, &mut access);
-        }
+        //
+        // Built by `aurora_ast::access_of_body`, which is also what
+        // `parallel_layers` builds its layers from: the rule that REFUSES a
+        // program and the rule that decides which systems run together are one
+        // piece of code, so they cannot drift.
+        //
+        // Intra-query aliasing is checked once per query by `check_every_query`,
+        // not here: a helper two systems both call would otherwise be reported
+        // twice.
+        let mut access = aurora_ast::access_of_body(module, &sys.body);
         // AND THE RUN CONDITION'S READS.
         //
         // A `run_if(cond)` predicate reads components to decide whether this
@@ -241,20 +244,6 @@ pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagno
         // condition reads `Gate` run concurrently with one that writes `Gate` -
         // the §6.2 theorem proved over an access set that omits a real read.
         check_run_condition(module, sys, &mut access, diags);
-        // AND STRUCTURAL ACCESS, which no query declares.
-        //
-        // `attach` overwrites a component row that a system running beside this
-        // one may be iterating, and `detach` removes one out from under it.
-        // Neither appears in a query, so without this the Â§6.2 theorem would be
-        // proved over an access set that omits real writes - a compiler claiming
-        // a race is impossible while emitting it.
-        //
-        // A WRITE rather than a read, and for both: creating a row and destroying
-        // one are each a change to what a concurrent reader sees. `spawn` is not
-        // here on purpose - it mints an id no other system can be holding.
-        for c in attaches {
-            access.writes.insert(c);
-        }
 
         // A system may not reach the frontend.
         //
@@ -364,26 +353,6 @@ fn comp_name(path: &aurora_ast::Path) -> Option<String> {
     )
 }
 
-fn accumulate(q: &QueryExpr, access: &mut Access) {
-    for term in &q.terms {
-        match term {
-            QTerm::Read(p) | QTerm::OptRead(p) => {
-                if let Some(n) = comp_name(p) {
-                    access.reads.insert(n);
-                }
-            }
-            QTerm::Write(p) | QTerm::OptWrite(p) => {
-                if let Some(n) = comp_name(p) {
-                    access.writes.insert(n);
-                }
-            }
-            // `+T` / `!T` are archetype filters, not data access. `Entity` is
-            // an id, no component access.
-            QTerm::With(_) | QTerm::Without(_) | QTerm::Entity => {}
-        }
-    }
-}
-
 /// A single query may not borrow the same component twice when one borrow is
 /// mutable (it would alias mutable state within one iteration).
 fn check_query_aliasing(q: &QueryExpr, diags: &mut Vec<Diagnostic>) {
@@ -449,11 +418,16 @@ fn precedes(systems: &[SysInfo], stage: &Option<String>) -> Vec<Vec<bool>> {
     }
     for k in 0..n {
         for i in 0..n {
-            if reach[i][k] {
-                for j in 0..n {
-                    if reach[k][j] {
-                        reach[i][j] = true;
-                    }
+            if !reach[i][k] {
+                continue;
+            }
+            // `reach[k]` is read while `reach[i]` is written, and `i` may equal
+            // `k`, so the row is copied out rather than borrowed. n is the
+            // number of systems in one stage.
+            let through_k = reach[k].clone();
+            for (j, &kj) in through_k.iter().enumerate() {
+                if kj {
+                    reach[i][j] = true;
                 }
             }
         }
@@ -509,7 +483,7 @@ fn check_schedule(systems: &[SysInfo], diags: &mut Vec<Diagnostic>) {
                 continue;
             }
 
-            let Some(component) = conflicting_component(&a.access, &b.access) else {
+            let Some(why) = a.access.conflict(&b.access) else {
                 continue;
             };
 
@@ -517,14 +491,33 @@ fn check_schedule(systems: &[SysInfo], diags: &mut Vec<Diagnostic>) {
                 continue;
             }
 
+            let (what, note) = match &why {
+                Conflict::Component(c) => (
+                    format!("conflict on component `{c}`"),
+                    "one of them writes it while the other reads or writes it".to_string(),
+                ),
+                Conflict::Whole(builtin, aurora_ast::WorldAccess::Write) => (
+                    format!("conflict over the whole world through `{builtin}`"),
+                    format!(
+                        "`{builtin}` creates or destroys component rows it does not name, so it                          touches every component the other system does"
+                    ),
+                ),
+                Conflict::Whole(builtin, _) => (
+                    format!("conflict over the whole world through `{builtin}`"),
+                    format!(
+                        "`{builtin}` reads every component of every entity, so it sees whatever                          the other system writes"
+                    ),
+                ),
+            };
             diags.push(
                 Diagnostic::error(format!(
-                    "systems `{}` and `{}` conflict on component `{component}` but are not ordered",
+                    "systems `{}` and `{}` {what} but are not ordered",
                     a.name, b.name
                 ))
                 .with_code("E0202")
                 .primary(b.span, format!("conflicts with `{}`", a.name))
                 .secondary(a.span, "the other system")
+                .note(note)
                 .note(format!(
                     "add `after({})` or `before({})` to one of them to make execution deterministic",
                     a.name, b.name
@@ -532,18 +525,4 @@ fn check_schedule(systems: &[SysInfo], diags: &mut Vec<Diagnostic>) {
             );
         }
     }
-}
-
-/// Returns a component the two access sets race on, if any: one writes it while
-/// the other reads or writes it.
-fn conflicting_component(a: &Access, b: &Access) -> Option<String> {
-    a.writes
-        .iter()
-        .find(|c| b.reads.contains(*c) || b.writes.contains(*c))
-        .or_else(|| {
-            b.writes
-                .iter()
-                .find(|c| a.reads.contains(*c) || a.writes.contains(*c))
-        })
-        .cloned()
 }

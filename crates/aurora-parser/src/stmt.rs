@@ -115,17 +115,62 @@ impl Parser {
     }
 }
 
-/// Does this expression end in a `}` block, making it self-delimiting as a
-/// statement (so no `;`/newline separator is required after it)?
-fn is_block_expr(e: &Expr) -> bool {
-    matches!(
-        e.kind,
+/// Does this expression end in a `}` block, making it self-delimiting (so no
+/// separator is required after it)?
+///
+/// ONE rule, two readers: statement separation here, and `match` arm separation
+/// in `expr.rs`. They are the same question - "did this form already close
+/// itself?" - and answering it twice is how `arena tmp { .. }` came to need a
+/// semicolon as a statement while `unsafe { .. }` did not.
+pub(crate) fn is_block_expr(e: &Expr) -> bool {
+    match e.kind {
         ExprKind::If(_)
-            | ExprKind::While { .. }
-            | ExprKind::For { .. }
-            | ExprKind::Loop(_)
-            | ExprKind::Block(_)
-            | ExprKind::Unsafe(_)
-            | ExprKind::Match { .. }
-    )
+        | ExprKind::While { .. }
+        | ExprKind::For { .. }
+        | ExprKind::Loop(_)
+        | ExprKind::Block(_)
+        | ExprKind::Unsafe(_)
+        | ExprKind::Match { .. }
+        // AN ARENA BLOCK ENDS IN `}` LIKE EVERY OTHER BLOCK FORM. Omitted, it
+        // was treated as a statement needing a separator: measured,
+        // `arena tmp { g() } println(2)` reported "expected `;` or a newline
+        // between statements, found identifier `println`" and then
+        // `expect_stmt_sep` SWALLOWED the `println`, while the identical line
+        // with `unsafe { g() }` was clean.
+        | ExprKind::Arena { .. } => true,
+        // NO CATCH-ALL: a new block-carrying form must be classified here, or it
+        // silently starts demanding a semicolon nobody writes.
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_)
+        | ExprKind::SelfExpr
+        | ExprKind::Dot(_)
+        | ExprKind::Unary(..)
+        | ExprKind::Binary(..)
+        | ExprKind::Assign(..)
+        | ExprKind::Cast(..)
+        | ExprKind::Call { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Range { .. }
+        | ExprKind::Pipe { .. }
+        | ExprKind::Struct { .. }
+        | ExprKind::Array(_)
+        | ExprKind::ArrayRepeat { .. }
+        | ExprKind::Tuple(_)
+        | ExprKind::Paren(_)
+        | ExprKind::Closure { .. }
+        | ExprKind::Query(_)
+        | ExprKind::Spawn(_)
+        | ExprKind::Despawn(_)
+        | ExprKind::Region { .. }
+        | ExprKind::Return(_)
+        | ExprKind::Break(_)
+        | ExprKind::Continue
+        | ExprKind::Try(_)
+        | ExprKind::Error => false,
+    }
 }

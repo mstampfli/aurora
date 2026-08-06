@@ -1,5 +1,5 @@
 // Capstone: exercises modules, first-class strings, the standard library
-// (Vec2, math, IntList), enums + match, closures, and ECS — all compiled to
+// (Vec2, math, List<T>), enums + match, closures, and ECS — all compiled to
 // native code.  Run:  aurorac run examples/capstone.aur
 
 mod physics {
@@ -40,7 +40,9 @@ fn main() {
     scores.push(40)
     scores.push(99)
     scores.push(72)
-    println("top score: " + str(scores.maxv()) + " of " + str(scores.size()))
+    // `maxv` takes the answer for an EMPTY list: Aurora has no traits, so a
+    // generic reduction cannot name the identity of its own element type.
+    println("top score: " + str(scores.maxv(0)) + " of " + str(scores.size()))
 
     // ECS.
     spawn(Position { x: 1, y: 2 })

@@ -2683,8 +2683,7 @@ fn shader() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
         let mut s = String::new();
-        s.push_str(r#"
-"#);
+        s.push('\n');
         s.push_str(GLOBALS_WGSL);
         s.push_str(r#"@group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d_array;
@@ -3061,10 +3060,7 @@ fn ssao_wgsl() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
         let mut s = String::new();
-        s.push_str(
-            r#"
-"#,
-        );
+        s.push('\n');
         s.push_str(GLOBALS_WGSL);
         s.push_str(
             r#"@group(0) @binding(0) var<uniform> g: Globals;

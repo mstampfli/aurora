@@ -5,9 +5,63 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::model::{Model, Skeleton};
 
+/// Which skin joints are HIDDEN on one body.
+///
+/// A rig has as many joints as the artist authored it with, so the only bound
+/// that can be right is the skeleton's own. This was a bare `u64` and
+/// `hide_joint` silently ignored every joint from 64 up - and the rig the engine
+/// is most often pointed at, Mixamo's with full fingers, is 65 bones. Asking to
+/// hide the last one did nothing and said nothing, which is the shape of defect
+/// this whole pass exists to remove.
+///
+/// No allocation until something is actually hidden, so an ordinary body pays
+/// nothing for the generality.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JointMask {
+    words: Vec<u64>,
+}
+
+impl JointMask {
+    /// An empty mask: nothing hidden, nothing allocated.
+    pub const fn new() -> JointMask {
+        JointMask { words: Vec::new() }
+    }
+
+    /// Hide `joint`. Any index is representable - the mask grows to hold it.
+    pub fn insert(&mut self, joint: usize) {
+        let w = joint / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        self.words[w] |= 1u64 << (joint % 64);
+    }
+
+    /// Is `joint` hidden?
+    pub fn contains(&self, joint: usize) -> bool {
+        self.words
+            .get(joint / 64)
+            .is_some_and(|w| (w >> (joint % 64)) & 1 == 1)
+    }
+
+    /// Show everything again.
+    pub fn clear(&mut self) {
+        self.words.clear();
+    }
+
+    /// Is nothing hidden?
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|w| *w == 0)
+    }
+
+    /// How many joints are hidden.
+    pub fn len(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
 /// Tracks playback of a clip on a model, with crossfade blending from the
 /// previously-playing clip.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct AnimPlayer {
     pub clip: usize,
     pub time: f32,
@@ -92,9 +146,15 @@ pub struct AnimPlayer {
     // Per-bone POSE overrides: an extra local rotation pre-multiplied onto a joint after the clip
     // pose is sampled (and after the upper overlay). Lets game code author a pose the clips don't
     // have - e.g. bend the thighs forward into a slide while the spine keeps its upright clip pose.
-    // Set each frame by the caller; cleared with clear_pose(). Fixed array so AnimPlayer stays Copy.
-    pose: [(u32, Quat); 8],
-    pose_n: usize,
+    // Set each frame by the caller; cleared with clear_pose().
+    //
+    // This was `[(u32, Quat); 8]` with a count, and `set_pose` dropped the NINTH distinct joint on
+    // the floor - no diagnostic, no refusal. A game authoring a pose across nine bones got eight of
+    // them, so the character was posed WRONG rather than not posed, which is the harder failure to
+    // see. A pose is as wide as the author made it; the storage now is too. Empty by default, so a
+    // body that never poses a bone allocates nothing (which is nearly all of them), and it is the
+    // reason `AnimPlayer` is no longer `Copy` - nothing outside this file ever copied one.
+    pose: Vec<(u32, Quat)>,
     // ROOT MOTION: the ground the base layer covered during the LAST advance, in the model's own
     // space. A per-update delta and never a running total, because the caller integrates it into a
     // position it owns - a total would have to be reset by hand and the first caller to forget
@@ -141,8 +201,7 @@ impl Default for AnimPlayer {
             uprev_speed: 1.0,
             ufade: 1.0,
             ufade_rate: 0.0,
-            pose: [(0u32, Quat::IDENTITY); 8],
-            pose_n: 0,
+            pose: Vec::new(),
             root_delta: Vec3::ZERO,
         }
     }
@@ -251,6 +310,9 @@ impl AnimPlayer {
     /// forcing it wrapped the roll back to its first frame and rolled again forever.
     /// It is a property of the clips, so it is stated by the caller rather than
     /// assumed here.
+    // Mirrors `r3d_anim_blend`'s row in `aurora-abi`, the single source of truth
+    // for its signature.
+    #[allow(clippy::too_many_arguments)]
     pub fn blend(
         &mut self,
         model: &Model,
@@ -540,23 +602,30 @@ impl AnimPlayer {
     /// Advance playback (and any crossfade) by `dt` seconds.
     /// Set a per-bone pose override: an extra local rotation pre-multiplied onto `joint` after the
     /// clip pose. Replaces any existing override for that joint. Call each frame; clear_pose() resets.
+    ///
+    /// Every joint the caller names is kept. There is no cap, because a cap here
+    /// could only be enforced by discarding a pose the game asked for, and a
+    /// character posed on eight of its nine authored bones looks like a bug in
+    /// the animation rather than like a limit that was hit.
     pub fn set_pose(&mut self, joint: usize, q: Quat) {
         let j = joint as u32;
-        for k in 0..self.pose_n {
-            if self.pose[k].0 == j {
-                self.pose[k].1 = q;
-                return;
-            }
+        match self.pose.iter_mut().find(|(k, _)| *k == j) {
+            Some(slot) => slot.1 = q,
+            None => self.pose.push((j, q)),
         }
-        if self.pose_n < self.pose.len() {
-            self.pose[self.pose_n] = (j, q);
-            self.pose_n += 1;
-        }
+    }
+
+    /// How many distinct joints currently carry a pose override.
+    ///
+    /// The observable that makes "no override is silently dropped" a question
+    /// with an answer: a test can author N and read N back.
+    pub fn pose_len(&self) -> usize {
+        self.pose.len()
     }
 
     /// Drop all per-bone pose overrides (back to the pure clip pose).
     pub fn clear_pose(&mut self) {
-        self.pose_n = 0;
+        self.pose.clear();
     }
 
     /// The ground the base layer covered during the last [`AnimPlayer::advance`],
@@ -763,8 +832,7 @@ impl AnimPlayer {
             }
         }
         // Per-bone pose overrides (e.g. a slide): rotate each named joint further in its parent frame.
-        for k in 0..self.pose_n {
-            let (j, q) = self.pose[k];
+        for &(j, q) in &self.pose {
             let j = j as usize;
             if j < r.len() {
                 r[j] = q * r[j];
@@ -773,13 +841,29 @@ impl AnimPlayer {
         (t, r, s)
     }
 
-    pub fn matrices(&self, model: &Model, hidden: u64) -> Vec<Mat4> {
+    pub fn matrices(&self, model: &Model, hidden: &JointMask) -> Vec<Mat4> {
         let Some(skel) = &model.skeleton else {
             return Vec::new();
         };
         // Base (full-body) local pose, crossfaded if mid-transition.
         let (t, r, s) = self.posed_locals(skel, model);
         locals_to_skin(skel, &t, &r, &s, hidden)
+    }
+
+    /// Model-space global transform of EVERY joint in the CURRENT pose (NOT
+    /// skinned - no inverse-bind), or `None` when the model has no skeleton.
+    ///
+    /// This is what a caller asking about more than one joint should use, and
+    /// what [`Anim::joint_global`] is a single-element view of. Answering about
+    /// one joint costs a full pose sample and a full resolve - the pose is not
+    /// separable, because a joint's global transform is the product of every
+    /// ancestor's local, and the locals come from sampling every channel of the
+    /// clip. So N questions about one body at one instant used to cost N poses;
+    /// asked this way they cost one.
+    pub fn joint_globals(&self, model: &Model) -> Option<Vec<Mat4>> {
+        let skel = model.skeleton.as_ref()?;
+        let (t, r, s) = self.posed_locals(skel, model);
+        Some(skel.globals(&t, &r, &s))
     }
 
     /// Model-space global transform of one joint in the CURRENT pose (NOT skinned - no
@@ -789,19 +873,16 @@ impl AnimPlayer {
     /// presentation layer may ask. When the caller is a rule - "where is the
     /// blade on this tick of this swing" - it wants [`clip_joint_global`], which
     /// is the same arithmetic over the asset instead of over the controller.
+    ///
+    /// `None` for a joint this rig does not have, rather than the origin: a
+    /// joint really can sit at the model origin, so the two must not share an
+    /// answer.
     pub fn joint_global(&self, model: &Model, joint: usize) -> Option<Mat4> {
         let skel = model.skeleton.as_ref()?;
         if joint >= skel.joints.len() {
             return None;
         }
-        let (t, r, s) = self.posed_locals(skel, model);
-        let n = skel.joints.len();
-        let local: Vec<Mat4> = (0..n)
-            .map(|i| Mat4::from_scale_rotation_translation(s[i], r[i], t[i]))
-            .collect();
-        let mut global: Vec<Option<Mat4>> = vec![None; n];
-        resolve_global(skel, &local, joint, &mut global);
-        global[joint]
+        self.joint_globals(model)?.get(joint).copied()
     }
 }
 
@@ -927,34 +1008,49 @@ fn sample_pair(
     (t, r, s)
 }
 
-/// Model-space global transform of one joint, sampled from a CLIP at a TIME -
+/// Model-space global transform of EVERY joint, sampled from a CLIP at a TIME -
 /// with no reference to whatever that model happens to be playing.
 ///
 /// A free function over the asset rather than a method on the controller, and
-/// that is the whole point of it. [`Anim::joint_global`] answers about the pose
-/// on screen: a caller using it to decide something is asking the animator what
-/// is true, and gets the rest pose when a clip fails to load. This one is a pure
-/// function of authored data - a clip and a time in it - so a simulation that
-/// already owns which move is out and how far through it can ask where the
-/// weapon is without inverting the layers.
+/// that is the whole point of it. [`AnimPlayer::joint_globals`] answers about
+/// the pose on screen: a caller using it to decide something is asking the
+/// animator what is true, and gets the rest pose when a clip fails to load.
+/// This one is a pure function of authored data - a clip and a time in it - so a
+/// simulation that already owns which move is out and how far through it can ask
+/// where the weapon is without inverting the layers.
 ///
-/// Only the chain from the root to `joint` is resolved, so the cost is the depth
-/// of that chain and not the size of the skeleton: a hitbox asks this once per
-/// swinging body per tick, and a 55-bone rig would otherwise do 55 matrix
-/// composes to answer about one hand.
+/// It is whole-skeleton because there is no cheaper shape. The single-joint form
+/// this replaces claimed there was: "only the chain from the root to `joint` is
+/// resolved, so the cost is the depth of that chain and not the size of the
+/// skeleton". That was never true of it. `sample_locals` walks every channel of
+/// the clip and builds an n-element pose BEFORE anything is resolved, so the
+/// skeleton's size was paid in full whichever joint was asked about; the
+/// chain-only resolve saved a fraction of the smaller half, and AUDIT 17's cost
+/// model was built on the sentence rather than on the code. Returning the whole
+/// answer at once is what actually removes the repetition.
+///
+/// `None` when the model has no skeleton. A clip index that names nothing is
+/// NOT this function's business - it is refused by the caller that owns the
+/// handle, before the index gets here - because a `Model` alone cannot say
+/// whether a bare `usize` came from a validated name or from a typo.
+pub fn clip_joint_globals(model: &Model, clip: usize, time: f32) -> Option<Vec<Mat4>> {
+    let skel = model.skeleton.as_ref()?;
+    let (t, r, s) = sample_locals(skel, model.clips.get(clip), time);
+    Some(skel.globals(&t, &r, &s))
+}
+
+/// One joint of [`clip_joint_globals`]. `None` for a joint this rig does not
+/// have.
+///
+/// A view of the whole answer rather than a cheaper path to part of it: see the
+/// cost note above. A caller wanting several joints of one clip at one instant
+/// must use the plural form, or it pays a full pose per question.
 pub fn clip_joint_global(model: &Model, clip: usize, time: f32, joint: usize) -> Option<Mat4> {
     let skel = model.skeleton.as_ref()?;
     if joint >= skel.joints.len() {
         return None;
     }
-    let (t, r, s) = sample_locals(skel, model.clips.get(clip), time);
-    let n = skel.joints.len();
-    let local: Vec<Mat4> = (0..n)
-        .map(|i| Mat4::from_scale_rotation_translation(s[i], r[i], t[i]))
-        .collect();
-    let mut global: Vec<Option<Mat4>> = vec![None; n];
-    resolve_global(skel, &local, joint, &mut global);
-    global[joint]
+    clip_joint_globals(model, clip, time)?.get(joint).copied()
 }
 
 /// Turn per-joint local TRS into skinning matrices (`global * inverse_bind`). Joints whose bit is
@@ -962,19 +1058,19 @@ pub fn clip_joint_global(model: &Model, clip: usize, time: f32, joint: usize) ->
 /// position, so geometry exclusive to them shrinks to a point AT THE BONE (a nearby spot in the
 /// body), and seam vertices shared with a visible joint only pull a little toward that bone -
 /// instead of streaking to the far model origin. Used for first-person arms (hide torso/head/legs).
-fn locals_to_skin(skel: &Skeleton, t: &[Vec3], r: &[Quat], s: &[Vec3], hidden: u64) -> Vec<Mat4> {
-    let n = skel.joints.len();
-    let local: Vec<Mat4> = (0..n)
-        .map(|i| Mat4::from_scale_rotation_translation(s[i], r[i], t[i]))
-        .collect();
-    let mut global: Vec<Option<Mat4>> = vec![None; n];
-    for i in 0..n {
-        resolve_global(skel, &local, i, &mut global);
-    }
-    (0..n)
-        .map(|i| {
-            let g = global[i].unwrap_or(Mat4::IDENTITY);
-            if i < 64 && (hidden >> i) & 1 == 1 {
+fn locals_to_skin(
+    skel: &Skeleton,
+    t: &[Vec3],
+    r: &[Quat],
+    s: &[Vec3],
+    hidden: &JointMask,
+) -> Vec<Mat4> {
+    let global = skel.globals(t, r, s);
+    global
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| {
+            if hidden.contains(i) {
                 // Collapse to the bone position: zero linear part, translation = bone world pos.
                 Mat4::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, g.w_axis)
             } else {
@@ -987,7 +1083,7 @@ fn locals_to_skin(skel: &Skeleton, t: &[Vec3], r: &[Quat], s: &[Vec3], hidden: u
 /// Pose `skel` from `clip` at `time` and return per-joint skinning matrices.
 pub fn skin_matrices(skel: &Skeleton, clip: Option<&crate::model::Clip>, time: f32) -> Vec<Mat4> {
     let (t, r, s) = sample_locals(skel, clip, time);
-    locals_to_skin(skel, &t, &r, &s, 0)
+    locals_to_skin(skel, &t, &r, &s, &JointMask::new())
 }
 
 /// Blend two clips' poses by weight `w` (0 = clip a, 1 = clip b) and return the
@@ -1022,7 +1118,7 @@ pub fn skin_matrices_blended(
     w: f32,
 ) -> Vec<Mat4> {
     let (t, r, s) = blended_locals(skel, a, ta, b, tb, w);
-    locals_to_skin(skel, &t, &r, &s, 0)
+    locals_to_skin(skel, &t, &r, &s, &JointMask::new())
 }
 
 /// Mask of joints that are `root` or descend from it (the upper-body overlay set).
@@ -1043,27 +1139,6 @@ fn upper_mask(skel: &Skeleton, root: usize) -> Vec<bool> {
         }
     }
     mask
-}
-
-fn resolve_global(
-    skel: &Skeleton,
-    local: &[Mat4],
-    i: usize,
-    global: &mut Vec<Option<Mat4>>,
-) -> Mat4 {
-    if let Some(g) = global[i] {
-        return g;
-    }
-    let g = match skel.joints[i].parent {
-        Some(p) if p != i => resolve_global(skel, local, p, global) * local[i],
-        // A root joint's parent is the node the skeleton hangs off, NOT the world:
-        // glTF resolves a joint's global transform through the whole node tree.
-        // A parentless joint's local already includes every non-joint ancestor above
-        // it (the armature and any helper nodes), folded in at load.
-        _ => local[i],
-    };
-    global[i] = Some(g);
-    g
 }
 
 // Clip sampling and key interpolation live in `aurora-asset`, beside the clip

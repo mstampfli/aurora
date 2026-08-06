@@ -7,12 +7,45 @@
 //!
 //! Contract: a player's state is `f32` floats; the engine reads only `state[0..3]`
 //! = x,y,z and `state[3]` = yaw (for transforms, interpolation, lag-comp). Every
-//! other float is game-defined (velocity, flags, timers, ...). The same sim
-//! function is run by client prediction (and its rollback replay) and by the
-//! authoritative server, which is what structurally prevents drift.
+//! other float is game-defined (velocity, flags, timers, ...).
+//!
+//! # What actually keeps the two sides together
+//!
+//! Both sides run the same sim function, which is necessary and NOT sufficient -
+//! this header used to claim it was "what structurally prevents drift", and that
+//! was false. Running the same function proves nothing unless the two sides feed
+//! it the same blobs the same number of times, and three separate things had to
+//! be built before that was true:
+//!
+//!   * an input is applied EXACTLY ONCE. [`InputQueue`] dedupes on the sequence
+//!     number it last ENQUEUED, so a duplicating link no longer simulates a
+//!     client twice (it did: a link that doubled every datagram moved a client
+//!     exactly 2x).
+//!   * the host applies inputs at the rate the CLOCK allows, not the rate they
+//!     arrive. A client that sent ten inputs per host frame used to travel ten
+//!     times as far; the drain is a token bucket now (see `drain_client`).
+//!   * a tick with no input still steps, from the client's last input, so a lost
+//!     datagram is a repeated frame rather than a frozen body - and the host's own
+//!     decisions (a forced respawn, a blast impulse) land on it.
+//!
+//! Everything a client says about the WORLD is now checked against the host's own
+//! copy: the weapon comes from the host's table (`net_weapon`) rather than off the
+//! wire, a shot's origin must be near the host's copy of the shooter, the rewind
+//! is clamped at both ends, and shots and swings are rate limited. What a client
+//! still owns is its inputs and, under `net_owned_movement`, its own transform.
+//!
+//! Identity is a 64-bit join TOKEN, not a source address. A datagram whose token
+//! is unknown must carry a cookie the host can recompute for that address, so an
+//! off-path sender cannot take a lobby slot, cannot steer another player's body,
+//! and cannot kick them; and a player whose address moves (NAT rebind) stays the
+//! same player. The token is sent in the clear, so it stops an OFF-PATH attacker,
+//! not one who can read the traffic - that needs a real transport (DTLS), which
+//! this module does not pretend to be.
 
 use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use aurora_net::{InterpBuffer, LagComp};
@@ -34,9 +67,49 @@ const TAG_WORLD: u8 = 13; // host -> clients: the authoritative WORLD-STATE arra
 const TAG_BOOM: u8 = 12; // host -> clients: an explosion detonated (source, point, intensity) so every
                          // machine renders the blast flash + sparks + boom sound. The machine that
                          // CAUSED it (source == my id) skips its own (it predicted the blast locally).
-const TAG_MELEE: u8 = 14; // client -> host: I SWUNG (origin, facing, reach, arc) at a view tick.
+const TAG_MELEE: u8 = 14; // client -> host: I SWUNG (origin, facing, weapon) at a view time.
                           // Validated the way a shot is, but as a reach-and-arc sweep: a blade is
-                          // not a ray, and one swing may cleave several targets at once.
+                          // not a ray, and one swing may cleave several targets at once. Reach and
+                          // arc come from the HOST's weapon table, never off the wire.
+const TAG_HELLO: u8 = 15; // client -> host: here is my join token; give me a cookie. Costs the
+                          // host NO state, which is what stops a lobby-exhaustion flood.
+const TAG_COOKIE: u8 = 16; // host -> client: the cookie for (your token, the address I saw). A
+                           // client must echo it until the host has admitted it.
+
+/// Wire protocol version, carried in the handshake.
+///
+/// Every encoder in this module writes a layout this number describes. A peer
+/// built against a different one is rejected at `TAG_HELLO` with `TAG_REJECT`,
+/// because the alternative is two machines silently disagreeing about what the
+/// bytes mean - which looks exactly like a gameplay bug and is the reason a
+/// version byte is cheaper than the argument about whether it is needed.
+const PROTO_VERSION: u8 = 1;
+
+/// The largest datagram this protocol ever puts on the wire, in bytes.
+///
+/// ONE number. The receive buffer, the world chunk size and every encoder's split
+/// point are DERIVED from it, so there is no second place where a size can be
+/// written down and drift. 1200 bytes is the conservative floor a UDP datagram
+/// survives unfragmented on essentially any path (IPv6 minimum MTU 1280 less
+/// worst-case headers), which is what a game protocol wants: a fragmented
+/// datagram is lost whole if any fragment is.
+///
+/// It used to be 2048 in one place (`buf`) and 240 entries in another
+/// (`WORLD_CHUNK`), written down independently - and every encoder except the
+/// world one could produce more than the buffer could receive, which the decoders
+/// turned into a silent `break` rather than a rejection: a host with 40 objects
+/// replicated 28 of them and nobody was told.
+const MAX_DATAGRAM: usize = 1200;
+
+/// Header bytes of a chunked-array datagram: tag, channel, generation (u32),
+/// total (u16), offset (u16), count (u16).
+const CHUNK_HDR: usize = 12;
+/// Floats per chunked-array datagram - DERIVED from [`MAX_DATAGRAM`].
+const CHUNK_FLOATS: usize = (MAX_DATAGRAM - CHUNK_HDR) / 4;
+/// Chunks one array may span: the width of the completeness mask.
+const CHUNK_MAX: usize = 64;
+/// Floats in the longest array this protocol can carry.
+const ARRAY_MAX: usize = CHUNK_FLOATS * CHUNK_MAX;
 
 /// Reserved id range for host-controlled bots. They ride the SAME player
 /// replication channel as humans (state + meta + name), so a guest receives and
@@ -69,8 +142,6 @@ const OBJ_COLLIDER: usize = 10;
 const OBJ_STATE: usize = 12;
 /// How many game-state floats an object carries.
 const OBJ_STATE_LEN: usize = OBJ_LEN - OBJ_STATE;
-/// Wire size of one object.
-const OBJ_BYTES: usize = OBJ_LEN * 4;
 
 /// A fresh object: at the origin, upright, still, and crate-sized.
 ///
@@ -98,21 +169,40 @@ const NAME_MAX: usize = 20; // per-player display name: a fixed byte field (NOT 
 ///
 /// The host rewinds a target to exactly the moment we rendered it, so a clean
 /// shot on a moving enemy registers where it looked like it should.
+///
+/// ONE CLOCK. Everything time-shaped in this module is seconds on `Session::tick`,
+/// which the host advances by `dt` and stamps into every snapshot, and which a
+/// client adopts. There used to be a second clock - a tick COUNT - and a constant
+/// `INTERP_TICKS` derived from a `SERVER_HZ = 60.0` that nothing enforced, because
+/// the tick advanced once per `update()` call, i.e. at the caller's frame rate. The
+/// same physical shot at the same speeds hit on a 60 Hz host and missed on a 240 Hz
+/// one, since three ticks is 50 ms at one rate and 12.5 ms at the other. Deriving
+/// the tick count from the delay fixed one of the two copies and left the other; a
+/// unit no rate can change is what removes the class.
 const INTERP_DELAY: f32 = 0.05;
 
-/// The rate the server ticks its simulation at, in Hz.
-const SERVER_HZ: f32 = 60.0;
+/// How far back a client may ask the host to rewind, in seconds.
+///
+/// Clamped at BOTH ends. The upper clamp (never past "now") was there because a
+/// client claiming a future view time asks the host to rewind forwards; the lower
+/// one was not, so a client could name any moment in the whole retained window and
+/// pick the most favourable one - a target rewound half a second is a target
+/// standing where it no longer is. This is a generous ceiling on interp delay plus
+/// a bad connection's round trip; anything past it is not latency.
+const MAX_REWIND: f32 = 0.35;
 
-/// The same delay, in server ticks - DERIVED, not written down twice.
-///
-/// The comment here used to say "these two MUST agree", which is an admission
-/// that nothing made them: two numbers, one fact, and a drift between them
-/// rewinds a target to a moment nobody rendered - a clean shot that misses and
-/// a phantom hit that lands, neither of which looks like a constant.
-///
-/// Rounded to the nearest tick, so a delay that is not a whole number of them
-/// picks the closer one rather than silently truncating toward zero.
-const INTERP_TICKS: u32 = (INTERP_DELAY * SERVER_HZ + 0.5) as u32;
+/// Seconds of collider history the host retains for the rewind. One second is
+/// comfortably past [`MAX_REWIND`], so the clamp - not eviction - is what bounds a
+/// rewind, and a clamped request always finds a sample.
+const LAG_WINDOW: f32 = 1.0;
+
+/// Seconds without any packet after which the host drops a client.
+const CLIENT_TIMEOUT: f32 = 3.0;
+/// Seconds without a snapshot after which a client stops rendering a remote.
+const REMOTE_TIMEOUT: f32 = 1.5;
+/// Seconds between full (non-delta) snapshots and world/object re-sends, so a lost
+/// datagram and a late joiner are the same non-problem.
+const KEYFRAME_INTERVAL: f32 = 0.5;
 
 /// A client is considered disconnected once it has gone this long (seconds) without
 /// a snapshot. `connected()` reports it and the game bails to the menu on it.
@@ -153,11 +243,9 @@ const SNAPSHOT_TIMEOUT: f32 = 5.0;
 /// and only the unacked depth reveals it.
 const PENDING_MAX: usize = 256;
 
-/// World-state entries per datagram. 240 f32s is 960 bytes of payload plus an 11-byte header,
-/// comfortably inside a 1200-byte safe MTU, so a chunk is never fragmented by the network.
-const WORLD_CHUNK: usize = 240;
-/// Hard cap on one world array: 64 chunks, which is what the completeness mask holds.
-const WORLD_MAX: usize = WORLD_CHUNK * 64;
+/// Hard cap on one world array, in floats: as many chunks as the completeness mask
+/// holds. Derived from [`MAX_DATAGRAM`], like every other split point.
+const WORLD_MAX: usize = ARRAY_MAX;
 /// How many independent world arrays a game gets.
 ///
 /// One array would force everything the host owns to be re-published whenever any of it moved:
@@ -202,19 +290,261 @@ impl Player {
 
 type InputBlob = [f32; INPUT_MAX];
 
+/// Inputs one client may have waiting. 64 is a second of a 60 Hz stream; a healthy
+/// session sits at round-trip depth (a handful) and never comes near it.
+const INBOX_MAX: usize = 64;
+
+/// How far a sequence number may leap forward before the host treats it as a
+/// RESYNC rather than as the next input.
+///
+/// The forward jump has to be handled explicitly, both ways round. Refusing it
+/// outright is what froze a body forever: the guard was `seq > acked_seq` against a
+/// high-water mark, so ONE packet claiming `u32::MAX` - a corrupt or reordered
+/// datagram, or a forged one aimed at a victim - discarded every honest input for
+/// the life of the session (measured: 180 inputs after it moved the client 0.0 m).
+/// Accepting it silently is no better, because then a leap is a way to skip the
+/// dedupe. So a leap past this bound drops what is queued and re-marks from the new
+/// sequence: the stream recovers, and nothing is applied twice.
+const SEQ_JUMP_MAX: u32 = 1024;
+
+/// Compare two sequence numbers on the circle they actually live on.
+///
+/// `a > b` is wrong for a counter that wraps: `1 > u32::MAX` is false, and that
+/// false is a permanently stuck client. Positive means `a` is newer than `b`.
+fn seq_delta(a: u32, b: u32) -> i32 {
+    a.wrapping_sub(b) as i32
+}
+
+/// A bounded queue of sequenced input blobs, with the three properties an
+/// authoritative host needs and an open-coded `VecDeque` had none of.
+///
+///  1. DEDUPE ON ENQUEUE, against the last sequence this queue accepted. The old
+///     guard compared against `acked_seq`, which is the APPLIED high-water mark and
+///     only moves when the drain runs - so every copy of a datagram that arrived
+///     between two host frames was queued and simulated. A link that duplicated
+///     every packet moved a client exactly twice as far, with no attacker involved.
+///  2. A HARD BOUND with drop-oldest, so a burst costs memory that is capped rather
+///     than unbounded, and the entries discarded are the ones an ack would have
+///     removed first.
+///  3. WRAP-SAFE ordering plus a RESYNC on an implausible leap (see
+///     [`SEQ_JUMP_MAX`]), so no single datagram can wedge the stream.
+///
+/// ONE queue type, used by networked clients AND by bots - `set_bot_input` replaces
+/// the pending input through the same object, so a bot's inputs obey the same
+/// ordering rules a player's do instead of a second hand-rolled path.
+struct InputQueue {
+    q: VecDeque<(u32, InputBlob)>,
+    /// The newest sequence ever ENQUEUED, not the newest applied. `None` until the
+    /// first input, so a stream may legitimately start at any sequence.
+    mark: Option<u32>,
+    /// Inputs refused or evicted, for diagnostics.
+    dropped: u64,
+}
+
+impl InputQueue {
+    fn new() -> InputQueue {
+        InputQueue {
+            q: VecDeque::new(),
+            mark: None,
+            dropped: 0,
+        }
+    }
+
+    /// Offer an input. Returns whether it was accepted (a duplicate, an out-of-order
+    /// straggler and an already-superseded sequence are all refusals).
+    fn enqueue(&mut self, seq: u32, blob: InputBlob) -> bool {
+        if let Some(m) = self.mark {
+            let d = seq_delta(seq, m);
+            if d <= 0 {
+                self.dropped += 1;
+                return false;
+            }
+            if d as u32 > SEQ_JUMP_MAX {
+                // A leap this large is not the next input. Start again from it
+                // rather than refusing forever or applying the gap.
+                self.dropped += self.q.len() as u64;
+                self.q.clear();
+            }
+        }
+        self.mark = Some(seq);
+        self.q.push_back((seq, blob));
+        while self.q.len() > INBOX_MAX {
+            self.q.pop_front();
+            self.dropped += 1;
+        }
+        true
+    }
+
+    /// Replace whatever is pending with one locally-produced input (a bot's brain).
+    /// Sequenced through the same mark, so the queue's ordering invariant holds for
+    /// a local actor exactly as it does for a remote one.
+    fn replace(&mut self, blob: InputBlob) {
+        self.q.clear();
+        let seq = self.mark.map(|m| m.wrapping_add(1)).unwrap_or(1);
+        self.mark = Some(seq);
+        self.q.push_back((seq, blob));
+    }
+
+    fn pop(&mut self) -> Option<(u32, InputBlob)> {
+        self.q.pop_front()
+    }
+    /// Put back an input the drain could not afford this update, at the front where it
+    /// came from - the queue's ordering invariant is one ascending run, and a back-push
+    /// would break it silently.
+    fn requeue(&mut self, seq: u32, blob: InputBlob) {
+        self.q.push_front((seq, blob));
+    }
+}
+
+/// What one input step costs against a client's budget.
+///
+/// `dt_in` is the declared timestep slot, or negative when the game has not declared
+/// one - in which case a step costs one STEP rather than its own seconds. Written once
+/// because the drain charges for a queued input and for a repeated one, and those two
+/// must not be able to disagree about the price.
+fn step_cost(dt_in: i32, inp: &InputBlob) -> f32 {
+    match dt_in {
+        d if d >= 0 && (d as usize) < INPUT_MAX => inp[d as usize].clamp(STEP_MIN, STEP_MAX),
+        _ => 1.0,
+    }
+}
+
+/// Seconds between join-handshake attempts while a client has no cookie.
+const HELLO_INTERVAL: f32 = 0.25;
+
+/// Seconds of simulated time a client may bank when it goes quiet, and steps it may
+/// bank when the game has not told the engine where `dt` lives.
+///
+/// A bucket, not a per-frame allowance: a client whose datagrams arrive bunched has
+/// to be able to catch up, and a client that sends ten inputs per host frame must
+/// not be able to travel ten times as far. Both fall out of "you may spend as much
+/// simulated time as has really elapsed, plus this much".
+const BUDGET_BURST_SECONDS: f32 = 0.25;
+const BUDGET_BURST_STEPS: f32 = 4.0;
+/// Bounds on one input's declared timestep, once the game has said which slot holds
+/// it. A client claiming `dt = 0` would otherwise buy unlimited steps, and one
+/// claiming `dt = 1000` would cross the map in a frame. The host writes the clamped
+/// value back into the blob before simulating, so its own sim sees what it charged.
+const STEP_MIN: f32 = 1.0 / 480.0;
+const STEP_MAX: f32 = 1.0 / 20.0;
+
+/// Shots, swings and projectile launches a client may fire per second, and how many
+/// it may bank. Generous for any real weapon; a scripted client firing every frame
+/// finds the ceiling.
+const ACTION_RATE: f32 = 20.0;
+const ACTION_BURST: f32 = 8.0;
+
+/// One host-registered weapon. THE definition of what a swing or a shot reaches -
+/// the wire carries a weapon id and an aim, and nothing else.
+///
+/// `reach` and `arc` used to come off the wire straight into `LagComp::melee_at_tick`,
+/// which clamps the arc to a half-angle of 180 degrees and has no bound on reach at
+/// all: a swing sent with `reach = 1e9, arc = 360` queued authoritative damage
+/// against every player on the map, including one 304 m away. The weapon class was
+/// the attacker's to pick too, so the damage the host's game applied was its choice
+/// as well.
+#[derive(Clone, Copy)]
+struct Weapon {
+    reach: f32,
+    arc: f32,
+    range: f32,
+}
+
+/// What an unregistered weapon id resolves to: a melee reach and arc a human body
+/// could plausibly have, and a hitscan range past the far side of any normal level.
+/// A game that registers nothing is therefore bounded rather than unbounded, and a
+/// game that registers a weapon overrides exactly that id.
+const DEFAULT_WEAPON: Weapon = Weapon {
+    reach: 2.5,
+    arc: 120.0,
+    range: 250.0,
+};
+/// Weapon ids are a `u8` on the wire, so the table is complete by construction.
+const WEAPON_SLOTS: usize = 256;
+
+/// How far a client's reported shot or swing origin may be from the host's own copy
+/// of that client's body, in metres, before the host refuses the action.
+///
+/// The origin was never compared with anything: a shot that started 59 m from the
+/// shooter's own body was validated and queued as authoritative damage. The default
+/// covers eye height above the body centre plus a body's width plus a step of
+/// movement between the client's frame and the tick the host rewound to; a game with
+/// an unusual camera raises it with `net_shot_tolerance`.
+const SHOT_TOLERANCE: f32 = 3.0;
+
+/// A flat `f32` array replicated whole, reassembled from chunks.
+///
+/// ONE staging mechanism for every whole-array channel - the world arrays, the
+/// object list and the fx list. They used to be three encoders with three failure
+/// modes: world chunked correctly, while objects and fx were single datagrams that
+/// simply stopped at whatever the receive buffer held (a host publishing 40 objects
+/// replicated 28 of them, silently). An array is published to the game only once
+/// every chunk of ONE generation is in, because half of one version and half of
+/// another is not a version.
+#[derive(Clone)]
+struct ArrayStage {
+    gen: u32,
+    buf: Vec<f32>,
+    got: u64,
+}
+
+impl ArrayStage {
+    fn new() -> ArrayStage {
+        ArrayStage {
+            gen: 0,
+            buf: Vec::new(),
+            got: 0,
+        }
+    }
+    /// Fold one chunk in. Returns true when this completes the generation.
+    fn take(&mut self, gen: u32, total: usize, offset: usize, vals: &[f32]) -> bool {
+        if total > ARRAY_MAX || offset + vals.len() > total {
+            return false;
+        }
+        if gen != self.gen || self.buf.len() != total {
+            self.gen = gen;
+            self.buf = vec![0.0; total];
+            self.got = 0;
+        }
+        self.buf[offset..offset + vals.len()].copy_from_slice(vals);
+        let chunk = offset / CHUNK_FLOATS;
+        if chunk >= CHUNK_MAX {
+            return false;
+        }
+        self.got |= 1u64 << chunk;
+        let want = total.div_ceil(CHUNK_FLOATS);
+        let full = match want {
+            0 => 0,
+            w if w >= CHUNK_MAX => u64::MAX,
+            w => (1u64 << w) - 1,
+        };
+        self.got == full
+    }
+}
+
 struct SClient {
     /// Network address, or 0.0.0.0:0 for a LOCAL actor (a bot): a bot is just a client whose input
     /// is produced by the host's AI brain and pushed into `inbox`, instead of arriving over `addr`.
     /// Everything else - state, the sim step, spawn/impulse overrides, broadcast, lag-comp - is
     /// identical. There is ONE actor array; "bot" is only an input source, not a separate type.
     addr: SocketAddr,
+    /// The 64-bit token this player joined with - its IDENTITY. 0 for a local actor.
+    ///
+    /// Identity used to be the source address, which made four separate symptoms of
+    /// one root: one stray datagram per forged address exhausted the lobby (eight
+    /// throwaway sockets locked a real player out of an 8-slot host); a peer whose
+    /// NAT mapping moved became a NEW player while the old one stayed replicated as
+    /// a ghost and as a phantom lag-comp hitbox for three seconds; and `TAG_LEAVE` /
+    /// `TAG_INPUT` keyed on `c.addr == from` let a forged source address kick or
+    /// steer somebody else's body.
+    token: u64,
     local: bool,
     /// Local actors only: false = dead, skip the sim step so the corpse stays frozen where the game
     /// parked it. Network clients are always alive here (their own client predicts their death).
     alive: bool,
     id: u32,
     state: Player,
-    inbox: VecDeque<(u32, InputBlob)>,
+    inbox: InputQueue,
     /// The most recent input blob received from this actor, kept whatever the movement model is.
     ///
     /// The host needs a client's INTENT for things that are not movement - opening a door,
@@ -223,9 +553,14 @@ struct SClient {
     /// straight from the input here instead: one answer, and it survives both movement models.
     last_input: InputBlob,
     acked_seq: u32,
-    /// server_tick when we last heard from this client - used to drop it gracefully when it
-    /// leaves/times out (so a flaky or reconnecting player doesn't leave a ghost that lingers).
-    last_seen: u64,
+    /// Session time (seconds) when we last heard from this client - used to drop it gracefully when
+    /// it leaves/times out (so a flaky or reconnecting player doesn't leave a ghost that lingers).
+    last_seen: f32,
+    /// Simulated time (or steps - see [`Session::step_cost`]) this client may still spend. Refilled
+    /// by the real elapsed time each update and capped, so input RATE is not movement rate.
+    budget: f32,
+    /// Shots/swings/launches this client may still perform, refilled at [`ACTION_RATE`].
+    actions: f32,
     last_sent: std::collections::HashMap<u32, Player>,
     /// Per-meta-slot: true once the host has taken authority over it (hp/shield), so the
     /// client's self-reported value is no longer relayed into it - the host's value wins.
@@ -247,7 +582,8 @@ struct SClient {
 struct Remote {
     interp: InterpBuffer,
     last: Player,
-    last_seen: u32,
+    /// Session time (seconds) of the last snapshot that carried this remote.
+    last_seen: f32,
 }
 
 /// A client's hitscan shot the host has VALIDATED with lag compensation (rewound
@@ -299,7 +635,17 @@ pub struct Session {
     is_server: bool,
     server_addr: Option<SocketAddr>,
     my_id: u32,
+    /// THE clock: seconds of session time. The host advances it by `dt` and stamps it
+    /// into every snapshot; a client adopts the stamp and advances it between
+    /// snapshots. Lag-comp samples, the rewind, every timeout and the keyframe cadence
+    /// are all keyed on it, so none of them can depend on anyone's frame rate.
     tick: f32,
+    /// Receive buffer, one byte LONGER than the largest legal datagram.
+    ///
+    /// A datagram that does not fit is a datagram this protocol did not send, and reading
+    /// one byte past the limit is what lets `update` tell "oversize" from "exactly full"
+    /// and refuse it. `recv_from` truncates silently, so without the extra byte an
+    /// oversize datagram would arrive looking like a valid short one.
     buf: Vec<u8>,
     ids: Vec<u32>,
     interest: f32,
@@ -337,15 +683,19 @@ pub struct Session {
     /// CLIENT: the generation being assembled, its buffer, and which chunks have arrived. The
     /// array is published to the game only once every chunk of one generation is in - a warren
     /// built from half of one version and half of another is not a warren.
-    world_stage_gen: [u32; WORLD_CH],
-    world_stage: [Vec<f32>; WORLD_CH],
-    world_stage_got: [u64; WORLD_CH],
+    world_stage: [ArrayStage; WORLD_CH],
     objects: Vec<[f32; OBJ_LEN]>,
     /// Host change-detection: objects are static until shot/bumped, so we only resend when moved.
     last_sent_objects: Vec<[f32; OBJ_LEN]>,
+    /// Generation of the object list, and the client's staging buffer for it - the same
+    /// whole-array mechanism the world arrays use, because it is the same problem.
+    objects_gen: u32,
+    objects_stage: ArrayStage,
     /// Transient visuals (loot drops + in-flight projectiles): host fills + replicates each
     /// frame; clients render. Each entry is [x, y, z, kind] (kind 0-2 drops, 3 rocket, 4 grenade).
     fx: Vec<[f32; 4]>,
+    fx_gen: u32,
+    fx_stage: ArrayStage,
     /// Was the last fx broadcast empty? (so we send exactly one empty list to clear, then stop).
     last_fx_empty: bool,
     /// Kill events (killer, victim net ids). Host: pushed by its game when the death sweep
@@ -363,7 +713,34 @@ pub struct Session {
     booms_in: Vec<Boom>,
     next_id: u32,
     lag: LagComp,
-    server_tick: u64,
+    /// HOST: the weapon table. Indexed by the wire's weapon id, so a lookup cannot fail
+    /// and there is exactly one definition of what any weapon reaches.
+    weapons: Vec<Weapon>,
+    /// HOST: how far a reported shot/swing origin may be from the host's own copy of
+    /// the shooter (see [`SHOT_TOLERANCE`]).
+    shot_tolerance: f32,
+    /// HOST: a per-process secret keying the join cookie. `RandomState` seeds SipHash
+    /// from the OS on first use, which is what makes the cookie unguessable to an
+    /// off-path sender - the whole point of the round trip.
+    secret: RandomState,
+    /// Session time (seconds) of the last keyframe broadcast, and a request for one
+    /// on the next broadcast whatever the clock says.
+    ///
+    /// A client admitted just after a keyframe would otherwise wait most of
+    /// [`KEYFRAME_INTERVAL`] for the world arrays and the object list, because those are
+    /// sent on CHANGE and a change that happened before it joined is not one it saw.
+    /// Admission is exactly the event that makes a fresh keyframe necessary, so it asks
+    /// for one rather than leaving a joiner to wait out a timer.
+    last_keyframe: f32,
+    force_keyframe: bool,
+    /// CLIENT: this peer's join token, and the cookie the host issued for it. No input
+    /// goes on the wire until the cookie is in hand, because without it the host has no
+    /// reason to believe this address can receive.
+    local_token: u64,
+    cookie: Option<u64>,
+    /// CLIENT: session time of the last `TAG_HELLO`, so the handshake retries on loss
+    /// without flooding.
+    last_hello: f32,
     /// Validated client shots awaiting the host game's authoritative damage (drained per frame).
     server_hits: Vec<ServerHit>,
     /// Client projectile launches awaiting the host game's simulation + authoritative damage.
@@ -377,13 +754,11 @@ pub struct Session {
     smooth_err: [f32; 3],
     pending: VecDeque<(u32, InputBlob)>,
     next_seq: u32,
-    last_server_tick: u32,
     /// Client: whether we've received any snapshot yet, and our local clock when the last one
     /// arrived - for net_connected() (join handshake "spawn only once initialised" + clean
     /// "host disconnected" detection).
     got_snap: bool,
     last_snap_tick: f32,
-    last_snap_players: usize,
     remotes: Vec<(u32, Remote)>,
     last_hit: (i64, [f32; 3]),
     /// Monotonic count of authoritative hit CONFIRMATIONS received from the host
@@ -409,6 +784,21 @@ pub struct Session {
     /// the SERVER forces this slot high for ONE re-sim tick, so WHEN an actor respawns is server-owned
     /// and identical for players and bots (the sim teleports it to the server-chosen respawn_pos).
     respreq_in: i32,
+    /// Index of the input slot the game reads as this frame's TIMESTEP (set via
+    /// net_dt_input_slot). -1 = unset.
+    ///
+    /// Games already put `dt` in the input blob, because a sim that integrates has to
+    /// know how long a step is. Telling the engine WHERE it is turns "how many inputs
+    /// may I apply" from a guess into arithmetic: a client may spend as much simulated
+    /// time as has really elapsed, so ten inputs per host frame buy one frame of
+    /// movement instead of ten. The host also CLAMPS the declared step (see
+    /// [`STEP_MIN`]/[`STEP_MAX`]) and writes the clamped value back before simulating,
+    /// so a blob claiming `dt = 0` cannot buy unlimited steps and one claiming `dt =
+    /// 1000` cannot cross the map in a frame.
+    ///
+    /// Unset, the budget falls back to counting STEPS, which bounds the amplification
+    /// but ties a client's movement rate to the host's frame rate. Declare the slot.
+    dt_in: i32,
     /// The local player's outgoing metadata (set via net_set_meta), broadcast each frame.
     local_meta: [f32; META_LEN],
     /// The LOCAL player's exact 64-bit tag (see `Player::tag`).
@@ -516,7 +906,33 @@ impl Session {
         // firewall dialog from the other side of the same session.
         let sock = UdpSocket::bind((bind_addr().as_str(), 0))?;
         sock.set_nonblocking(true)?;
+        // SOURCE FILTER, in the kernel. A connected UDP socket only delivers datagrams
+        // from the peer it is connected to, so a foreign datagram is dropped before this
+        // process ever sees it - and it stays dropped however this module's packet
+        // handling is rewritten later, which a check written in Rust does not.
+        //
+        // It was completely absent: `update` read `from` and then called
+        // `on_client_packet(&pkt)` without it, and that function had no `from` parameter
+        // at all. One hand-forged TAG_SNAPSHOT from an unrelated socket moved the local
+        // player from x=2.33 to x=999 and rewrote its metadata. `on_client_packet` takes
+        // `from` and checks it too, so the rule is visible in the code as well as
+        // enforced under it - a belt the reader can see, and braces the reader cannot
+        // remove by accident.
+        sock.connect(addr)?;
         Ok(Session::base(sock, false, Some(addr)))
+    }
+    /// A value an off-path attacker cannot predict.
+    ///
+    /// `RandomState` seeds SipHash's 128-bit key from the OS on first use in the
+    /// process; hashing a counter with it yields a fresh unguessable 64 bits. This is
+    /// the only randomness the module needs, and it is std-only, so there is no
+    /// dependency to keep honest.
+    fn fresh_token() -> u64 {
+        let s = RandomState::new();
+        let mut h = s.build_hasher();
+        std::time::Instant::now().elapsed().as_nanos().hash(&mut h);
+        (&s as *const RandomState as usize).hash(&mut h);
+        h.finish()
     }
     fn base(sock: UdpSocket, is_server: bool, server_addr: Option<SocketAddr>) -> Session {
         let d = DECL.with(|d| *d.borrow());
@@ -526,7 +942,7 @@ impl Session {
             server_addr,
             my_id: 0,
             tick: 0.0,
-            buf: vec![0u8; 2048],
+            buf: vec![0u8; MAX_DATAGRAM + 1],
             ids: vec![0],
             interest: 80.0,
             // Match the character capsule the game builds (phys3d_add_character r=0.6, half=0.3)
@@ -547,12 +963,14 @@ impl Session {
             world: std::array::from_fn(|_| Vec::new()),
             world_gen: [0; WORLD_CH],
             last_sent_world: std::array::from_fn(|_| Vec::new()),
-            world_stage_gen: [0; WORLD_CH],
-            world_stage: std::array::from_fn(|_| Vec::new()),
-            world_stage_got: [0; WORLD_CH],
+            world_stage: std::array::from_fn(|_| ArrayStage::new()),
             objects: Vec::new(),
             last_sent_objects: Vec::new(),
+            objects_gen: 0,
+            objects_stage: ArrayStage::new(),
             fx: Vec::new(),
+            fx_gen: 0,
+            fx_stage: ArrayStage::new(),
             last_fx_empty: true,
             kill_out: Vec::new(),
             kill_in: Vec::new(),
@@ -561,18 +979,23 @@ impl Session {
             booms_out: Vec::new(),
             booms_in: Vec::new(),
             next_id: 1,
-            lag: LagComp::new(64),
-            server_tick: 0,
+            lag: LagComp::new(LAG_WINDOW),
+            weapons: vec![DEFAULT_WEAPON; WEAPON_SLOTS],
+            shot_tolerance: SHOT_TOLERANCE,
+            secret: RandomState::new(),
+            last_keyframe: f32::NEG_INFINITY,
+            force_keyframe: false,
+            local_token: if is_server { 0 } else { Session::fresh_token() },
+            cookie: None,
+            last_hello: f32::NEG_INFINITY,
             server_hits: Vec::new(),
             server_projectiles: Vec::new(),
             pred: Player::spawn(),
             smooth_err: [0.0; 3],
             pending: VecDeque::new(),
             next_seq: 1,
-            last_server_tick: 0,
             got_snap: false,
             last_snap_tick: 0.0,
-            last_snap_players: 0,
             remotes: Vec::new(),
             last_hit: (-1, [0.0; 3]),
             hit_seq: 0,
@@ -580,6 +1003,7 @@ impl Session {
             spawn_in: -1,
             impulse_in: -1,
             respreq_in: -1,
+            dt_in: -1,
             local_meta: [0.0; META_LEN],
             local_tag: 0,
             local_input: [0.0; INPUT_MAX],
@@ -698,8 +1122,12 @@ impl Session {
             while self.pending.len() > PENDING_MAX {
                 self.pending.pop_front();
             }
-            if let Some(addr) = self.server_addr {
+            // Nothing goes on the wire before the cookie round trip has completed - the
+            // host would refuse it anyway, and sending it would only teach a flooder that
+            // unauthenticated input is worth forging. `update` retries the hello.
+            if let Some(hdr) = self.client_hdr(TAG_INPUT) {
                 let pkt = encode_input(
+                    hdr,
                     seq,
                     &blob,
                     self.input_len,
@@ -709,10 +1137,10 @@ impl Session {
                     self.state_len,
                     self.local_tag,
                 );
-                let sent = self.sock.send_to(&pkt, addr);
+                let sent = self.send(&pkt);
                 if std::env::var("AURORA_NET_TRACE").is_ok() {
                     eprintln!(
-                        "net trace: client seq={seq} -> {addr} bytes={} result={:?} local={:?}",
+                        "net trace: client seq={seq} bytes={} result={:?} local={:?}",
                         pkt.len(),
                         sent,
                         self.sock.local_addr()
@@ -721,6 +1149,56 @@ impl Session {
             }
             seq
         }
+    }
+
+    /// Put one datagram on the wire, refusing to send one this protocol declares
+    /// illegal.
+    ///
+    /// THE send path, so the size rule is enforced once rather than remembered at
+    /// twenty call sites. In a debug build an oversize datagram is a panic, because it
+    /// is an encoder bug and the encoder's author is the person who should hear about
+    /// it; in a release build it is dropped, because shipping a game that aborts on a
+    /// large object list is worse than shipping one that drops a packet.
+    fn send(&self, pkt: &[u8]) -> std::io::Result<usize> {
+        debug_assert!(
+            pkt.len() <= MAX_DATAGRAM,
+            "encoder produced a {}-byte datagram; MAX_DATAGRAM is {MAX_DATAGRAM}",
+            pkt.len()
+        );
+        if pkt.len() > MAX_DATAGRAM {
+            return Ok(0);
+        }
+        match self.server_addr {
+            // The client socket is connected (see `join`), so `send` is the matching call.
+            Some(_) if !self.is_server => self.sock.send(pkt),
+            _ => Ok(0),
+        }
+    }
+
+    /// Send to one client's address, with the same size rule.
+    fn send_to(&self, pkt: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        debug_assert!(
+            pkt.len() <= MAX_DATAGRAM,
+            "encoder produced a {}-byte datagram; MAX_DATAGRAM is {MAX_DATAGRAM}",
+            pkt.len()
+        );
+        if pkt.len() > MAX_DATAGRAM {
+            return Ok(0);
+        }
+        self.sock.send_to(pkt, addr)
+    }
+
+    /// The 17-byte header every client -> host datagram carries: tag, token, cookie.
+    ///
+    /// `None` until the host has issued a cookie, which is what makes "the host has
+    /// agreed to talk to me" a state this code cannot forget to check.
+    fn client_hdr(&self, tag: u8) -> Option<Vec<u8>> {
+        let cookie = self.cookie?;
+        let mut b = Vec::with_capacity(MAX_DATAGRAM);
+        b.push(tag);
+        put_u64(&mut b, self.local_token);
+        put_u64(&mut b, cookie);
+        Some(b)
     }
 
     /// Fire a hitscan ray. On the host it resolves now; on a client it sends the
@@ -735,8 +1213,9 @@ impl Session {
         if self.is_server {
             // The host's own shot resolves immediately against the live world (it IS the
             // authority); its game applies that damage locally, so we don't enqueue it.
-            self.last_hit = match self.lag.raycast_at_tick(o, d, self.server_tick, 0) {
-                Some(h) => (
+            let w = self.weapon(weapon);
+            self.last_hit = match self.lag.raycast_at_time(o, d, self.tick, 0) {
+                Some(h) if h.distance <= w.range => (
                     h.entity as i64,
                     [
                         o[0] + d[0] * h.distance,
@@ -744,67 +1223,119 @@ impl Session {
                         o[2] + d[2] * h.distance,
                     ],
                 ),
-                None => (-1, [0.0; 3]),
+                _ => (-1, [0.0; 3]),
             };
-        } else if let Some(addr) = self.server_addr {
-            // Rewind the host to the SAME moment we render remotes at: the interp buffer shows them
-            // INTERP_DELAY behind, which at ~62.5 Hz is INTERP_TICKS ticks. Sending a smaller offset
-            // (the old -2) rewound to a more-recent position than we aimed at, so a fast-moving target's
-            // hitbox sat ahead of where we saw it. Keep this in lockstep with InterpBuffer's delay.
-            let vt = self.last_server_tick.saturating_sub(INTERP_TICKS);
-            let _ = self.sock.send_to(&encode_fire(vt, o, d, weapon), addr);
+        } else if let Some(mut b) = self.client_hdr(TAG_FIRE) {
+            // Rewind the host to the SAME moment we render remotes at: the interp buffer
+            // shows them INTERP_DELAY behind, so `tick - INTERP_DELAY` is exactly the
+            // time we aimed at. This used to be a tick COUNT derived from an unenforced
+            // SERVER_HZ, which made the same shot hit at one host frame rate and miss at
+            // another; a time is the same time whatever anyone's frame rate is.
+            encode_fire(&mut b, self.tick - INTERP_DELAY, o, d, weapon);
+            let _ = self.send(&b);
         }
     }
-    /// Swing a melee weapon: everything within `reach` of `o` and inside an arc
-    /// of `arc` degrees about `facing`. On the host it resolves now; on a client
-    /// it goes to the host with the view tick, so the swing is judged against
-    /// where targets were on this screen rather than where latency left them.
+    /// Swing a melee weapon at `weapon`'s reach and arc, about `facing`. On the host it
+    /// resolves now; on a client it goes to the host with the view TIME, so the swing is
+    /// judged against where targets were on this screen rather than where latency left
+    /// them.
+    ///
+    /// The reach and the arc are the HOST's, from its weapon table - see [`Weapon`] and
+    /// `set_weapon`. They used to travel on the wire, which made the swing's geometry the
+    /// attacker's to choose.
     ///
     /// Cleaves. `last_hit` reports the nearest for the swinger's own hitmarker,
     /// but every target the swing covered is queued for authoritative damage:
     /// how many one swing may hit is the weapon's business, not the netcode's.
+    // The parameter list mirrors this builtin's row in `aurora-abi`, which is the single
+    // source of truth for its signature; grouping the arguments would break the 1:1
+    // correspondence the table is built on.
     #[allow(clippy::too_many_arguments)]
-    pub fn melee(
-        &mut self,
-        ox: f32,
-        oy: f32,
-        oz: f32,
-        fx: f32,
-        fy: f32,
-        fz: f32,
-        reach: f32,
-        arc: f32,
-        weapon: u8,
-    ) {
+    pub fn melee(&mut self, ox: f32, oy: f32, oz: f32, fx: f32, fy: f32, fz: f32, weapon: u8) {
         let o = [ox, oy, oz];
         let f = [fx, fy, fz];
         if self.is_server {
             // The host's own swing resolves against the live world: it IS the
             // authority, and its game applies that damage locally, so nothing is
-            // enqueued for it.
-            let hits = self
-                .lag
-                .melee_at_tick(o, f, reach, arc, self.server_tick, 0);
+            // enqueued for it. Through the same table a client's swing goes through,
+            // so one weapon means one reach on every path.
+            let w = self.weapon(weapon);
+            let hits = self.lag.melee_at_time(o, f, w.reach, w.arc, self.tick, 0);
             self.last_hit = match hits.first() {
                 Some(h) => (h.entity as i64, contact_point(o, f, h.distance)),
                 None => (-1, [0.0; 3]),
             };
-        } else if let Some(addr) = self.server_addr {
-            // The same rewind a shot uses: remotes are rendered INTERP_TICKS
-            // behind, so that is the moment a swing has to be judged at too.
-            let vt = self.last_server_tick.saturating_sub(INTERP_TICKS);
-            let _ = self
-                .sock
-                .send_to(&encode_melee(vt, o, f, reach, arc, weapon), addr);
+        } else if let Some(mut b) = self.client_hdr(TAG_MELEE) {
+            encode_melee(&mut b, self.tick - INTERP_DELAY, o, f, weapon);
+            let _ = self.send(&b);
+        }
+    }
+
+    /// The host's definition of a weapon. Total: the table has an entry for every id the
+    /// wire can name, so a client cannot pick one that has no bound.
+    fn weapon(&self, id: u8) -> Weapon {
+        self.weapons[id as usize]
+    }
+    /// HOST: define what weapon `id` reaches. `arc_degrees` is the full melee arc about
+    /// the facing; `range` bounds a hitscan shot.
+    pub fn set_weapon(&mut self, id: u8, reach: f32, arc_degrees: f32, range: f32) {
+        self.weapons[id as usize] = Weapon {
+            reach: reach.clamp(0.0, 1000.0),
+            arc: arc_degrees.clamp(0.0, 360.0),
+            range: range.clamp(0.0, 10000.0),
+        };
+    }
+    /// HOST: how far a reported shot/swing origin may be from this host's own copy of the
+    /// shooter's body before the action is refused.
+    pub fn set_shot_tolerance(&mut self, m: f32) {
+        self.shot_tolerance = m.max(0.0);
+    }
+
+    // The declared input-slot layout. One named method per fact, rather than the
+    // builtins reaching into private fields - which is also what lets a test outside
+    // this module drive the same configuration a game does.
+    /// Which 3 input slots carry the server-chosen respawn point (-1 = none).
+    pub fn set_spawn_input_slot(&mut self, base: i32) {
+        self.spawn_in = base;
+    }
+    /// Which 3 input slots carry the server-chosen blast impulse (-1 = none).
+    pub fn set_impulse_input_slot(&mut self, base: i32) {
+        self.impulse_in = base;
+    }
+    /// Which single input slot the game reads as its respawn request (-1 = none).
+    pub fn set_respawn_trigger_slot(&mut self, base: i32) {
+        self.respreq_in = base;
+    }
+    /// Which single input slot carries this frame's timestep (-1 = none). See `dt_in`.
+    pub fn set_dt_input_slot(&mut self, slot: i32) {
+        self.dt_in = slot;
+    }
+    /// HOST: where actor `id` will land when it next respawns.
+    pub fn respawn_client(&mut self, id: u32, p: [f32; 3]) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == id) {
+            c.respawn_pos = p;
+        }
+    }
+    /// HOST: shove actor `id` by this impulse on its next step.
+    pub fn push_impulse(&mut self, id: u32, i: [f32; 3]) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == id) {
+            c.impulse = i;
+        }
+    }
+    /// HOST: respawn actor `id` NOW - the next step that runs for it forces the
+    /// respawn-request slot high.
+    pub fn force_respawn(&mut self, id: u32) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == id) {
+            c.respawn_pending = true;
         }
     }
 
     /// Client: tell the host we're leaving the lobby so it drops us immediately (no ghost). Sent a
     /// few times since UDP can lose a single packet; harmless on the host (no server_addr).
     pub fn leave(&mut self) {
-        if let Some(addr) = self.server_addr {
+        if let Some(b) = self.client_hdr(TAG_LEAVE) {
             for _ in 0..3 {
-                let _ = self.sock.send_to(&[TAG_LEAVE], addr);
+                let _ = self.send(&b);
             }
         }
     }
@@ -815,8 +1346,9 @@ impl Session {
         if self.is_server {
             return;
         }
-        if let Some(addr) = self.server_addr {
-            let _ = self.sock.send_to(&encode_projectile(kind, o, v), addr);
+        if let Some(mut b) = self.client_hdr(TAG_PROJECTILE) {
+            encode_projectile(&mut b, kind, o, v);
+            let _ = self.send(&b);
         }
     }
     pub fn hit_player(&self) -> i64 {
@@ -844,6 +1376,20 @@ impl Session {
         loop {
             match self.sock.recv_from(&mut self.buf) {
                 Ok((n, from)) => {
+                    // OVERSIZE = REJECTED, not truncated. `recv_from` fills the buffer and
+                    // throws the rest away with no error, so a datagram longer than this
+                    // protocol can legally send would otherwise arrive looking like a
+                    // short, valid one - which is exactly how a 2091-byte object list
+                    // became 28 of 40 objects with nobody told. The buffer is one byte
+                    // longer than legal so this comparison can see the difference.
+                    if n > MAX_DATAGRAM {
+                        if std::env::var("AURORA_NET_TRACE").is_ok() {
+                            eprintln!(
+                                "net trace: refused a >{MAX_DATAGRAM}-byte datagram from {from}"
+                            );
+                        }
+                        continue;
+                    }
                     let pkt = self.buf[..n].to_vec();
                     if std::env::var("AURORA_NET_TRACE").is_ok() {
                         eprintln!(
@@ -857,10 +1403,16 @@ impl Session {
                     if self.is_server {
                         self.on_server_packet(&pkt, from);
                     } else {
-                        self.on_client_packet(&pkt);
+                        self.on_client_packet(&pkt, from);
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // A CONNECTED UDP socket surfaces ICMP port-unreachable as a recv error.
+                // A host that blips - restarting, or not up yet during a join - therefore
+                // raises this on a socket that is otherwise fine, and the blanket `break`
+                // below would abandon every datagram still queued behind it. Skip the
+                // notification and keep draining.
+                Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
                 Err(e) => {
                     if std::env::var("AURORA_NET_TRACE").is_ok() {
                         eprintln!("net trace: recv error {e:?}");
@@ -871,79 +1423,19 @@ impl Session {
         }
 
         if self.is_server {
-            // HOST-AUTHORITATIVE movement: re-simulate each client's queued inputs in order on the
-            // host's own state (c.state.s), so the host - not the client - decides where everyone is.
-            // Clients still predict locally and reconcile against this.
-            let (sim_fn, sim_env) = (self.sim_fn, self.sim_env);
-            let owned = self.owned_movement;
-            let sp_in = self.spawn_in;
-            let imp_in = self.impulse_in;
-            let rr_in = self.respreq_in;
-            for c in &mut self.clients {
-                // Dead LOCAL actor (a bot corpse): skip the step so it stays frozen where the game
-                // parked it. A networked client is always alive here (its own client predicts death).
-                if c.local && !c.alive {
-                    continue;
-                }
-                // SERVER-AUTHORITATIVE BLAST IMPULSE: the host decides this actor's knockback (set
-                // via net_push_impulse - bots included, by id). Consumed here, applied to the FIRST
-                // re-sim this update and zeroed for the rest - one shove, server-originated.
-                let mut imp = c.impulse;
-                c.impulse = [0.0; 3];
-                // SERVER-FORCED RESPAWN: the host owns WHEN every actor comes back (net_force_respawn).
-                // Forced into the FIRST re-sim this update and cleared - one teleport, server-decided,
-                // identical for a player and a bot.
-                let mut do_resp = c.respawn_pending;
-                c.respawn_pending = false;
-                while let Some((seq, mut inp)) = c.inbox.pop_front() {
-                    // SERVER-AUTHORITATIVE SPAWN: overwrite the game's respawn-point input slots with
-                    // the host-chosen respawn_pos for THIS client. The client only PREDICTS its respawn
-                    // position; the host decides WHERE it lands (and a forged input can't teleport it).
-                    if sp_in >= 0 {
-                        let b = sp_in as usize;
-                        if b + 2 < INPUT_MAX {
-                            inp[b] = c.respawn_pos[0];
-                            inp[b + 1] = c.respawn_pos[1];
-                            inp[b + 2] = c.respawn_pos[2];
-                        }
-                    }
-                    // Overwrite the impulse slots with the host's authoritative value (the client's
-                    // own predicted blast_i is replaced, so it can't withhold its knockback). Zeroed
-                    // after the first input so only one tick gets the shove.
-                    if imp_in >= 0 {
-                        let b = imp_in as usize;
-                        if b + 2 < INPUT_MAX {
-                            inp[b] = imp[0];
-                            inp[b + 1] = imp[1];
-                            inp[b + 2] = imp[2];
-                        }
-                    }
-                    imp = [0.0; 3];
-                    // Force the respawn-request slot high for this one tick (server-owned WHEN).
-                    if do_resp && rr_in >= 0 && (rr_in as usize) < INPUT_MAX {
-                        inp[rr_in as usize] = 1.0;
-                    }
-                    do_resp = false;
-                    // Under owned movement a NETWORKED client's body has exactly one simulator -
-                    // itself - and its report was already taken in on_server_packet. Re-running
-                    // the sim here would be a second simulator writing the same slots, which is
-                    // the drift this model exists to remove. Local actors (bots) are the host's
-                    // own and always stepped.
-                    if !owned || c.local {
-                        run_sim(sim_fn, sim_env, &mut c.state.s, &inp);
-                    }
-                    c.acked_seq = seq;
-                }
-            }
-            self.server_tick += 1;
-            // GRACEFUL LEAVE: drop clients we haven't heard from in ~3s (quit / timed out). Without
-            // this they linger forever as ghosts the host keeps re-simulating (they fall + respawn-
-            // loop = "remote players keep dying"), and their slot never frees for a bot to return.
-            let cutoff = self.server_tick.saturating_sub(180);
+            // ONE CLOCK, advanced before anything is stamped with it, so a lag-comp
+            // sample and the snapshot that announces it name the same moment.
+            self.tick += dt;
+            self.drain_clients(dt);
+            // GRACEFUL LEAVE: drop clients we haven't heard from in CLIENT_TIMEOUT seconds
+            // (quit / timed out). Without this they linger forever as ghosts the host keeps
+            // re-simulating (they fall + respawn-loop = "remote players keep dying"), and
+            // their slot never frees for a bot to return.
+            let cutoff = self.tick - CLIENT_TIMEOUT;
             // never time out a local bot; drop_actors also sheds the departed id from every
             // surviving client's delta baseline and from lag-comp.
             self.drop_actors(|c| !c.local && c.last_seen < cutoff);
-            let st = self.server_tick;
+            let st = self.tick;
             let r = self.hit_radius;
             let hh = self.hit_half;
             if !self.dedicated {
@@ -979,7 +1471,6 @@ impl Session {
                     o[OBJ_COLLIDER + 1],
                 );
             }
-            self.tick += dt;
             self.broadcast();
             // player_count / player_id_at expose only the NETWORKED players (the game uses them to
             // count humans). Local bots are in `clients` too but are NOT players in this sense.
@@ -996,6 +1487,17 @@ impl Session {
             };
         } else {
             self.tick += dt;
+            // The join handshake, retried until the host answers. It costs the host no
+            // state to answer, so retrying is cheap for both sides; without a cookie this
+            // client sends nothing else at all.
+            if self.cookie.is_none() && self.tick - self.last_hello >= HELLO_INTERVAL {
+                self.last_hello = self.tick;
+                let mut b = Vec::with_capacity(10);
+                b.push(TAG_HELLO);
+                b.push(PROTO_VERSION);
+                put_u64(&mut b, self.local_token);
+                let _ = self.send(&b);
+            }
             // Ease the reconcile error toward 0 (~0.82/frame ~= gone in ~80 ms). Below 1 mm just clear it.
             for i in 0..3 {
                 self.smooth_err[i] *= 0.82;
@@ -1003,13 +1505,142 @@ impl Session {
                     self.smooth_err[i] = 0.0;
                 }
             }
-            let now = self.last_server_tick;
+            let now = self.tick;
             self.remotes
-                .retain(|(_, r)| now.saturating_sub(r.last_seen) <= 90);
+                .retain(|(_, r)| now - r.last_seen <= REMOTE_TIMEOUT);
             self.ids = std::iter::once(self.my_id)
                 .chain(self.remotes.iter().map(|(id, _)| *id))
                 .collect();
         }
+    }
+
+    /// What refills a client's step budget each update, and how much it may bank.
+    ///
+    /// ONE bucket, two units. With a declared `dt` slot the unit is SECONDS of
+    /// simulated time and the refill is the real time that just passed, which caps a
+    /// client at exactly real-time movement however many datagrams it sends. Without
+    /// one the unit is STEPS and the refill is one per update, which still caps the
+    /// amplification but ties the rate to the host's frame rate - so declare the slot.
+    fn budget_refill(&self, dt: f32) -> (f32, f32) {
+        if self.dt_in >= 0 && (self.dt_in as usize) < INPUT_MAX {
+            (dt, BUDGET_BURST_SECONDS)
+        } else {
+            (1.0, BUDGET_BURST_STEPS)
+        }
+    }
+
+    /// Step every actor once for this update, from its queued inputs if it has any and
+    /// from its last input if it has none.
+    ///
+    /// The empty case is the point. This used to be `while let Some(..) = inbox.pop()`,
+    /// so a tick on which nothing arrived ran the body ZERO times - and `impulse` and
+    /// `respawn_pending` had already been consumed into locals ABOVE the loop, so the
+    /// host's own decisions were thrown away on any frame where that client's inbox was
+    /// empty. One lost datagram was enough: a forced respawn to (50,60,70) left the
+    /// client sitting at (2,0), and `net_force_respawn`'s own doc calls itself "the
+    /// authority that actually lands it". They are consumed HERE, by a step that
+    /// actually applies them.
+    fn drain_clients(&mut self, dt: f32) {
+        let (sim_fn, sim_env) = (self.sim_fn, self.sim_env);
+        let owned = self.owned_movement;
+        let sp_in = self.spawn_in;
+        let imp_in = self.impulse_in;
+        let rr_in = self.respreq_in;
+        let dt_in = self.dt_in;
+        let (refill, burst) = self.budget_refill(dt);
+        for c in &mut self.clients {
+            // Dead LOCAL actor (a bot corpse): skip the step so it stays frozen where the game
+            // parked it. A networked client is always alive here (its own client predicts death).
+            if c.local && !c.alive {
+                continue;
+            }
+            c.budget = (c.budget + refill).min(burst);
+            c.actions = (c.actions + dt * ACTION_RATE).min(ACTION_BURST);
+            let mut stepped = false;
+            // Peek the cost before committing: an input the budget cannot pay for stays
+            // queued rather than being discarded, so a client whose datagrams arrive
+            // bunched catches up as the budget refills instead of losing them.
+            while let Some((seq, mut inp)) = c.inbox.pop() {
+                let cost = step_cost(dt_in, &inp);
+                if cost > c.budget {
+                    c.inbox.requeue(seq, inp);
+                    break;
+                }
+                c.budget -= cost;
+                // The host owns the timestep too: write the clamped step back, so the sim
+                // sees the value the budget was charged for and a blob claiming dt = 0 or
+                // dt = 1000 cannot make the two disagree.
+                if dt_in >= 0 && (dt_in as usize) < INPUT_MAX {
+                    inp[dt_in as usize] = cost;
+                }
+                Session::apply_overrides(c, &mut inp, sp_in, imp_in, rr_in);
+                // Under owned movement a NETWORKED client's body has exactly one simulator -
+                // itself - and its report was already taken in on_server_packet. Re-running
+                // the sim here would be a second simulator writing the same slots, which is
+                // the drift this model exists to remove. Local actors (bots) are the host's
+                // own and always stepped.
+                if !owned || c.local {
+                    run_sim(sim_fn, sim_env, &mut c.state.s, &inp);
+                }
+                c.acked_seq = seq;
+                stepped = true;
+            }
+            if stepped || (c.impulse == [0.0; 3] && !c.respawn_pending) {
+                continue;
+            }
+            // Nothing arrived and the host has something to land on this actor: step from
+            // the last input we did receive. A repeated frame is what every
+            // server-authoritative shooter does with a lost input, and it is the only
+            // moment at which `impulse` and `respawn_pending` can be honestly consumed.
+            let mut inp = c.last_input;
+            let cost = step_cost(dt_in, &inp);
+            if cost > c.budget {
+                continue;
+            }
+            c.budget -= cost;
+            if dt_in >= 0 && (dt_in as usize) < INPUT_MAX {
+                inp[dt_in as usize] = cost;
+            }
+            Session::apply_overrides(c, &mut inp, sp_in, imp_in, rr_in);
+            if !owned || c.local {
+                run_sim(sim_fn, sim_env, &mut c.state.s, &inp);
+            }
+        }
+    }
+
+    /// Stamp the host's authoritative decisions into one input blob, consuming the
+    /// one-shot ones. Called by every path that actually runs a step, so there is one
+    /// answer to "when does a forced respawn land".
+    fn apply_overrides(c: &mut SClient, inp: &mut InputBlob, sp_in: i32, imp_in: i32, rr_in: i32) {
+        // SERVER-AUTHORITATIVE SPAWN: overwrite the game's respawn-point input slots with
+        // the host-chosen respawn_pos for THIS client. The client only PREDICTS its respawn
+        // position; the host decides WHERE it lands (and a forged input can't teleport it).
+        if sp_in >= 0 {
+            let b = sp_in as usize;
+            if b + 2 < INPUT_MAX {
+                inp[b] = c.respawn_pos[0];
+                inp[b + 1] = c.respawn_pos[1];
+                inp[b + 2] = c.respawn_pos[2];
+            }
+        }
+        // SERVER-AUTHORITATIVE BLAST IMPULSE: the host decides this actor's knockback (set
+        // via net_push_impulse - bots included, by id). One shove, server-originated,
+        // consumed by the step that carries it.
+        if imp_in >= 0 {
+            let b = imp_in as usize;
+            if b + 2 < INPUT_MAX {
+                inp[b] = c.impulse[0];
+                inp[b + 1] = c.impulse[1];
+                inp[b + 2] = c.impulse[2];
+            }
+        }
+        c.impulse = [0.0; 3];
+        // SERVER-FORCED RESPAWN: the host owns WHEN every actor comes back
+        // (net_force_respawn) - one teleport, identical for a player and a bot.
+        if c.respawn_pending && rr_in >= 0 && (rr_in as usize) < INPUT_MAX {
+            inp[rr_in as usize] = 1.0;
+        }
+        c.respawn_pending = false;
     }
 
     fn broadcast(&mut self) {
@@ -1023,8 +1654,15 @@ impl Session {
             all.push((c.id, c.state));
         }
         let interest2 = self.interest * self.interest;
-        let keyframe = self.server_tick.is_multiple_of(30);
-        let (tick, stick, slen) = (self.tick, self.server_tick as u32, self.state_len);
+        // On the CLOCK, not on a tick count: a keyframe every 30 ticks is every half
+        // second at 60 Hz and every eighth of a second at 240, which makes a client's
+        // recovery rate a property of the host's frame rate.
+        let keyframe = self.force_keyframe || self.tick - self.last_keyframe >= KEYFRAME_INTERVAL;
+        if keyframe {
+            self.last_keyframe = self.tick;
+            self.force_keyframe = false;
+        }
+        let (tick, slen) = (self.tick, self.state_len);
 
         for ci in 0..self.clients.len() {
             let (cid, cpos, acked) = {
@@ -1058,9 +1696,17 @@ impl Session {
                     self.clients[ci].last_sent.insert(*id, *st);
                 }
             }
-            let c = &self.clients[ci];
-            let pkt = encode_snapshot(cid, acked, tick, stick, slen, &included);
-            let _ = self.sock.send_to(&pkt, c.addr);
+            // The receiver's OWN entry goes in the first datagram. A snapshot that no
+            // longer fits one datagram is split, and the reconcile cannot start until
+            // the client's own row arrives - putting it anywhere else would make a
+            // client's correction wait on the delivery of somebody else's.
+            if let Some(mine) = included.iter().position(|(id, _)| *id == cid) {
+                included.swap(0, mine);
+            }
+            let addr = self.clients[ci].addr;
+            for pkt in encode_snapshot(cid, acked, tick, slen, &included) {
+                let _ = self.send_to(&pkt, addr);
+            }
         }
         // The world arrays: each sent whole (in chunks) whenever it changes, and again on every
         // keyframe so a lost chunk and a late joiner are the same non-problem.
@@ -1072,61 +1718,66 @@ impl Session {
                 self.world_gen[ch] = self.world_gen[ch].wrapping_add(1);
                 self.last_sent_world[ch] = self.world[ch].clone();
             }
-            let total = self.world[ch].len();
-            if total == 0 {
-                // An emptied array still has to be announced, or clients keep the last one.
-                let pkt = encode_world(ch, self.world_gen[ch], 0, 0, &[]);
-                for c in &self.clients {
-                    let _ = self.sock.send_to(&pkt, c.addr);
-                }
-                continue;
-            }
-            let mut off = 0;
-            while off < total {
-                let end = (off + WORLD_CHUNK).min(total);
-                let pkt = encode_world(
-                    ch,
-                    self.world_gen[ch],
-                    total,
-                    off,
-                    &self.world[ch][off..end],
-                );
-                for c in &self.clients {
-                    let _ = self.sock.send_to(&pkt, c.addr);
-                }
-                off = end;
-            }
+            self.broadcast_array(TAG_WORLD, ch as u8, self.world_gen[ch], &self.world[ch]);
         }
         // Replicate world-object (crate) positions to every client when they move (boxes are
         // static until shot, so change-detection keeps this near-zero traffic) or on a keyframe.
+        //
+        // Through the SAME chunked-array channel the world uses. It used to be one
+        // unchunked datagram of `3 + n*72` bytes, so a host with 40 objects published
+        // 2091 bytes into a 2048-byte buffer and its clients saw 28 of them, silently.
         if objects_differ(&self.objects, &self.last_sent_objects) || keyframe {
-            let opkt = encode_objects(&self.objects);
-            for c in &self.clients {
-                let _ = self.sock.send_to(&opkt, c.addr);
+            if objects_differ(&self.objects, &self.last_sent_objects) {
+                self.objects_gen = self.objects_gen.wrapping_add(1);
+                self.last_sent_objects = self.objects.clone();
             }
-            self.last_sent_objects = self.objects.clone();
+            let flat = flatten(&self.objects);
+            self.broadcast_array(TAG_OBJECTS, 0, self.objects_gen, &flat);
         }
         // Transient visuals (drops + in-flight projectiles) move every frame, so send them each
         // frame when present (small) and an empty list once to clear, so they don't linger.
         if !self.fx.is_empty() || !self.last_fx_empty {
-            let fpkt = encode_fx(&self.fx);
-            for c in &self.clients {
-                let _ = self.sock.send_to(&fpkt, c.addr);
-            }
+            self.fx_gen = self.fx_gen.wrapping_add(1);
+            let flat = flatten(&self.fx);
+            self.broadcast_array(TAG_FX, 0, self.fx_gen, &flat);
             self.last_fx_empty = self.fx.is_empty();
         }
         // Broadcast authoritative kill events to every client (drives their kill feed + the
         // killer's red marker/sound). Sent once each; transient, so rare UDP loss is acceptable.
         if !self.kill_out.is_empty() {
-            for (killer, victim) in self.kill_out.drain(..) {
+            for (killer, victim) in std::mem::take(&mut self.kill_out) {
                 let kpkt = encode_kill(killer, victim);
                 for c in &self.clients {
-                    let _ = self.sock.send_to(&kpkt, c.addr);
+                    let _ = self.send_to(&kpkt, c.addr);
                 }
             }
         }
         // Shot effects are flushed separately at END of frame (flush_shots), after the host's
         // combat has pushed its own + bots' + relayed client shots for this frame.
+    }
+
+    /// Send one whole `f32` array to every client, split into chunks no larger than a
+    /// legal datagram.
+    ///
+    /// THE split. World arrays, the object list and the fx list all come through here,
+    /// so "how big may a chunk be" is answered once, from [`MAX_DATAGRAM`], rather than
+    /// three times with three different answers.
+    fn broadcast_array(&self, tag: u8, ch: u8, gen: u32, vals: &[f32]) {
+        let total = vals.len().min(ARRAY_MAX);
+        let mut off = 0;
+        loop {
+            let end = (off + CHUNK_FLOATS).min(total);
+            let pkt = encode_chunk(tag, ch, gen, total, off, &vals[off..end]);
+            for c in &self.clients {
+                let _ = self.send_to(&pkt, c.addr);
+            }
+            off = end;
+            // An emptied array still has to be announced once, or clients keep the last
+            // one - so this is a do-while, not a while.
+            if off >= total {
+                break;
+            }
+        }
     }
 
     /// Remove every actor `gone` selects, and shed all trace of it from the structures
@@ -1165,17 +1816,68 @@ impl Session {
         }
     }
 
-    /// Find (or admit) a client by address. Returns None if it is NEW and the lobby is
-    /// already full (caller then rejects it) - so presized game arrays can never overflow.
-    fn ensure_client(&mut self, from: SocketAddr) -> Option<usize> {
-        if let Some(i) = self.clients.iter().position(|c| c.addr == from) {
+    /// The cookie the host would issue for this token at this address.
+    ///
+    /// A keyed hash, not a stored value: the host holds no state for a joiner until the
+    /// joiner proves it can RECEIVE at the address it claims to send from, which is what
+    /// makes a lobby impossible to exhaust with forged source addresses. Eight throwaway
+    /// sockets sending one input each used to fill an eight-slot host and lock a real
+    /// player out; a sender that cannot read the reply now gets nowhere.
+    ///
+    /// SipHash keyed from the OS at session start. It is a PRF designed for exactly this
+    /// job and it is in std, so there is no dependency to keep honest. It is not a
+    /// signature and does not pretend to be: an attacker who can READ the traffic sees
+    /// the cookie and the token both, and defending against that is a transport's job.
+    fn cookie_for(&self, token: u64, addr: SocketAddr) -> u64 {
+        let mut h = self.secret.build_hasher();
+        token.hash(&mut h);
+        match addr.ip() {
+            std::net::IpAddr::V4(v) => v.octets().hash(&mut h),
+            std::net::IpAddr::V6(v) => v.octets().hash(&mut h),
+        }
+        addr.port().hash(&mut h);
+        h.finish()
+    }
+
+    /// Resolve a client -> host datagram to the client that sent it, admitting a new one
+    /// if it carries a valid cookie and the lobby has room.
+    ///
+    /// THE identity function. Identity is the token, not the source address, so:
+    ///   * a datagram with a forged source address cannot steer or kick another player,
+    ///     because it does not know that player's token;
+    ///   * a player whose NAT mapping moves keeps its id, its body and its lag-comp ring
+    ///     instead of becoming a second player while the first lingers as a ghost with a
+    ///     phantom hitbox;
+    ///   * no slot is allocated until the sender has completed a round trip.
+    fn authenticate(&mut self, pkt: &[u8], from: SocketAddr) -> Option<usize> {
+        let (token, cookie) = read_client_hdr(pkt)?;
+        if let Some(i) = self
+            .clients
+            .iter()
+            .position(|c| !c.local && c.token == token)
+        {
+            // Follow the token, not the address.
+            self.clients[i].addr = from;
+            self.clients[i].last_seen = self.tick;
             return Some(i);
+        }
+        if cookie != self.cookie_for(token, from) {
+            // Not a client, and no proof it can receive here. Re-issue the cookie so a
+            // client that lost one recovers, and allocate nothing.
+            let mut b = Vec::with_capacity(17);
+            b.push(TAG_COOKIE);
+            put_u64(&mut b, token);
+            put_u64(&mut b, self.cookie_for(token, from));
+            let _ = self.send_to(&b, from);
+            return None;
         }
         // The lobby cap counts only NETWORKED players - local bots share the clients array now but
         // don't take a human slot. (Before the merge this counted clients.len(), which is just humans;
         // with bots in the array that wrongly read "full" at the bot count - even the host's own
         // loopback join. The game frees a bot slot per human via set_bot_count = lobby_bots - humans.)
         if self.clients.iter().filter(|c| !c.local).count() >= self.max_clients {
+            // Lobby full: tell the joiner clearly instead of silently dropping it.
+            let _ = self.send_to(&[TAG_REJECT], from);
             return None;
         }
         let id = self.next_id;
@@ -1187,16 +1889,19 @@ impl Session {
         state.s[2] = self.spawn[2];
         self.clients.push(SClient {
             addr: from,
+            token,
             local: false,
             alive: true,
             id,
             state,
-            inbox: VecDeque::new(),
+            inbox: InputQueue::new(),
             last_input: [0.0; INPUT_MAX],
             acked_seq: 0,
+            last_seen: self.tick,
+            budget: 0.0,
+            actions: ACTION_BURST,
             last_sent: std::collections::HashMap::new(),
             meta_owned: [false; META_LEN],
-            last_seen: self.server_tick,
             respawn_pos: [
                 self.spawn[0] + id as f32 * 2.0,
                 self.spawn[1],
@@ -1205,27 +1910,95 @@ impl Session {
             impulse: [0.0; 3],
             respawn_pending: false,
         });
+        // A joiner has seen no change to anything, so everything is new to it.
+        self.force_keyframe = true;
         Some(self.clients.len() - 1)
+    }
+
+    /// Spend one action token, or refuse. Shots, swings and launches all come through
+    /// here, so a client that scripts one of them cannot flood the host's validated-hit
+    /// queue - which the host's game drains and applies damage from.
+    fn spend_action(&mut self, idx: usize) -> bool {
+        let c = &mut self.clients[idx];
+        if c.actions < 1.0 {
+            return false;
+        }
+        c.actions -= 1.0;
+        true
+    }
+
+    /// Where the host believes `shooter` was at time `t`, and whether `o` is close
+    /// enough to it to be that player's own shot.
+    ///
+    /// The origin was never checked at all: a shot the host validated and queued as
+    /// authoritative damage could start 59 m from the shooter's own body. The rewound
+    /// position is the right comparison because the client aimed at the rewound world,
+    /// and the live position is the fallback for a client too new to have a sample.
+    fn origin_is_plausible(&self, shooter: u32, o: [f32; 3], t: f32) -> bool {
+        let p = self.lag.position_at_time(shooter as u64, t).or_else(|| {
+            self.clients
+                .iter()
+                .find(|c| c.id == shooter)
+                .map(|c| [c.state.s[0], c.state.s[1], c.state.s[2]])
+        });
+        let Some(p) = p else {
+            return false;
+        };
+        let d = [o[0] - p[0], o[1] - p[1], o[2] - p[2]];
+        let tol = self.shot_tolerance + self.hit_half;
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= tol * tol
+    }
+
+    /// The moment a client may ask the host to rewind to, clamped at BOTH ends.
+    ///
+    /// The upper clamp was there (a client claiming a future view time asks for a rewind
+    /// forwards); the lower one was not, so a client could name any moment in the whole
+    /// retained history and choose the most favourable one. A non-finite claim - a forged
+    /// NaN - collapses to now rather than propagating through the comparison.
+    fn view_time(&self, claimed: f32) -> f32 {
+        if !claimed.is_finite() {
+            return self.tick;
+        }
+        claimed.clamp(self.tick - MAX_REWIND, self.tick)
     }
 
     fn on_server_packet(&mut self, pkt: &[u8], from: SocketAddr) {
         match pkt.first().copied() {
+            Some(TAG_HELLO) => {
+                // Costs the host NO state. A version mismatch is refused here rather than
+                // being allowed to mis-parse every later datagram.
+                if pkt.len() < 10 {
+                    return;
+                }
+                if pkt[1] != PROTO_VERSION {
+                    let _ = self.send_to(&[TAG_REJECT], from);
+                    return;
+                }
+                let token = rd_u64(pkt, 2);
+                let mut b = Vec::with_capacity(17);
+                b.push(TAG_COOKIE);
+                put_u64(&mut b, token);
+                put_u64(&mut b, self.cookie_for(token, from));
+                let _ = self.send_to(&b, from);
+            }
             Some(TAG_INPUT) => {
                 let sl = self.state_len;
                 if let Some((seq, blob, meta, name, cstate, tag)) =
                     decode_input(pkt, self.input_len, sl)
                 {
-                    let Some(idx) = self.ensure_client(from) else {
-                        // Lobby full: tell the joiner clearly instead of silently dropping it.
-                        let _ = self.sock.send_to(&[TAG_REJECT], from);
+                    let Some(idx) = self.authenticate(pkt, from) else {
                         return;
                     };
-                    self.clients[idx].last_seen = self.server_tick; // alive: reset the leave timer
-                                                                    // HOST-AUTHORITATIVE movement: queue the input to be re-simulated on the host's
-                                                                    // own copy of this client's state (in update()). The client's reported movement
-                                                                    // state (_cstate) is NOT trusted - only its inputs are.
-                    if seq > self.clients[idx].acked_seq {
-                        self.clients[idx].inbox.push_back((seq, blob));
+                    // HOST-AUTHORITATIVE movement: queue the input to be re-simulated on the host's
+                    // own copy of this client's state (in update()). The client's reported movement
+                    // state (_cstate) is NOT trusted - only its inputs are.
+                    //
+                    // The queue dedupes against what it last ENQUEUED. The old guard was
+                    // `seq > acked_seq` against the APPLIED mark, which only moves at
+                    // drain - so every copy of a datagram arriving between two host frames
+                    // was queued and simulated, and a link that duplicated packets moved a
+                    // client exactly twice as far.
+                    if self.clients[idx].inbox.enqueue(seq, blob) {
                         self.clients[idx].last_input = blob;
                     }
                     // Owned movement: this client simulates its own body, so its report IS the
@@ -1253,19 +2026,28 @@ impl Session {
                 }
             }
             Some(TAG_MELEE) => {
-                let Some((vt, o, f, reach, arc, weapon)) = decode_melee(pkt) else {
+                let Some((vt, o, f, weapon)) = decode_melee(pkt) else {
                     return;
                 };
-                let Some(swinger) = self.clients.iter().find(|c| c.addr == from).map(|c| c.id)
-                else {
+                let Some(idx) = self.authenticate(pkt, from) else {
                     return;
                 };
-                // Clamped to the present: a client claiming a future view tick
-                // would be asking the host to rewind forwards.
-                let tick = (vt as u64).min(self.server_tick);
+                let swinger = self.clients[idx].id;
+                if !self.spend_action(idx) {
+                    return;
+                }
+                let t = self.view_time(vt);
+                if !self.origin_is_plausible(swinger, o, t) {
+                    return;
+                }
+                // The HOST's reach and arc, from its own table. They used to arrive on
+                // the wire and go straight into `melee_at_time`, which bounds the arc and
+                // does not bound the reach at all: one swing sent with reach = 1e9 and
+                // arc = 360 queued authoritative damage against every player on the map.
+                let w = self.weapon(weapon);
                 let hits = self
                     .lag
-                    .melee_at_tick(o, f, reach, arc, tick, swinger as u64);
+                    .melee_at_time(o, f, w.reach, w.arc, t, swinger as u64);
 
                 // The nearest goes back for the swinger's hitmarker; every one
                 // of them is queued, because a swing that cleaves two enemies has
@@ -1274,7 +2056,7 @@ impl Session {
                     Some(h) => (h.entity as i64, contact_point(o, f, h.distance)),
                     None => (-1, [0.0; 3]),
                 };
-                let _ = self.sock.send_to(&encode_hit(echo.0, echo.1), from);
+                let _ = self.send_to(&encode_hit(echo.0, echo.1), from);
                 for h in &hits {
                     self.server_hits.push(ServerHit {
                         shooter: swinger,
@@ -1288,13 +2070,20 @@ impl Session {
                 let Some((vt, o, d, weapon)) = decode_fire(pkt) else {
                     return;
                 };
-                let Some(shooter) = self.clients.iter().find(|c| c.addr == from).map(|c| c.id)
-                else {
+                let Some(idx) = self.authenticate(pkt, from) else {
                     return;
                 };
-                let tick = (vt as u64).min(self.server_tick);
-                let (id, point) = match self.lag.raycast_at_tick(o, d, tick, shooter as u64) {
-                    Some(h) => (
+                let shooter = self.clients[idx].id;
+                if !self.spend_action(idx) {
+                    return;
+                }
+                let t = self.view_time(vt);
+                if !self.origin_is_plausible(shooter, o, t) {
+                    return;
+                }
+                let w = self.weapon(weapon);
+                let (id, point) = match self.lag.raycast_at_time(o, d, t, shooter as u64) {
+                    Some(h) if h.distance <= w.range => (
                         h.entity as i64,
                         [
                             o[0] + d[0] * h.distance,
@@ -1302,11 +2091,11 @@ impl Session {
                             o[2] + d[2] * h.distance,
                         ],
                     ),
-                    None => (-1, [0.0; 3]),
+                    _ => (-1, [0.0; 3]),
                 };
                 // Echo the hit back so the shooter confirms its predicted hitmarker, AND queue
                 // it for the host's game to apply authoritative damage to the victim.
-                let _ = self.sock.send_to(&encode_hit(id, point), from);
+                let _ = self.send_to(&encode_hit(id, point), from);
                 if id >= 0 {
                     self.server_hits.push(ServerHit {
                         shooter,
@@ -1317,14 +2106,15 @@ impl Session {
                 }
                 // Announce the SHOT effect (tracer + fire sound) to every machine - hit OR miss,
                 // so a remote player's shots are always seen/heard. Endpoint = the hit point, else
-                // far along the aim. (The shooter skips its own when rendering - it predicted it.)
+                // the weapon's own range along the aim (which used to be a hardcoded 120 m
+                // that no weapon owned). The shooter skips its own when rendering.
                 let end = if id >= 0 {
                     point
                 } else {
                     [
-                        o[0] + d[0] * 120.0,
-                        o[1] + d[1] * 120.0,
-                        o[2] + d[2] * 120.0,
+                        o[0] + d[0] * w.range,
+                        o[1] + d[1] * w.range,
+                        o[2] + d[2] * w.range,
                     ]
                 };
                 self.shots_out.push(ShotFx {
@@ -1338,10 +2128,16 @@ impl Session {
                 let Some((kind, origin, vel)) = decode_projectile(pkt) else {
                     return;
                 };
-                let Some(shooter) = self.clients.iter().find(|c| c.addr == from).map(|c| c.id)
-                else {
+                let Some(idx) = self.authenticate(pkt, from) else {
                     return;
                 };
+                let shooter = self.clients[idx].id;
+                if !self.spend_action(idx) {
+                    return;
+                }
+                if !self.origin_is_plausible(shooter, origin, self.tick) {
+                    return;
+                }
                 self.server_projectiles.push(ServerProjectile {
                     shooter,
                     kind,
@@ -1351,14 +2147,35 @@ impl Session {
             }
             Some(TAG_LEAVE) => {
                 // The client quit: remove it immediately so its slot frees (a bot returns) and it
-                // doesn't linger until the timeout.
-                self.drop_actors(|c| c.addr == from);
+                // doesn't linger until the timeout. Keyed on the TOKEN - it used to be keyed on
+                // the source address, so one forged datagram kicked whoever it named.
+                let Some((token, _)) = read_client_hdr(pkt) else {
+                    return;
+                };
+                if !self.clients.iter().any(|c| !c.local && c.token == token) {
+                    return;
+                }
+                self.drop_actors(|c| !c.local && c.token == token);
             }
             _ => {}
         }
     }
 
-    fn on_client_packet(&mut self, pkt: &[u8]) {
+    fn on_client_packet(&mut self, pkt: &[u8], from: SocketAddr) {
+        // The kernel already dropped anything not from the host (`join` connects the
+        // socket), and this says the same thing where a reader can see it. Both, on
+        // purpose: the filter that cannot be forgotten, and the rule that can be read.
+        if self.server_addr != Some(from) {
+            return;
+        }
+        if pkt.first().copied() == Some(TAG_COOKIE) {
+            // The host will talk to us. Anything we send before this is refused, so this
+            // is the moment the session actually opens.
+            if pkt.len() >= 17 && rd_u64(pkt, 1) == self.local_token {
+                self.cookie = Some(rd_u64(pkt, 9));
+            }
+            return;
+        }
         if pkt.first().copied() == Some(TAG_REJECT) {
             self.rejected = true; // the host's lobby is full
             return;
@@ -1375,20 +2192,31 @@ impl Session {
             return;
         }
         if pkt.first().copied() == Some(TAG_WORLD) {
-            if let Some((ch, gen, total, offset, vals)) = decode_world(pkt) {
-                self.take_world_chunk(ch, gen, total, offset, &vals);
+            if let Some((ch, gen, total, offset, vals)) = decode_chunk(pkt, TAG_WORLD) {
+                if ch < WORLD_CH && self.world_stage[ch].take(gen, total, offset, &vals) {
+                    self.world[ch] = self.world_stage[ch].buf.clone();
+                    self.world_gen[ch] = gen;
+                }
             }
             return;
         }
         if pkt.first().copied() == Some(TAG_OBJECTS) {
-            if let Some(objs) = decode_objects(pkt) {
-                self.objects = objs; // authoritative crate positions from the host
+            // Whole or not at all, through the same staging the world uses: half of one
+            // version of the object list and half of another is not a version.
+            if let Some((_, gen, total, offset, vals)) = decode_chunk(pkt, TAG_OBJECTS) {
+                if self.objects_stage.take(gen, total, offset, &vals) {
+                    self.objects = unflatten(&self.objects_stage.buf);
+                    self.objects_gen = gen;
+                }
             }
             return;
         }
         if pkt.first().copied() == Some(TAG_FX) {
-            if let Some(fx) = decode_fx(pkt) {
-                self.fx = fx; // authoritative drops + in-flight projectiles from the host
+            if let Some((_, gen, total, offset, vals)) = decode_chunk(pkt, TAG_FX) {
+                if self.fx_stage.take(gen, total, offset, &vals) {
+                    self.fx = unflatten(&self.fx_stage.buf);
+                    self.fx_gen = gen;
+                }
             }
             return;
         }
@@ -1410,15 +2238,13 @@ impl Session {
             }
             return;
         }
-        let Some((your_id, acked, tick, stick, players)) = decode_snapshot(pkt) else {
+        let Some((your_id, acked, tick, players)) = decode_snapshot(pkt) else {
             return;
         };
         self.got_snap = true;
         self.last_snap_tick = self.tick; // freshness for net_connected()
         self.my_id = your_id;
         self.tick = tick;
-        self.last_server_tick = stick;
-        self.last_snap_players = players.len();
         for (id, st) in players {
             if id == your_id {
                 // RECONCILE against the host's authoritative state. Snap the REPLICATED movement
@@ -1492,7 +2318,7 @@ impl Session {
                             Remote {
                                 interp: InterpBuffer::new(INTERP_DELAY),
                                 last: st,
-                                last_seen: stick,
+                                last_seen: tick,
                             },
                         ));
                         &mut self.remotes.last_mut().unwrap().1
@@ -1500,7 +2326,7 @@ impl Session {
                 };
                 slot.interp.push(tick, [st.s[0], st.s[1], st.s[2]]);
                 slot.last = st;
-                slot.last_seen = stick;
+                slot.last_seen = tick;
             }
         }
     }
@@ -1514,6 +2340,13 @@ impl Session {
     }
     pub fn player_count(&self) -> usize {
         self.ids.len()
+    }
+    /// THE clock, in seconds. The host advances it and stamps it into every snapshot;
+    /// a client adopts the stamp. Everything time-shaped in the protocol - the lag-comp
+    /// rewind, the timeouts, the keyframe cadence - is keyed on it, so a peer that wants
+    /// to name a moment (the view time a shot was aimed at, say) names it in these.
+    pub fn session_time(&self) -> f32 {
+        self.tick
     }
     pub fn player_id_at(&self, i: usize) -> i64 {
         self.ids.get(i).map(|&id| id as i64).unwrap_or(-1)
@@ -1712,16 +2545,19 @@ impl Session {
             if !self.clients.iter().any(|c| c.local && c.id == id) {
                 self.clients.push(SClient {
                     addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                    token: 0,
                     local: true,
                     alive: true,
                     id,
                     state: Player::spawn(),
-                    inbox: VecDeque::new(),
+                    inbox: InputQueue::new(),
                     last_input: [0.0; INPUT_MAX],
                     acked_seq: 0,
+                    last_seen: self.tick,
+                    budget: 0.0,
+                    actions: ACTION_BURST,
                     last_sent: std::collections::HashMap::new(),
                     meta_owned: [false; META_LEN],
-                    last_seen: self.server_tick,
                     respawn_pos: [0.0; 3],
                     impulse: [0.0; 3],
                     respawn_pending: false,
@@ -1746,16 +2582,16 @@ impl Session {
             c.alive = alive;
         }
     }
-    /// Push local actor `i`'s INPUT into its inbox - the SAME queue a networked client's inputs land
-    /// in, drained by the SAME update loop. One per frame (clear any stale one so a hitch can't pile).
+    /// Push local actor `i`'s INPUT into its inbox - the SAME [`InputQueue`] a networked
+    /// client's inputs land in, drained by the SAME loop, sequenced by the same rules.
+    /// One per frame (replacing any stale one so a hitch can't pile them up).
     pub fn set_bot_input(&mut self, i: usize, inp: &[f32]) {
         let mut blob = [0.0f32; INPUT_MAX];
         let n = inp.len().min(INPUT_MAX);
         blob[..n].copy_from_slice(&inp[..n]);
         if let Some(c) = self.local_mut(i) {
-            c.inbox.clear();
-            let seq = c.acked_seq.wrapping_add(1);
-            c.inbox.push_back((seq, blob));
+            c.inbox.replace(blob);
+            c.last_input = blob;
         }
     }
     /// Set local actor `i`'s transform - seeds where it starts before its first sim.
@@ -1821,36 +2657,6 @@ impl Session {
     /// notice "it changed" without diffing the array itself.
     pub fn world_gen(&self, ch: usize) -> u32 {
         self.world_gen.get(ch).copied().unwrap_or(0)
-    }
-
-    /// CLIENT: fold one chunk into the generation being assembled, publishing it once whole.
-    fn take_world_chunk(&mut self, ch: usize, gen: u32, total: usize, offset: usize, vals: &[f32]) {
-        if ch >= WORLD_CH {
-            return;
-        }
-        if gen != self.world_stage_gen[ch] || self.world_stage[ch].len() != total {
-            self.world_stage_gen[ch] = gen;
-            self.world_stage[ch] = vec![0.0; total];
-            self.world_stage_got[ch] = 0;
-        }
-        let end = (offset + vals.len()).min(total);
-        self.world_stage[ch][offset..end].copy_from_slice(&vals[..end - offset]);
-        let chunk = offset / WORLD_CHUNK;
-        if chunk < 64 {
-            self.world_stage_got[ch] |= 1u64 << chunk;
-        }
-        let want = total.div_ceil(WORLD_CHUNK);
-        let full = if want == 0 {
-            0
-        } else if want >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << want) - 1
-        };
-        if self.world_stage_got[ch] == full {
-            self.world[ch] = self.world_stage[ch].clone();
-            self.world_gen[ch] = gen;
-        }
     }
 
     // --- world objects: host writes + replicates; clients read ---
@@ -2137,9 +2943,10 @@ impl Session {
     pub fn flush_shots(&mut self) {
         if self.is_server {
             if !self.shots_out.is_empty() {
-                let spkt = encode_shots(&self.shots_out);
-                for c in &self.clients {
-                    let _ = self.sock.send_to(&spkt, c.addr);
+                for spkt in encode_shots(&self.shots_out) {
+                    for c in &self.clients {
+                        let _ = self.send_to(&spkt, c.addr);
+                    }
                 }
                 self.shots_out.clear();
             }
@@ -2184,9 +2991,10 @@ impl Session {
     pub fn flush_booms(&mut self) {
         if self.is_server {
             if !self.booms_out.is_empty() {
-                let bpkt = encode_booms(&self.booms_out);
-                for c in &self.clients {
-                    let _ = self.sock.send_to(&bpkt, c.addr);
+                for bpkt in encode_booms(&self.booms_out) {
+                    for c in &self.clients {
+                        let _ = self.send_to(&bpkt, c.addr);
+                    }
                 }
                 self.booms_out.clear();
             }
@@ -2233,8 +3041,22 @@ fn meta_differs(a: &[f32; META_LEN], b: &[f32; META_LEN]) -> bool {
     (0..META_LEN).any(|i| (a[i] - b[i]).abs() > 1e-3)
 }
 
+/// Bytes of the header every client -> host datagram carries: tag, token, cookie.
+const CLIENT_HDR: usize = 17;
+
+/// The token and cookie a client -> host datagram claims, if it is long enough to have
+/// them. THE reader, so no packet handler can forget that the first 17 bytes are not
+/// payload.
+fn read_client_hdr(b: &[u8]) -> Option<(u64, u64)> {
+    if b.len() < CLIENT_HDR {
+        return None;
+    }
+    Some((rd_u64(b, 1), rd_u64(b, 9)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_input(
+    mut b: Vec<u8>,
     seq: u32,
     blob: &InputBlob,
     len: usize,
@@ -2244,8 +3066,6 @@ fn encode_input(
     slen: usize,
     tag: u64,
 ) -> Vec<u8> {
-    let mut b = Vec::with_capacity(13 + len * 4 + META_LEN * 4 + NAME_MAX + slen * 4);
-    b.push(TAG_INPUT);
     put_u32(&mut b, seq);
     for v in blob.iter().take(len) {
         put_f32(&mut b, *v);
@@ -2277,23 +3097,25 @@ type DecodedInput = (
 );
 
 fn decode_input(b: &[u8], len: usize, slen: usize) -> Option<DecodedInput> {
-    if b.len() < 13 + len * 4 + META_LEN * 4 + NAME_MAX + slen * 4 || b[0] != TAG_INPUT {
+    let seq_at = CLIENT_HDR;
+    let blob_at = seq_at + 4;
+    if b.len() < blob_at + (len + META_LEN + slen) * 4 + NAME_MAX + 8 || b[0] != TAG_INPUT {
         return None;
     }
-    let seq = rd_u32(b, 1);
+    let seq = rd_u32(b, seq_at);
     let mut blob = [0.0f32; INPUT_MAX];
     // The index IS the wire offset here, and `blob[i]` asserts loudly that the
     // sender's `len` really is within INPUT_MAX (`set_sim` clamps it); an
     // iterator with `.take(len)` would silently decode a short blob instead.
     #[allow(clippy::needless_range_loop)]
     for i in 0..len {
-        blob[i] = rd_f32(b, 5 + i * 4);
+        blob[i] = rd_f32(b, blob_at + i * 4);
     }
     let mut meta = [0.0f32; META_LEN];
     for (i, slot) in meta.iter_mut().enumerate() {
-        *slot = rd_f32(b, 5 + len * 4 + i * 4);
+        *slot = rd_f32(b, blob_at + len * 4 + i * 4);
     }
-    let no = 5 + len * 4 + META_LEN * 4;
+    let no = blob_at + len * 4 + META_LEN * 4;
     let mut name = [0u8; NAME_MAX];
     name.copy_from_slice(&b[no..no + NAME_MAX]);
     let so = no + NAME_MAX;
@@ -2307,58 +3129,92 @@ fn decode_input(b: &[u8], len: usize, slen: usize) -> Option<DecodedInput> {
     Some((seq, blob, meta, name, state, tag))
 }
 
+/// Header bytes of a snapshot datagram: tag, your_id, acked, tick, count, slen.
+const SNAP_HDR: usize = 16;
+/// Bytes one replicated player occupies in a snapshot, for a given state length.
+fn snap_stride(slen: usize) -> usize {
+    12 + (slen + META_LEN) * 4 + NAME_MAX
+}
+
+/// One snapshot, split into as many datagrams as it takes.
+///
+/// It used to be exactly one datagram of `20 + n*(32 + (slen+24)*4)` bytes, with no
+/// split at all: at `state_len = 32` a nine-actor snapshot is 2324 bytes, the receive
+/// buffer was 2048, and two actors simply vanished from every snapshot the client ever
+/// saw - not dropped, not reported, just absent. Measured both ways, because the small
+/// case passing is what makes the large case discriminating: at `state_len = 4` the same
+/// nine actors are 1316 bytes and all nine arrive.
+///
+/// The caller puts the receiver's own entry first; the split then keeps it in the first
+/// datagram, so a client's own reconcile never waits on somebody else's row.
 fn encode_snapshot(
     your_id: u32,
     acked: u32,
     tick: f32,
-    stick: u32,
     slen: usize,
     players: &[(u32, Player)],
-) -> Vec<u8> {
-    let mut b = Vec::with_capacity(19 + players.len() * (12 + (slen + META_LEN) * 4 + NAME_MAX));
-    b.push(TAG_SNAPSHOT);
-    put_u32(&mut b, your_id);
-    put_u32(&mut b, acked);
-    put_f32(&mut b, tick);
-    put_u32(&mut b, stick);
-    b.extend_from_slice(&(players.len() as u16).to_be_bytes());
-    b.push(slen as u8);
-    for (id, p) in players {
-        put_u32(&mut b, *id);
-        for i in 0..slen {
-            put_f32(&mut b, p.s[i]);
+) -> Vec<Vec<u8>> {
+    let stride = snap_stride(slen);
+    let per = ((MAX_DATAGRAM - SNAP_HDR) / stride).max(1);
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        let end = (at + per).min(players.len());
+        let group = &players[at..end];
+        let mut b = Vec::with_capacity(SNAP_HDR + group.len() * stride);
+        b.push(TAG_SNAPSHOT);
+        put_u32(&mut b, your_id);
+        put_u32(&mut b, acked);
+        put_f32(&mut b, tick);
+        b.extend_from_slice(&(group.len() as u16).to_be_bytes());
+        b.push(slen as u8);
+        for (id, p) in group {
+            put_u32(&mut b, *id);
+            for i in 0..slen {
+                put_f32(&mut b, p.s[i]);
+            }
+            for i in 0..META_LEN {
+                put_f32(&mut b, p.meta[i]);
+            }
+            b.extend_from_slice(&p.name);
+            put_u64(&mut b, p.tag);
         }
-        for i in 0..META_LEN {
-            put_f32(&mut b, p.meta[i]);
+        debug_assert!(b.len() <= MAX_DATAGRAM);
+        out.push(b);
+        at = end;
+        // An empty snapshot is still a snapshot: it carries the ack and the clock, and a
+        // client with nothing in interest range would otherwise never hear from the host
+        // at all. So this is a do-while.
+        if at >= players.len() {
+            break;
         }
-        b.extend_from_slice(&p.name);
-        put_u64(&mut b, p.tag);
     }
-    b
+    out
 }
 /// One decoded server->client snapshot, in the order [`encode_snapshot`] wrote
 /// it: the receiver's own net id, the input sequence the server has acked, the
-/// simulation time, the server tick, and every replicated player it carries
-/// (each keyed by net id).
-type DecodedSnapshot = (u32, u32, f32, u32, Vec<(u32, Player)>);
+/// session time, and every replicated player this datagram carries (each keyed by
+/// net id).
+type DecodedSnapshot = (u32, u32, f32, Vec<(u32, Player)>);
 
 fn decode_snapshot(b: &[u8]) -> Option<DecodedSnapshot> {
-    if b.len() < 20 || b[0] != TAG_SNAPSHOT {
+    if b.len() < SNAP_HDR || b[0] != TAG_SNAPSHOT {
         return None;
     }
     let your_id = rd_u32(b, 1);
     let acked = rd_u32(b, 5);
     let tick = rd_f32(b, 9);
-    let stick = rd_u32(b, 13);
-    let count = u16::from_be_bytes([b[17], b[18]]) as usize;
-    let slen = (b[19] as usize).min(STATE_MAX);
-    let stride = 12 + (slen + META_LEN) * 4 + NAME_MAX;
+    let count = u16::from_be_bytes([b[13], b[14]]) as usize;
+    let slen = (b[15] as usize).min(STATE_MAX);
+    let stride = snap_stride(slen);
+    // The claimed count is checked against the bytes that actually arrived BEFORE it
+    // sizes anything, so a 16-byte datagram claiming 65535 players allocates nothing.
+    if SNAP_HDR + count * stride > b.len() {
+        return None;
+    }
     let mut players = Vec::with_capacity(count);
-    let mut o = 20;
+    let mut o = SNAP_HDR;
     for _ in 0..count {
-        if o + stride > b.len() {
-            break;
-        }
         let id = rd_u32(b, o);
         let mut p = Player::spawn();
         for i in 0..slen {
@@ -2373,47 +3229,41 @@ fn decode_snapshot(b: &[u8]) -> Option<DecodedSnapshot> {
         players.push((id, p));
         o += stride;
     }
-    Some((your_id, acked, tick, stick, players))
+    Some((your_id, acked, tick, players))
 }
 
-fn encode_fx(fx: &[[f32; 4]]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(3 + fx.len() * 16);
-    b.push(TAG_FX);
-    b.extend_from_slice(&(fx.len() as u16).to_be_bytes());
-    for f in fx {
-        for v in f {
-            put_f32(&mut b, *v);
-        }
+/// A fixed-stride list of `f32` records as one flat array, and back.
+///
+/// The whole-array channel carries floats; objects and fx are records of them. Going
+/// through one flat representation is what lets both use the same chunking, the same
+/// staging and the same completeness rule as the world arrays.
+fn flatten<const N: usize>(items: &[[f32; N]]) -> Vec<f32> {
+    let mut v = Vec::with_capacity(items.len() * N);
+    for it in items {
+        v.extend_from_slice(it);
     }
-    b
+    v
 }
-fn decode_fx(b: &[u8]) -> Option<Vec<[f32; 4]>> {
-    if b.len() < 3 || b[0] != TAG_FX {
-        return None;
-    }
-    let count = u16::from_be_bytes([b[1], b[2]]) as usize;
-    let mut fx = Vec::with_capacity(count);
-    let mut o = 3;
-    for _ in 0..count {
-        if o + 16 > b.len() {
-            break;
-        }
-        fx.push([
-            rd_f32(b, o),
-            rd_f32(b, o + 4),
-            rd_f32(b, o + 8),
-            rd_f32(b, o + 12),
-        ]);
-        o += 16;
-    }
-    Some(fx)
+fn unflatten<const N: usize>(flat: &[f32]) -> Vec<[f32; N]> {
+    flat.chunks_exact(N)
+        .map(|c| {
+            let mut a = [0.0f32; N];
+            a.copy_from_slice(c);
+            a
+        })
+        .collect()
 }
-/// One chunk of the world-state array: which generation, how long the whole array is, where this
-/// piece starts, and the piece itself.
-fn encode_world(ch: usize, gen: u32, total: usize, offset: usize, vals: &[f32]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(12 + vals.len() * 4);
-    b.push(TAG_WORLD);
-    b.push(ch as u8);
+
+/// One chunk of a whole-array channel: which channel, which generation, how long the
+/// whole array is, where this piece starts, and the piece itself.
+///
+/// THE chunked encoder. The world arrays, the object list and the fx list all use it,
+/// so the split point is [`CHUNK_FLOATS`] everywhere and there is no second place to
+/// write a size down.
+fn encode_chunk(tag: u8, ch: u8, gen: u32, total: usize, offset: usize, vals: &[f32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(CHUNK_HDR + vals.len() * 4);
+    b.push(tag);
+    b.push(ch);
     put_u32(&mut b, gen);
     b.extend_from_slice(&(total as u16).to_be_bytes());
     b.extend_from_slice(&(offset as u16).to_be_bytes());
@@ -2421,13 +3271,14 @@ fn encode_world(ch: usize, gen: u32, total: usize, offset: usize, vals: &[f32]) 
     for v in vals {
         put_f32(&mut b, *v);
     }
+    debug_assert!(b.len() <= MAX_DATAGRAM);
     b
 }
-/// `(channel, generation, total length, offset, values)` as [`encode_world`] wrote it.
-type DecodedWorld = (usize, u32, usize, usize, Vec<f32>);
+/// `(channel, generation, total length, offset, values)` as [`encode_chunk`] wrote it.
+type DecodedChunk = (usize, u32, usize, usize, Vec<f32>);
 
-fn decode_world(b: &[u8]) -> Option<DecodedWorld> {
-    if b.len() < 12 || b[0] != TAG_WORLD {
+fn decode_chunk(b: &[u8], tag: u8) -> Option<DecodedChunk> {
+    if b.len() < CHUNK_HDR || b[0] != tag {
         return None;
     }
     let ch = b[1] as usize;
@@ -2435,62 +3286,34 @@ fn decode_world(b: &[u8]) -> Option<DecodedWorld> {
     let total = u16::from_be_bytes([b[6], b[7]]) as usize;
     let offset = u16::from_be_bytes([b[8], b[9]]) as usize;
     let count = u16::from_be_bytes([b[10], b[11]]) as usize;
-    if ch >= WORLD_CH || total > WORLD_MAX || offset + count > total || 12 + count * 4 > b.len() {
+    // Every claim checked against the bytes that arrived. A short read is a REJECTION,
+    // not a partial answer: a decoder that stops early where a chunk was truncated hands
+    // the game half an array and calls it whole.
+    if total > ARRAY_MAX
+        || count > CHUNK_FLOATS
+        || offset + count > total
+        || CHUNK_HDR + count * 4 > b.len()
+    {
         return None;
     }
-    let vals = (0..count).map(|i| rd_f32(b, 12 + i * 4)).collect();
+    let vals = (0..count).map(|i| rd_f32(b, CHUNK_HDR + i * 4)).collect();
     Some((ch, gen, total, offset, vals))
 }
 
-fn encode_objects(objs: &[[f32; OBJ_LEN]]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(3 + objs.len() * OBJ_BYTES);
-    b.push(TAG_OBJECTS);
-    b.extend_from_slice(&(objs.len() as u16).to_be_bytes());
-    for o in objs {
-        for v in o {
-            put_f32(&mut b, *v);
-        }
-    }
-    b
-}
-fn decode_objects(b: &[u8]) -> Option<Vec<[f32; OBJ_LEN]>> {
-    if b.len() < 3 || b[0] != TAG_OBJECTS {
-        return None;
-    }
-    let count = u16::from_be_bytes([b[1], b[2]]) as usize;
-    let mut objs = Vec::with_capacity(count);
-    let mut at = 3;
-    for _ in 0..count {
-        if at + OBJ_BYTES > b.len() {
-            break;
-        }
-        // Read by the named length rather than as an unrolled list: widening the
-        // layout must not mean remembering to add another `rd_f32` down here.
-        let mut o = [0.0f32; OBJ_LEN];
-        for (k, slot) in o.iter_mut().enumerate() {
-            *slot = rd_f32(b, at + k * 4);
-        }
-        objs.push(o);
-        at += OBJ_BYTES;
-    }
-    Some(objs)
-}
-fn encode_projectile(kind: u8, o: [f32; 3], v: [f32; 3]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(26);
-    b.push(TAG_PROJECTILE);
+fn encode_projectile(b: &mut Vec<u8>, kind: u8, o: [f32; 3], v: [f32; 3]) {
     b.push(kind);
     for x in o.iter().chain(v.iter()) {
-        put_f32(&mut b, *x);
+        put_f32(b, *x);
     }
-    b
 }
 fn decode_projectile(b: &[u8]) -> Option<(u8, [f32; 3], [f32; 3])> {
-    if b.len() < 26 || b[0] != TAG_PROJECTILE {
+    if b.len() < CLIENT_HDR + 25 || b[0] != TAG_PROJECTILE {
         return None;
     }
-    let kind = b[1];
-    let o = [rd_f32(b, 2), rd_f32(b, 6), rd_f32(b, 10)];
-    let v = [rd_f32(b, 14), rd_f32(b, 18), rd_f32(b, 22)];
+    let at = CLIENT_HDR;
+    let kind = b[at];
+    let o = [rd_f32(b, at + 1), rd_f32(b, at + 5), rd_f32(b, at + 9)];
+    let v = [rd_f32(b, at + 13), rd_f32(b, at + 17), rd_f32(b, at + 21)];
     Some((kind, o, v))
 }
 fn encode_kill(killer: u32, victim: u32) -> Vec<u8> {
@@ -2506,72 +3329,101 @@ fn decode_kill(b: &[u8]) -> Option<(u32, u32)> {
     }
     Some((rd_u32(b, 1), rd_u32(b, 5)))
 }
-fn encode_shots(shots: &[ShotFx]) -> Vec<u8> {
-    // tag + u16 count, then per shot: u32 shooter, 6*f32 (o,e), u8 weapon = 29 bytes.
-    let mut b = Vec::with_capacity(3 + shots.len() * 29);
-    b.push(TAG_SHOTFX);
-    b.extend_from_slice(&(shots.len() as u16).to_be_bytes());
-    for s in shots {
-        put_u32(&mut b, s.shooter);
-        for v in s.o.iter().chain(s.e.iter()) {
-            put_f32(&mut b, *v);
-        }
-        b.push(s.weapon);
-    }
-    b
+/// Bytes one shot-effect record occupies: u32 shooter, 6*f32 (o,e), u8 weapon.
+const SHOT_BYTES: usize = 29;
+/// Bytes one explosion record occupies: u32 source, 4*f32 (point xyz + intensity).
+const BOOM_BYTES: usize = 20;
+/// Header of an event-list datagram: tag + u16 count.
+const EVENT_HDR: usize = 3;
+/// Records of a given size that fit one legal datagram - DERIVED, like every other
+/// split point in this module.
+const fn per_datagram(bytes: usize) -> usize {
+    (MAX_DATAGRAM - EVENT_HDR) / bytes
+}
+
+/// The shot effects, split into as many datagrams as it takes.
+///
+/// An event stream, not a whole-list replacement: the client ACCUMULATES what arrives
+/// and draws it, so a split needs no generation and no completeness mask - each
+/// datagram is independently meaningful. What it did need was a split at all; it had
+/// none, and a frame with 70 tracers was one 2033-byte datagram whose tail the receiver
+/// silently discarded.
+fn encode_shots(shots: &[ShotFx]) -> Vec<Vec<u8>> {
+    shots
+        .chunks(per_datagram(SHOT_BYTES))
+        .map(|group| {
+            let mut b = Vec::with_capacity(EVENT_HDR + group.len() * SHOT_BYTES);
+            b.push(TAG_SHOTFX);
+            b.extend_from_slice(&(group.len() as u16).to_be_bytes());
+            for s in group {
+                put_u32(&mut b, s.shooter);
+                for v in s.o.iter().chain(s.e.iter()) {
+                    put_f32(&mut b, *v);
+                }
+                b.push(s.weapon);
+            }
+            debug_assert!(b.len() <= MAX_DATAGRAM);
+            b
+        })
+        .collect()
 }
 fn decode_shots(b: &[u8]) -> Option<Vec<ShotFx>> {
-    if b.len() < 3 || b[0] != TAG_SHOTFX {
+    if b.len() < EVENT_HDR || b[0] != TAG_SHOTFX {
         return None;
     }
     let count = u16::from_be_bytes([b[1], b[2]]) as usize;
+    if EVENT_HDR + count * SHOT_BYTES > b.len() {
+        return None;
+    }
     let mut shots = Vec::with_capacity(count);
-    let mut o = 3;
+    let mut o = EVENT_HDR;
     for _ in 0..count {
-        if o + 29 > b.len() {
-            break;
-        }
         shots.push(ShotFx {
             shooter: rd_u32(b, o),
             o: [rd_f32(b, o + 4), rd_f32(b, o + 8), rd_f32(b, o + 12)],
             e: [rd_f32(b, o + 16), rd_f32(b, o + 20), rd_f32(b, o + 24)],
             weapon: b[o + 28],
         });
-        o += 29;
+        o += SHOT_BYTES;
     }
     Some(shots)
 }
-fn encode_booms(booms: &[Boom]) -> Vec<u8> {
-    // tag + u16 count, then per boom: u32 source, 4*f32 (point xyz + intensity) = 20 bytes.
-    let mut b = Vec::with_capacity(3 + booms.len() * 20);
-    b.push(TAG_BOOM);
-    b.extend_from_slice(&(booms.len() as u16).to_be_bytes());
-    for bm in booms {
-        put_u32(&mut b, bm.source);
-        for v in bm.p.iter() {
-            put_f32(&mut b, *v);
-        }
-        put_f32(&mut b, bm.intensity);
-    }
-    b
+fn encode_booms(booms: &[Boom]) -> Vec<Vec<u8>> {
+    booms
+        .chunks(per_datagram(BOOM_BYTES))
+        .map(|group| {
+            let mut b = Vec::with_capacity(EVENT_HDR + group.len() * BOOM_BYTES);
+            b.push(TAG_BOOM);
+            b.extend_from_slice(&(group.len() as u16).to_be_bytes());
+            for bm in group {
+                put_u32(&mut b, bm.source);
+                for v in bm.p.iter() {
+                    put_f32(&mut b, *v);
+                }
+                put_f32(&mut b, bm.intensity);
+            }
+            debug_assert!(b.len() <= MAX_DATAGRAM);
+            b
+        })
+        .collect()
 }
 fn decode_booms(b: &[u8]) -> Option<Vec<Boom>> {
-    if b.len() < 3 || b[0] != TAG_BOOM {
+    if b.len() < EVENT_HDR || b[0] != TAG_BOOM {
         return None;
     }
     let count = u16::from_be_bytes([b[1], b[2]]) as usize;
+    if EVENT_HDR + count * BOOM_BYTES > b.len() {
+        return None;
+    }
     let mut booms = Vec::with_capacity(count);
-    let mut o = 3;
+    let mut o = EVENT_HDR;
     for _ in 0..count {
-        if o + 20 > b.len() {
-            break;
-        }
         booms.push(Boom {
             source: rd_u32(b, o),
             p: [rd_f32(b, o + 4), rd_f32(b, o + 8), rd_f32(b, o + 12)],
             intensity: rd_f32(b, o + 16),
         });
-        o += 20;
+        o += BOOM_BYTES;
     }
     Some(booms)
 }
@@ -2591,25 +3443,22 @@ fn objects_differ(a: &[[f32; OBJ_LEN]], b: &[[f32; OBJ_LEN]]) -> bool {
         .any(|(x, y)| (0..OBJ_LEN).any(|i| (x[i] - y[i]).abs() > 1e-3))
 }
 
-fn encode_fire(view_tick: u32, o: [f32; 3], d: [f32; 3], weapon: u8) -> Vec<u8> {
-    let mut b = Vec::with_capacity(30);
-    b.push(TAG_FIRE);
-    put_u32(&mut b, view_tick);
+fn encode_fire(b: &mut Vec<u8>, view_time: f32, o: [f32; 3], d: [f32; 3], weapon: u8) {
+    put_f32(b, view_time);
     for v in o.iter().chain(d.iter()) {
-        put_f32(&mut b, *v);
+        put_f32(b, *v);
     }
-    b.push(weapon); // the shooter's weapon, so the host computes damage game-side
-    b
+    b.push(weapon); // the weapon ID, which the host resolves against its own table
 }
-fn decode_fire(b: &[u8]) -> Option<(u32, [f32; 3], [f32; 3], u8)> {
-    if b.len() < 30 || b[0] != TAG_FIRE {
+fn decode_fire(b: &[u8]) -> Option<(f32, [f32; 3], [f32; 3], u8)> {
+    if b.len() < CLIENT_HDR + 29 || b[0] != TAG_FIRE {
         return None;
     }
-    let vt = rd_u32(b, 1);
-    let o = [rd_f32(b, 5), rd_f32(b, 9), rd_f32(b, 13)];
-    let d = [rd_f32(b, 17), rd_f32(b, 21), rd_f32(b, 25)];
-    let weapon = b[29];
-    Some((vt, o, d, weapon))
+    let at = CLIENT_HDR;
+    let vt = rd_f32(b, at);
+    let o = [rd_f32(b, at + 4), rd_f32(b, at + 8), rd_f32(b, at + 12)];
+    let d = [rd_f32(b, at + 16), rd_f32(b, at + 20), rd_f32(b, at + 24)];
+    Some((vt, o, d, b[at + 28]))
 }
 /// Where a swing met its target, for the hitmarker.
 ///
@@ -2629,36 +3478,26 @@ fn contact_point(o: [f32; 3], f: [f32; 3], distance: f32) -> [f32; 3] {
     ]
 }
 
-fn encode_melee(
-    view_tick: u32,
-    o: [f32; 3],
-    f: [f32; 3],
-    reach: f32,
-    arc: f32,
-    weapon: u8,
-) -> Vec<u8> {
-    let mut b = Vec::with_capacity(38);
-    b.push(TAG_MELEE);
-    put_u32(&mut b, view_tick);
+/// A swing: when it was aimed, where from, which way, and with WHAT. No reach and no
+/// arc - those are the host's, from its weapon table. The wire cannot describe a swing
+/// any more, only request one.
+fn encode_melee(b: &mut Vec<u8>, view_time: f32, o: [f32; 3], f: [f32; 3], weapon: u8) {
+    put_f32(b, view_time);
     for v in o.iter().chain(f.iter()) {
-        put_f32(&mut b, *v);
+        put_f32(b, *v);
     }
-    put_f32(&mut b, reach);
-    put_f32(&mut b, arc);
     b.push(weapon);
-    b
 }
 
-fn decode_melee(b: &[u8]) -> Option<(u32, [f32; 3], [f32; 3], f32, f32, u8)> {
-    if b.len() < 38 || b[0] != TAG_MELEE {
+fn decode_melee(b: &[u8]) -> Option<(f32, [f32; 3], [f32; 3], u8)> {
+    if b.len() < CLIENT_HDR + 29 || b[0] != TAG_MELEE {
         return None;
     }
-    let vt = rd_u32(b, 1);
-    let o = [rd_f32(b, 5), rd_f32(b, 9), rd_f32(b, 13)];
-    let f = [rd_f32(b, 17), rd_f32(b, 21), rd_f32(b, 25)];
-    let reach = rd_f32(b, 29);
-    let arc = rd_f32(b, 33);
-    Some((vt, o, f, reach, arc, b[37]))
+    let at = CLIENT_HDR;
+    let vt = rd_f32(b, at);
+    let o = [rd_f32(b, at + 4), rd_f32(b, at + 8), rd_f32(b, at + 12)];
+    let f = [rd_f32(b, at + 16), rd_f32(b, at + 20), rd_f32(b, at + 24)];
+    Some((vt, o, f, b[at + 28]))
 }
 
 fn encode_hit(id: i64, p: [f32; 3]) -> Vec<u8> {
@@ -2720,6 +3559,64 @@ fn decl(f: impl FnOnce(&mut NetDecl)) {
     DECL.with(|d| f(&mut d.borrow_mut()));
 }
 
+/// A netcode index, id or length that cannot be served. Aborts, for exactly the reason
+/// [`crate::aurora_f32_load`]'s does: every sentinel this could return is a number some
+/// caller already handles.
+///
+/// It used to be `i.max(0)`, at seventy-one call sites. A negative index - an
+/// underflowed loop counter, a -1 that meant "none", a subtraction that went the wrong
+/// way - silently became element 0, so a read answered about the wrong object and a
+/// write CORRUPTED it, and neither said anything. The blob accessors on this same
+/// machine abort on that exact input, so the two halves of one job disagreed about
+/// whether a negative index is a bug; this is the half that was wrong.
+fn net_fault(what: &str, name: &str, i: i64) -> ! {
+    crate::fatal(format_args!(
+        "{what} {i} passed to {name}.\n\
+         \x20 A negative {what} is never a valid one. It usually comes from a\n\
+         \x20 counter that underflowed, or from a -1 that meant \"none\" and was\n\
+         \x20 not checked before use.\n\
+         \x20 This used to be clamped to 0 silently, which answered about - and\n\
+         \x20 wrote to - the wrong element."
+    ))
+}
+/// An index argument, refused if negative.
+fn ix(name: &str, i: i64) -> usize {
+    if i < 0 {
+        net_fault("index", name, i);
+    }
+    i as usize
+}
+/// A count/length argument, refused if negative.
+fn cnt(name: &str, i: i64) -> usize {
+    if i < 0 {
+        net_fault("count", name, i);
+    }
+    i as usize
+}
+/// A net-id argument, refused if negative.
+fn nid(name: &str, i: i64) -> u32 {
+    if i < 0 {
+        net_fault("net id", name, i);
+    }
+    i as u32
+}
+/// A byte-length argument, refused if negative.
+fn blen(name: &str, i: i64) -> usize {
+    if i < 0 {
+        net_fault("length", name, i);
+    }
+    i as usize
+}
+/// A small enumerated argument (a weapon id, a projectile kind), refused if negative or
+/// past what the wire can carry. Truncating it to a `u8` silently made weapon 256 into
+/// weapon 0, which is a different weapon.
+fn u8arg(name: &str, i: i64) -> u8 {
+    if !(0..=255).contains(&i) {
+        net_fault("id", name, i);
+    }
+    i as u8
+}
+
 fn with<R>(default: R, f: impl FnOnce(&mut Session) -> R) -> R {
     NET.with(|n| n.borrow_mut().as_mut().map(f).unwrap_or(default))
 }
@@ -2743,7 +3640,7 @@ pub extern "C" fn aurora_net_host(port: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn aurora_net_join(ptr: *const u8, len: i64, port: i64) -> i64 {
     let host = {
-        let s = unsafe { std::slice::from_raw_parts(ptr, len.max(0) as usize) };
+        let s = unsafe { std::slice::from_raw_parts(ptr, blen("net_join", len)) };
         String::from_utf8_lossy(s).into_owned()
     };
     let addr = match (host.as_str(), port.clamp(0, 65535) as u16).to_socket_addrs() {
@@ -2878,7 +3775,7 @@ static SERVER_CFG: std::sync::Mutex<[f64; 16]> = std::sync::Mutex::new([0.0; 16]
 #[no_mangle]
 pub extern "C" fn aurora_net_cfg_set(i: i64, v: f64) {
     if let Ok(mut c) = SERVER_CFG.lock() {
-        let idx = i.max(0) as usize;
+        let idx = ix("net_cfg_set", i);
         if idx < 16 {
             c[idx] = v;
         }
@@ -2890,7 +3787,7 @@ pub extern "C" fn aurora_net_cfg_get(i: i64) -> f64 {
     SERVER_CFG
         .lock()
         .map(|c| {
-            let idx = i.max(0) as usize;
+            let idx = ix("net_cfg_get", i);
             if idx < 16 {
                 c[idx]
             } else {
@@ -2915,43 +3812,41 @@ pub extern "C" fn aurora_net_spawn_at(x: f64, y: f64, z: f64) {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_spawn_input_slot(base: i64) {
-    with((), |s| s.spawn_in = base as i32);
+    with((), |s| s.set_spawn_input_slot(base as i32));
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_respawn_client(id: i64, x: f64, y: f64, z: f64) {
     with((), |s| {
-        if let Some(c) = s.clients.iter_mut().find(|c| c.id as i64 == id) {
-            c.respawn_pos = [x as f32, y as f32, z as f32];
-        }
+        s.respawn_client(
+            nid("net_respawn_client", id),
+            [x as f32, y as f32, z as f32],
+        )
     })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_impulse_input_slot(base: i64) {
-    with((), |s| s.impulse_in = base as i32);
+    with((), |s| s.set_impulse_input_slot(base as i32));
 }
 #[no_mangle]
-pub extern "C" fn aurora_net_push_impulse(id: i64, ix: f64, iy: f64, iz: f64) {
+pub extern "C" fn aurora_net_push_impulse(id: i64, fx: f64, fy: f64, fz: f64) {
     with((), |s| {
-        if let Some(c) = s.clients.iter_mut().find(|c| c.id as i64 == id) {
-            c.impulse = [ix as f32, iy as f32, iz as f32];
-        }
+        s.push_impulse(
+            nid("net_push_impulse", id),
+            [fx as f32, fy as f32, fz as f32],
+        )
     })
 }
 /// Configure which single input slot the game reads as its respawn request/trigger (so the server
 /// can force WHEN any actor respawns - see net_force_respawn). Pairs with net_spawn_input_slot (WHERE).
 #[no_mangle]
 pub extern "C" fn aurora_net_respawn_trigger_slot(base: i64) {
-    with((), |s| s.respreq_in = base as i32);
+    with((), |s| s.set_respawn_trigger_slot(base as i32));
 }
 /// Server: force actor `id` (player or bot, identically) to respawn NOW - the next re-sim forces the
 /// respawn-request slot high for one tick, teleporting it to its server-chosen respawn_pos.
 #[no_mangle]
 pub extern "C" fn aurora_net_force_respawn(id: i64) {
-    with((), |s| {
-        if let Some(c) = s.clients.iter_mut().find(|c| c.id as i64 == id) {
-            c.respawn_pending = true;
-        }
-    })
+    with((), |s| s.force_respawn(nid("net_force_respawn", id)))
 }
 
 #[no_mangle]
@@ -2968,40 +3863,46 @@ pub extern "C" fn aurora_net_player_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_player_id_at(i: i64) -> i64 {
-    read(-1, |s| s.player_id_at(i.max(0) as usize))
+    read(-1, |s| s.player_id_at(ix("net_player_id_at", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_player_x(id: i64) -> f64 {
-    read(0.0, |s| s.px(id.max(0) as u32))
+    read(0.0, |s| s.px(nid("net_player_x", id)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_player_y(id: i64) -> f64 {
-    read(0.0, |s| s.py(id.max(0) as u32))
+    read(0.0, |s| s.py(nid("net_player_y", id)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_player_z(id: i64) -> f64 {
-    read(0.0, |s| s.pz(id.max(0) as u32))
+    read(0.0, |s| s.pz(nid("net_player_z", id)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_player_yaw(id: i64) -> f64 {
-    read(0.0, |s| s.pyaw(id.max(0) as u32))
+    read(0.0, |s| s.pyaw(nid("net_player_yaw", id)))
 }
 /// Read any replicated state float of a player (game-defined fields beyond the
 /// transform, e.g. hp/shield a client writes into free state slots). Safe + additive.
 #[no_mangle]
 pub extern "C" fn aurora_net_player_state(id: i64, slot: i64) -> f64 {
-    read(0.0, |s| s.state(id.max(0) as u32, slot.max(0) as usize))
+    read(0.0, |s| {
+        s.state(nid("net_player_state", id), ix("net_player_state", slot))
+    })
 }
 /// Set the local player's metadata slot (hp/shield/etc.), replicated to everyone next frame.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_meta(slot: i64, v: f64) {
-    with((), |s| s.set_meta(slot.max(0) as usize, v))
+    with((), |s| s.set_meta(ix("net_set_meta", slot), v))
 }
 /// HOST: override a specific player's metadata slot (authoritative hp/shield the host owns).
 #[no_mangle]
 pub extern "C" fn aurora_net_set_player_meta(id: i64, slot: i64, v: f64) {
     with((), |s| {
-        s.set_player_meta(id.max(0) as u32, slot.max(0) as usize, v)
+        s.set_player_meta(
+            nid("net_set_player_meta", id),
+            ix("net_set_player_meta", slot),
+            v,
+        )
     })
 }
 /// Read a player's replicated metadata slot (works on host AND clients).
@@ -3011,14 +3912,18 @@ pub extern "C" fn aurora_net_set_player_meta(id: i64, slot: i64, v: f64) {
 /// value that must arrive exactly.
 #[no_mangle]
 pub extern "C" fn aurora_net_player_meta(id: i64, slot: i64) -> f64 {
-    read(0.0, |s| s.meta(id.max(0) as u32, slot.max(0) as usize))
+    read(0.0, |s| {
+        s.meta(nid("net_player_meta", id), ix("net_player_meta", slot))
+    })
 }
 /// Read a slot of a player's latest INPUT - what that player is trying to do, as opposed to where
 /// they are. The authority acts on this for everything that is not movement: doors, purchases,
 /// revives. Answers for the local player too, so one code path can drive the whole squad.
 #[no_mangle]
 pub extern "C" fn aurora_net_player_input(id: i64, i: i64) -> f64 {
-    read(0.0, |s| s.player_input(id.max(0) as u32, i.max(0) as usize))
+    read(0.0, |s| {
+        s.player_input(nid("net_player_input", id), ix("net_player_input", i))
+    })
 }
 /// Write one slot of the LOCAL player's own replicated state - where this peer says its body is.
 ///
@@ -3027,7 +3932,9 @@ pub extern "C" fn aurora_net_player_input(id: i64, i: i64) -> f64 {
 /// before `net_send_input`, which is what puts the blob on the wire.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_local_state(slot: i64, v: f64) {
-    with((), |s| s.set_local_state(slot.max(0) as usize, v))
+    with((), |s| {
+        s.set_local_state(ix("net_set_local_state", slot), v)
+    })
 }
 /// Declare the movement model - 1 = every peer owns its own body (it simulates and publishes it,
 /// the host relays it); 0 = the host re-simulates every client and decides where everyone is.
@@ -3050,32 +3957,32 @@ pub extern "C" fn aurora_net_owned_movement(on: i64) {
 #[no_mangle]
 pub extern "C" fn aurora_net_set_world_len(ch: i64, n: i64) {
     with((), |s| {
-        s.set_world_len(ch.max(0) as usize, n.max(0) as usize)
+        s.set_world_len(ix("net_set_world_len", ch), cnt("net_set_world_len", n))
     })
 }
 /// HOST: write one entry of the world-state array.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_world(ch: i64, i: i64, v: f64) {
     with((), |s| {
-        s.set_world(ch.max(0) as usize, i.max(0) as usize, v)
+        s.set_world(ix("net_set_world", ch), ix("net_set_world", i), v)
     })
 }
 /// Length of the world-state array. On a client this stays 0 until a COMPLETE version has
 /// arrived, so it doubles as "do I have the world yet?".
 #[no_mangle]
 pub extern "C" fn aurora_net_world_len(ch: i64) -> i64 {
-    read(0, |s| s.world_len(ch.max(0) as usize) as i64)
+    read(0, |s| s.world_len(ix("net_world_len", ch)) as i64)
 }
 /// Read one entry of the world-state array; 0 outside it.
 #[no_mangle]
 pub extern "C" fn aurora_net_world(ch: i64, i: i64) -> f64 {
-    read(0.0, |s| s.world(ch.max(0) as usize, i.max(0) as usize))
+    read(0.0, |s| s.world(ix("net_world", ch), ix("net_world", i)))
 }
 /// How many complete world versions this peer has adopted - watch it to notice a change without
 /// diffing the array.
 #[no_mangle]
 pub extern "C" fn aurora_net_world_gen(ch: i64) -> i64 {
-    read(0, |s| s.world_gen(ch.max(0) as usize) as i64)
+    read(0, |s| s.world_gen(ix("net_world_gen", ch)) as i64)
 }
 /// Publish this player's EXACT 64-bit tag, replicated verbatim to every peer.
 ///
@@ -3089,7 +3996,7 @@ pub extern "C" fn aurora_net_set_tag(v: i64) {
 /// Read a player's replicated 64-bit tag; 0 if that player has not published one.
 #[no_mangle]
 pub extern "C" fn aurora_net_player_tag(id: i64) -> i64 {
-    read(0, |s| s.tag(id.max(0) as u32) as i64)
+    read(0, |s| s.tag(nid("net_player_tag", id)) as i64)
 }
 /// Set the local player's display name (broadcast + replicated to everyone).
 ///
@@ -3097,30 +4004,35 @@ pub extern "C" fn aurora_net_player_tag(id: i64) -> i64 {
 /// `ptr` must point to `len` initialized bytes.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_net_set_name(ptr: *const u8, len: i64) {
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len.max(0) as usize) };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, blen("net_set_name", len)) };
     with((), |s| s.set_name(bytes))
 }
 /// Byte length of a player's replicated name (read char-by-char with net_player_name_char).
 #[no_mangle]
 pub extern "C" fn aurora_net_player_name_len(id: i64) -> i64 {
-    read(0, |s| s.name_len(id.max(0) as u32))
+    read(0, |s| s.name_len(nid("net_player_name_len", id)))
 }
 /// The `i`-th byte (char code) of a player's replicated name.
 #[no_mangle]
 pub extern "C" fn aurora_net_player_name_char(id: i64, i: i64) -> i64 {
-    read(0, |s| s.name_char(id.max(0) as u32, i.max(0) as usize))
+    read(0, |s| {
+        s.name_char(
+            nid("net_player_name_char", id),
+            ix("net_player_name_char", i),
+        )
+    })
 }
 // --- host-controlled bots: the host writes these each frame from its local AI;
 // they replicate to clients as ordinary players (the guest renders them as remotes). ---
 /// Host: declare how many bots exist this frame.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_bot_count(n: i64) {
-    with((), |s| s.set_bot_count(n.max(0) as usize))
+    with((), |s| s.set_bot_count(cnt("net_set_bot_count", n)))
 }
 /// Host: set bot `i`'s transform (x,y,z,yaw) - what a guest renders.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_bot(i: i64, x: f64, y: f64, z: f64, yaw: f64) {
-    with((), |s| s.set_bot(i.max(0) as usize, x, y, z, yaw))
+    with((), |s| s.set_bot(ix("net_set_bot", i), x, y, z, yaw))
 }
 /// Read up to `max` floats out of a blob, into a fixed buffer.
 ///
@@ -3148,7 +4060,7 @@ pub extern "C" fn aurora_net_set_bot_input(i: i64, input: i64) {
     if !blob_into(input, &mut buf) {
         return;
     }
-    with((), |s| s.set_bot_input(i.max(0) as usize, &buf))
+    with((), |s| s.set_bot_input(ix("net_set_bot_input", i), &buf))
 }
 /// Host: seed bot `i`'s sim state from the game's state blob (shares the body handle so the netcode
 /// steps the SAME body the game created). Call at spawn + respawn.
@@ -3158,18 +4070,20 @@ pub extern "C" fn aurora_net_set_bot_state(i: i64, state: i64) {
     if !blob_into(state, &mut buf) {
         return;
     }
-    with((), |s| s.set_bot_state(i.max(0) as usize, &buf))
+    with((), |s| s.set_bot_state(ix("net_set_bot_state", i), &buf))
 }
 /// Host: mark bot `i` alive (1) or dead (0). A dead bot is not sim-stepped.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_bot_alive(i: i64, alive: i64) {
-    with((), |s| s.set_bot_alive(i.max(0) as usize, alive != 0))
+    with((), |s| {
+        s.set_bot_alive(ix("net_set_bot_alive", i), alive != 0)
+    })
 }
 /// Host: set bot `i`'s metadata slot (hp/shield/oc), same channel humans use.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_bot_meta(i: i64, slot: i64, v: f64) {
     with((), |s| {
-        s.set_bot_meta(i.max(0) as usize, slot.max(0) as usize, v)
+        s.set_bot_meta(ix("net_set_bot_meta", i), ix("net_set_bot_meta", slot), v)
     })
 }
 /// Host: set bot `i`'s display name.
@@ -3178,8 +4092,8 @@ pub extern "C" fn aurora_net_set_bot_meta(i: i64, slot: i64, v: f64) {
 /// `ptr` must point to `len` initialized bytes.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_net_set_bot_name(i: i64, ptr: *const u8, len: i64) {
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len.max(0) as usize) };
-    with((), |s| s.set_bot_name(i.max(0) as usize, bytes))
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, blen("net_set_bot_name", len)) };
+    with((), |s| s.set_bot_name(ix("net_set_bot_name", i), bytes))
 }
 /// Number of bots the host currently owns (0 on a pure client).
 #[no_mangle]
@@ -3189,15 +4103,17 @@ pub extern "C" fn aurora_net_bot_count() -> i64 {
 // --- world objects (crates): host writes its authoritative positions; clients read them ---
 #[no_mangle]
 pub extern "C" fn aurora_net_set_object_count(n: i64) {
-    with((), |s| s.set_object_count(n.max(0) as usize))
+    with((), |s| s.set_object_count(cnt("net_set_object_count", n)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_set_object(i: i64, x: f64, y: f64, z: f64) {
-    with((), |s| s.set_object(i.max(0) as usize, x, y, z))
+    with((), |s| s.set_object(ix("net_set_object", i), x, y, z))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_set_object_rot(i: i64, qx: f64, qy: f64, qz: f64, qw: f64) {
-    with((), |s| s.set_object_rot(i.max(0) as usize, qx, qy, qz, qw))
+    with((), |s| {
+        s.set_object_rot(ix("net_set_object_rot", i), qx, qy, qz, qw)
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_count() -> i64 {
@@ -3205,46 +4121,54 @@ pub extern "C" fn aurora_net_object_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_x(i: i64) -> f64 {
-    read(0.0, |s| s.object_pos(i.max(0) as usize, 0))
+    read(0.0, |s| s.object_pos(ix("net_object_x", i), 0))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_y(i: i64) -> f64 {
-    read(0.0, |s| s.object_pos(i.max(0) as usize, 1))
+    read(0.0, |s| s.object_pos(ix("net_object_y", i), 1))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_z(i: i64) -> f64 {
-    read(0.0, |s| s.object_pos(i.max(0) as usize, 2))
+    read(0.0, |s| s.object_pos(ix("net_object_z", i), 2))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_qx(i: i64) -> f64 {
-    read(0.0, |s| s.object_rot(i.max(0) as usize, 0))
+    read(0.0, |s| s.object_rot(ix("net_object_qx", i), 0))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_qy(i: i64) -> f64 {
-    read(0.0, |s| s.object_rot(i.max(0) as usize, 1))
+    read(0.0, |s| s.object_rot(ix("net_object_qy", i), 1))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_qz(i: i64) -> f64 {
-    read(0.0, |s| s.object_rot(i.max(0) as usize, 2))
+    read(0.0, |s| s.object_rot(ix("net_object_qz", i), 2))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_qw(i: i64) -> f64 {
-    read(1.0, |s| s.object_rot(i.max(0) as usize, 3))
+    read(1.0, |s| s.object_rot(ix("net_object_qw", i), 3))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_set_object_vel(i: i64, vx: f64, vy: f64, vz: f64) {
-    with((), |s| s.set_object_vel(i.max(0) as usize, vx, vy, vz))
+    with((), |s| {
+        s.set_object_vel(ix("net_set_object_vel", i), vx, vy, vz)
+    })
 }
 /// Size an object's lag-compensation collider (capsule; `half_h` 0 = a sphere).
 #[no_mangle]
 pub extern "C" fn aurora_net_set_object_size(i: i64, radius: f64, half_h: f64) {
-    with((), |s| s.set_object_size(i.max(0) as usize, radius, half_h))
+    with((), |s| {
+        s.set_object_size(ix("net_set_object_size", i), radius, half_h)
+    })
 }
 /// Write one of an object's game-state floats (host), replicated with its pose.
 #[no_mangle]
 pub extern "C" fn aurora_net_set_object_state(i: i64, slot: i64, v: f64) {
     with((), |s| {
-        s.set_object_state(i.max(0) as usize, slot.max(0) as usize, v)
+        s.set_object_state(
+            ix("net_set_object_state", i),
+            ix("net_set_object_state", slot),
+            v,
+        )
     })
 }
 /// Read one of an object's game-state floats: the host's own, or the last the
@@ -3252,29 +4176,29 @@ pub extern "C" fn aurora_net_set_object_state(i: i64, slot: i64, v: f64) {
 #[no_mangle]
 pub extern "C" fn aurora_net_object_state(i: i64, slot: i64) -> f64 {
     read(0.0, |s| {
-        s.object_state(i.max(0) as usize, slot.max(0) as usize)
+        s.object_state(ix("net_object_state", i), ix("net_object_state", slot))
     })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_vx(i: i64) -> f64 {
-    read(0.0, |s| s.object_vel(i.max(0) as usize, 0))
+    read(0.0, |s| s.object_vel(ix("net_object_vx", i), 0))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_vy(i: i64) -> f64 {
-    read(0.0, |s| s.object_vel(i.max(0) as usize, 1))
+    read(0.0, |s| s.object_vel(ix("net_object_vy", i), 1))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_object_vz(i: i64) -> f64 {
-    read(0.0, |s| s.object_vel(i.max(0) as usize, 2))
+    read(0.0, |s| s.object_vel(ix("net_object_vz", i), 2))
 }
 // --- transient visuals (host writes drops + projectiles; clients render) ---
 #[no_mangle]
 pub extern "C" fn aurora_net_set_fx_count(n: i64) {
-    with((), |s| s.set_fx_count(n.max(0) as usize))
+    with((), |s| s.set_fx_count(cnt("net_set_fx_count", n)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_set_fx(i: i64, x: f64, y: f64, z: f64, kind: f64) {
-    with((), |s| s.set_fx(i.max(0) as usize, x, y, z, kind))
+    with((), |s| s.set_fx(ix("net_set_fx", i), x, y, z, kind))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_fx_count() -> i64 {
@@ -3282,19 +4206,19 @@ pub extern "C" fn aurora_net_fx_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_fx_x(i: i64) -> f64 {
-    read(0.0, |s| s.fx_field(i.max(0) as usize, 0))
+    read(0.0, |s| s.fx_field(ix("net_fx_x", i), 0))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_fx_y(i: i64) -> f64 {
-    read(0.0, |s| s.fx_field(i.max(0) as usize, 1))
+    read(0.0, |s| s.fx_field(ix("net_fx_y", i), 1))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_fx_z(i: i64) -> f64 {
-    read(0.0, |s| s.fx_field(i.max(0) as usize, 2))
+    read(0.0, |s| s.fx_field(ix("net_fx_z", i), 2))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_fx_kind(i: i64) -> f64 {
-    read(0.0, |s| s.fx_field(i.max(0) as usize, 3))
+    read(0.0, |s| s.fx_field(ix("net_fx_kind", i), 3))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_local_x() -> f64 {
@@ -3314,11 +4238,166 @@ pub extern "C" fn aurora_net_local_yaw() -> f64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_state(id: i64, i: i64) -> f64 {
-    read(0.0, |s| s.state(id.max(0) as u32, i.max(0) as usize))
+    read(0.0, |s| s.state(nid("net_state", id), ix("net_state", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_local_state(i: i64) -> f64 {
-    read(0.0, |s| s.local_state(i.max(0) as usize))
+    read(0.0, |s| s.local_state(ix("net_local_state", i)))
+}
+
+// --- whole blobs, in and out ---
+//
+// The netcode took an ARRAY on one side (`net_send_input`) and a BLOB on the other
+// (`net_set_bot_input`, `net_set_bot_state`), and nothing converted between them - so
+// every game closed the gap with a hand-rolled per-float loop over `net_state` and
+// `net_set_local_state`. That loop is O(n) host calls where one memcpy would do, and it
+// is exactly the loop a negative index was dangerous inside, because until this pass the
+// per-float accessors clamped one to element 0 instead of refusing it.
+//
+// All of it goes through `blob_span`, which is the ONE resolution-and-bounds point every
+// blob access already uses: a negative index is refused, and a range past the end is
+// refused rather than TRUNCATED. A short move that silently transfers fewer floats is
+// how a game reads half a state and believes it.
+
+/// Copy `src` into blob `h` from index 0. Returns how many floats moved.
+fn into_blob(h: i64, src: &[f32], what: &str) -> i64 {
+    let p = crate::blob_span(h, 0, src.len() as i64, what);
+    // SAFETY: `blob_span` has proved the blob holds `src.len()` floats at 0.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), p, src.len()) };
+    src.len() as i64
+}
+/// Copy `n` floats out of blob `h` into `dst[..n]`. Returns how many moved.
+fn from_blob(h: i64, dst: &mut [f32], n: usize, what: &str) -> i64 {
+    let p = crate::blob_span(h, 0, n as i64, what);
+    // SAFETY: same, and `n <= dst.len()` is the caller's own fixed buffer.
+    unsafe { std::ptr::copy_nonoverlapping(p as *const f32, dst.as_mut_ptr(), n) };
+    n as i64
+}
+
+/// Read a player's whole replicated state into a blob. Returns the floats moved, or -1
+/// with no session.
+#[no_mangle]
+pub extern "C" fn aurora_net_state_into(id: i64, blob: i64) -> i64 {
+    let id = nid("net_state_into", id);
+    read(-1, |s| {
+        let mut buf = [0.0f32; STATE_MAX];
+        for (i, v) in buf.iter_mut().enumerate().take(s.state_len) {
+            *v = s.state(id, i) as f32;
+        }
+        into_blob(blob, &buf[..s.state_len], "net_state_into")
+    })
+}
+
+/// Read THIS peer's whole replicated state into a blob.
+#[no_mangle]
+pub extern "C" fn aurora_net_local_state_into(blob: i64) -> i64 {
+    read(-1, |s| {
+        let mut buf = [0.0f32; STATE_MAX];
+        for (i, v) in buf.iter_mut().enumerate().take(s.state_len) {
+            *v = s.local_state(i) as f32;
+        }
+        into_blob(blob, &buf[..s.state_len], "net_local_state_into")
+    })
+}
+
+/// Publish THIS peer's whole replicated state from a blob - the bulk form of
+/// `net_set_local_state`, for a game whose body lives in a physics world.
+#[no_mangle]
+pub extern "C" fn aurora_net_set_local_state_from(blob: i64) -> i64 {
+    with(-1, |s| {
+        let mut buf = [0.0f32; STATE_MAX];
+        let n = s.state_len;
+        let moved = from_blob(blob, &mut buf, n, "net_set_local_state_from");
+        for (i, v) in buf.iter().enumerate().take(n) {
+            s.set_local_state(i, *v as f64);
+        }
+        moved
+    })
+}
+
+/// Read a player's whole latest INPUT into a blob - what that player is trying to do.
+#[no_mangle]
+pub extern "C" fn aurora_net_player_input_into(id: i64, blob: i64) -> i64 {
+    let id = nid("net_player_input_into", id);
+    read(-1, |s| {
+        let mut buf = [0.0f32; INPUT_MAX];
+        for (i, v) in buf.iter_mut().enumerate().take(s.input_len) {
+            *v = s.player_input(id, i) as f32;
+        }
+        into_blob(blob, &buf[..s.input_len], "net_player_input_into")
+    })
+}
+
+/// Submit this frame's input from a BLOB rather than an array - the exact converse of
+/// `net_set_bot_input`, so a game can drive a networked player and a bot through one
+/// buffer instead of copying between two shapes. Returns the input sequence number.
+#[no_mangle]
+pub extern "C" fn aurora_net_send_input_blob(blob: i64) -> i64 {
+    with(-1, |s| {
+        let mut buf = [0.0f32; INPUT_MAX];
+        let n = s.input_len;
+        from_blob(blob, &mut buf, n, "net_send_input_blob");
+        s.send_input(&buf[..n]) as i64
+    })
+}
+
+/// Read a whole world array into a blob. The blob must be at least `net_world_len(ch)`
+/// floats - a short read is refused, not truncated.
+#[no_mangle]
+pub extern "C" fn aurora_net_world_into(ch: i64, blob: i64) -> i64 {
+    let ch = ix("net_world_into", ch);
+    read(-1, |s| {
+        let n = s.world_len(ch);
+        let mut buf = vec![0.0f32; n];
+        for (i, v) in buf.iter_mut().enumerate() {
+            *v = s.world(ch, i) as f32;
+        }
+        into_blob(blob, &buf, "net_world_into")
+    })
+}
+
+/// HOST: publish a whole world array from a blob. The blob's own length becomes the
+/// array's length, so "how long is it" has one answer rather than two.
+#[no_mangle]
+pub extern "C" fn aurora_net_set_world_from(ch: i64, blob: i64) -> i64 {
+    let ch = ix("net_set_world_from", ch);
+    with(-1, |s| {
+        let n = crate::aurora_f32_blob_len(blob).max(0) as usize;
+        let mut buf = vec![0.0f32; n];
+        let moved = from_blob(blob, &mut buf, n, "net_set_world_from");
+        s.set_world_len(ch, n);
+        for (i, v) in buf.iter().enumerate() {
+            s.set_world(ch, i, *v as f64);
+        }
+        moved
+    })
+}
+
+/// Read a world object's whole game-state block into a blob.
+#[no_mangle]
+pub extern "C" fn aurora_net_object_state_into(i: i64, blob: i64) -> i64 {
+    let i = ix("net_object_state_into", i);
+    read(-1, |s| {
+        let mut buf = [0.0f32; OBJ_STATE_LEN];
+        for (slot, v) in buf.iter_mut().enumerate() {
+            *v = s.object_state(i, slot) as f32;
+        }
+        into_blob(blob, &buf, "net_object_state_into")
+    })
+}
+
+/// HOST: write a world object's whole game-state block from a blob.
+#[no_mangle]
+pub extern "C" fn aurora_net_set_object_state_from(i: i64, blob: i64) -> i64 {
+    let i = ix("net_set_object_state_from", i);
+    with(-1, |s| {
+        let mut buf = [0.0f32; OBJ_STATE_LEN];
+        let moved = from_blob(blob, &mut buf, OBJ_STATE_LEN, "net_set_object_state_from");
+        for (slot, v) in buf.iter().enumerate() {
+            s.set_object_state(i, slot, *v as f64);
+        }
+        moved
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3340,7 +4419,7 @@ pub extern "C" fn aurora_net_fire(
             dx as f32,
             dy as f32,
             dz as f32,
-            weapon.max(0) as u8,
+            u8arg("net_fire", weapon),
         )
     });
 }
@@ -3348,7 +4427,13 @@ pub extern "C" fn aurora_net_fire(
 /// Swing a melee weapon: reach and arc rather than a ray, lag-compensated the
 /// same way a shot is. One swing may cleave several targets; each arrives in the
 /// host's validated-hit queue.
-#[allow(clippy::too_many_arguments)]
+///
+/// The reach and the arc are `weapon`'s, from the HOST's table (`net_weapon`). They
+/// used to be parameters here and travelled on the wire, which made the geometry of a
+/// swing the swinger's to choose: `reach = 1e9, arc = 360` queued authoritative damage
+/// against every player on the map, from any client, with no cheat beyond sending the
+/// numbers. Passing them is now a compile error rather than a silently ignored
+/// argument, which is the only honest way to remove a parameter that meant something.
 #[no_mangle]
 pub extern "C" fn aurora_net_melee(
     ox: f64,
@@ -3357,8 +4442,6 @@ pub extern "C" fn aurora_net_melee(
     fx: f64,
     fy: f64,
     fz: f64,
-    reach: f64,
-    arc_degrees: f64,
     weapon: i64,
 ) {
     with((), |s| {
@@ -3369,11 +4452,50 @@ pub extern "C" fn aurora_net_melee(
             fx as f32,
             fy as f32,
             fz as f32,
-            reach as f32,
-            arc_degrees as f32,
-            weapon.max(0) as u8,
+            u8arg("net_melee", weapon),
         )
     });
+}
+
+/// HOST: define what weapon `id` (0..255) reaches.
+///
+/// `reach` and `arc_degrees` bound a melee swing; `range` bounds a hitscan shot. This
+/// is THE definition - the host's own swings and every client's go through it, so a
+/// weapon has one reach on every path. An id that is never defined keeps a bounded
+/// default (2.5 m reach, a 120-degree arc, 250 m range), so a game that registers
+/// nothing is limited rather than unlimited.
+#[no_mangle]
+pub extern "C" fn aurora_net_weapon(id: i64, reach: f64, arc_degrees: f64, range: f64) {
+    with((), |s| {
+        s.set_weapon(
+            u8arg("net_weapon", id),
+            reach as f32,
+            arc_degrees as f32,
+            range as f32,
+        )
+    });
+}
+
+/// HOST: how far (metres) a client's reported shot or swing origin may be from this
+/// host's own copy of that client's body before the action is refused. Default 3.
+#[no_mangle]
+pub extern "C" fn aurora_net_shot_tolerance(m: f64) {
+    with((), |s| s.set_shot_tolerance(m as f32));
+}
+
+/// Declare which input slot carries this frame's TIMESTEP.
+///
+/// The host then charges each input the simulated time it claims, against a budget
+/// refilled by the time that really passed - so ten inputs per host frame buy one
+/// frame of movement instead of ten, and an honest client at any frame rate has every
+/// input applied. The host also clamps the declared step and writes the clamped value
+/// back before simulating, so `dt = 0` cannot buy unlimited steps.
+///
+/// Undeclared, the budget counts STEPS instead, which still bounds the amplification
+/// but ties a client's movement rate to the host's frame rate. Declare it.
+#[no_mangle]
+pub extern "C" fn aurora_net_dt_input_slot(slot: i64) {
+    with((), |s| s.set_dt_input_slot(slot as i32));
 }
 
 #[no_mangle]
@@ -3382,27 +4504,29 @@ pub extern "C" fn aurora_net_server_hit_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_hit_shooter(i: i64) -> i64 {
-    read(-1, |s| s.server_hit_shooter(i.max(0) as usize))
+    read(-1, |s| {
+        s.server_hit_shooter(ix("net_server_hit_shooter", i))
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_hit_victim(i: i64) -> i64 {
-    read(-1, |s| s.server_hit_victim(i.max(0) as usize))
+    read(-1, |s| s.server_hit_victim(ix("net_server_hit_victim", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_hit_weapon(i: i64) -> i64 {
-    read(0, |s| s.server_hit_weapon(i.max(0) as usize))
+    read(0, |s| s.server_hit_weapon(ix("net_server_hit_weapon", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_hit_x(i: i64) -> f64 {
-    read(0.0, |s| s.server_hit_x(i.max(0) as usize))
+    read(0.0, |s| s.server_hit_x(ix("net_server_hit_x", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_hit_y(i: i64) -> f64 {
-    read(0.0, |s| s.server_hit_y(i.max(0) as usize))
+    read(0.0, |s| s.server_hit_y(ix("net_server_hit_y", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_hit_z(i: i64) -> f64 {
-    read(0.0, |s| s.server_hit_z(i.max(0) as usize))
+    read(0.0, |s| s.server_hit_z(ix("net_server_hit_z", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_hits_clear() {
@@ -3421,7 +4545,7 @@ pub extern "C" fn aurora_net_projectile_intent(
 ) {
     with((), |s| {
         s.projectile_intent(
-            kind.max(0) as u8,
+            u8arg("net_projectile_intent", kind),
             [ox as f32, oy as f32, oz as f32],
             [vx as f32, vy as f32, vz as f32],
         )
@@ -3433,35 +4557,51 @@ pub extern "C" fn aurora_net_server_projectile_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_shooter(i: i64) -> i64 {
-    read(-1, |s| s.server_projectile_shooter(i.max(0) as usize))
+    read(-1, |s| {
+        s.server_projectile_shooter(ix("net_server_projectile_shooter", i))
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_kind(i: i64) -> i64 {
-    read(0, |s| s.server_projectile_kind(i.max(0) as usize))
+    read(0, |s| {
+        s.server_projectile_kind(ix("net_server_projectile_kind", i))
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_ox(i: i64) -> f64 {
-    read(0.0, |s| s.server_projectile_origin(i.max(0) as usize, 0))
+    read(0.0, |s| {
+        s.server_projectile_origin(ix("net_server_projectile_ox", i), 0)
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_oy(i: i64) -> f64 {
-    read(0.0, |s| s.server_projectile_origin(i.max(0) as usize, 1))
+    read(0.0, |s| {
+        s.server_projectile_origin(ix("net_server_projectile_oy", i), 1)
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_oz(i: i64) -> f64 {
-    read(0.0, |s| s.server_projectile_origin(i.max(0) as usize, 2))
+    read(0.0, |s| {
+        s.server_projectile_origin(ix("net_server_projectile_oz", i), 2)
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_vx(i: i64) -> f64 {
-    read(0.0, |s| s.server_projectile_vel(i.max(0) as usize, 0))
+    read(0.0, |s| {
+        s.server_projectile_vel(ix("net_server_projectile_vx", i), 0)
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_vy(i: i64) -> f64 {
-    read(0.0, |s| s.server_projectile_vel(i.max(0) as usize, 1))
+    read(0.0, |s| {
+        s.server_projectile_vel(ix("net_server_projectile_vy", i), 1)
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectile_vz(i: i64) -> f64 {
-    read(0.0, |s| s.server_projectile_vel(i.max(0) as usize, 2))
+    read(0.0, |s| {
+        s.server_projectile_vel(ix("net_server_projectile_vz", i), 2)
+    })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_server_projectiles_clear() {
@@ -3471,7 +4611,7 @@ pub extern "C" fn aurora_net_server_projectiles_clear() {
 #[no_mangle]
 pub extern "C" fn aurora_net_push_kill(killer: i64, victim: i64) {
     with((), |s| {
-        s.push_kill(killer.max(0) as u32, victim.max(0) as u32)
+        s.push_kill(nid("net_push_kill", killer), nid("net_push_kill", victim))
     });
 }
 #[no_mangle]
@@ -3480,11 +4620,11 @@ pub extern "C" fn aurora_net_kill_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_kill_killer(i: i64) -> i64 {
-    read(-1, |s| s.kill_killer(i.max(0) as usize))
+    read(-1, |s| s.kill_killer(ix("net_kill_killer", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_kill_victim(i: i64) -> i64 {
-    read(-1, |s| s.kill_victim(i.max(0) as usize))
+    read(-1, |s| s.kill_victim(ix("net_kill_victim", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_kills_clear() {
@@ -3502,7 +4642,16 @@ pub extern "C" fn aurora_net_push_shot(
     weapon: i64,
 ) {
     with((), |s| {
-        s.push_shot(shooter.max(0) as u32, ox, oy, oz, ex, ey, ez, weapon)
+        s.push_shot(
+            nid("net_push_shot", shooter),
+            ox,
+            oy,
+            oz,
+            ex,
+            ey,
+            ez,
+            weapon,
+        )
     });
 }
 #[no_mangle]
@@ -3511,17 +4660,17 @@ pub extern "C" fn aurora_net_shot_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_shot_shooter(i: i64) -> i64 {
-    read(-1, |s| s.shot_shooter(i.max(0) as usize))
+    read(-1, |s| s.shot_shooter(ix("net_shot_shooter", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_shot_field(i: i64, field: i64) -> f64 {
     read(0.0, |s| {
-        s.shot_field(i.max(0) as usize, field.max(0) as usize)
+        s.shot_field(ix("net_shot_field", i), ix("net_shot_field", field))
     })
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_shot_weapon(i: i64) -> i64 {
-    read(0, |s| s.shot_weapon(i.max(0) as usize))
+    read(0, |s| s.shot_weapon(ix("net_shot_weapon", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_shots_clear() {
@@ -3532,7 +4681,7 @@ pub extern "C" fn aurora_net_shots_clear() {
 #[no_mangle]
 pub extern "C" fn aurora_net_push_boom(source: i64, x: f64, y: f64, z: f64, intensity: f64) {
     with((), |s| {
-        s.push_boom(source.max(0) as u32, x, y, z, intensity)
+        s.push_boom(nid("net_push_boom", source), x, y, z, intensity)
     });
 }
 #[no_mangle]
@@ -3541,12 +4690,12 @@ pub extern "C" fn aurora_net_boom_count() -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_boom_source(i: i64) -> i64 {
-    read(-1, |s| s.boom_source(i.max(0) as usize))
+    read(-1, |s| s.boom_source(ix("net_boom_source", i)))
 }
 #[no_mangle]
 pub extern "C" fn aurora_net_boom_field(i: i64, field: i64) -> f64 {
     read(0.0, |s| {
-        s.boom_field(i.max(0) as usize, field.max(0) as usize)
+        s.boom_field(ix("net_boom_field", i), ix("net_boom_field", field))
     })
 }
 #[no_mangle]
@@ -3849,7 +4998,7 @@ mod meta_replication_test {
     /// generation has landed.
     #[test]
     fn the_world_array_replicates_whole() {
-        let n = WORLD_CHUNK * 2 + 37; // three chunks, the last one short
+        let n = CHUNK_FLOATS * 2 + 37; // three chunks, the last one short
         let mut host = Session::host(0).expect("host bind");
         let host_addr = host.local_addr();
         let mut client = Session::join(host_addr).expect("client bind");
@@ -3911,18 +5060,24 @@ mod meta_replication_test {
 
         // And a client must never adopt a MIX of two versions. Feeding it one chunk of the new
         // generation and none of the rest has to leave the old array standing.
+        //
+        // Through the REAL receive path - a hand-built chunk datagram handed to
+        // `on_client_packet` - rather than through the staging call directly, so the
+        // completeness rule is tested where a datagram actually meets it.
         let old: Vec<f64> = (0..n).map(|i| client.world(0, i)).collect();
-        client.take_world_chunk(
+        let torn = encode_chunk(
+            TAG_WORLD,
             0,
             client.world_gen(0).wrapping_add(9),
             n,
             0,
-            &[42.0; WORLD_CHUNK],
+            &[42.0; CHUNK_FLOATS],
         );
-        for i in 0..n {
+        client.on_client_packet(&torn, host_addr);
+        for (i, want) in old.iter().enumerate() {
             assert_eq!(
                 client.world(0, i),
-                old[i],
+                *want,
                 "entry {i} came from an incomplete version"
             );
         }
@@ -4325,11 +5480,31 @@ mod meta_replication_test {
             client.update(0.016);
         }
         host.clear_server_hits();
-        // Client fires straight at the bot (weapon 2). Origin y=5 clears the host/client bodies.
-        client.fire(0.0, 5.0, 0.0, 1.0, 0.0, 0.0, 2);
+        // The client fires from ITS OWN BODY, straight at the bot (weapon 2).
+        //
+        // It used to fire from (0, 5, 0) - five metres above a body the host holds two
+        // metres away - purely to clear the host's and the client's own capsules. The host
+        // compares a reported origin with its own copy of the shooter now, so a shot from
+        // nowhere near the shooter is refused, and a test firing from a point no player
+        // could be standing at is a test of a shot no player could take. The eye height
+        // below is what a real game passes.
+        let (cx, cz) = (
+            client.px(client.my_id()) as f32,
+            client.pz(client.my_id()) as f32,
+        );
+        host.set_bot(0, (cx + 5.0) as f64, 1.6, cz as f64, 0.0);
         for _ in 0..6 {
             host.set_bot_count(1);
-            host.set_bot(0, 5.0, 5.0, 0.0, 0.0);
+            host.set_bot(0, (cx + 5.0) as f64, 1.6, cz as f64, 0.0);
+            client.update(0.016);
+            host.update(0.016);
+            client.update(0.016);
+        }
+        host.clear_server_hits();
+        client.fire(cx, 1.6, cz, 1.0, 0.0, 0.0, 2);
+        for _ in 0..6 {
+            host.set_bot_count(1);
+            host.set_bot(0, (cx + 5.0) as f64, 1.6, cz as f64, 0.0);
             client.update(0.016);
             host.update(0.016);
             client.update(0.016);
@@ -4666,10 +5841,11 @@ mod growth_bounds_tests {
         for f in 0..FRAMES {
             client.send_input(&[1.0, 0.0, 0.0]);
             // The host answers every frame, but `acked` never advances past 0.
-            let snap =
-                encode_snapshot(1, 0, f as f32 * 0.016, f as u32, 4, &[(1, Player::spawn())]);
+            let snap = encode_snapshot(1, 0, f as f32 * 0.016, 4, &[(1, Player::spawn())]);
             let before = SIM_CALLS.load(Ordering::Relaxed);
-            client.on_client_packet(&snap);
+            for pkt in &snap {
+                client.on_client_packet(pkt, dead);
+            }
             replay.push(SIM_CALLS.load(Ordering::Relaxed) - before);
             depth.push(client.pending.len());
         }
@@ -4730,11 +5906,12 @@ mod growth_bounds_tests {
             1,
             last_seq,
             FRAMES as f32 * 0.016,
-            FRAMES as u32,
             4,
             &[(1, Player::spawn())],
         );
-        client.on_client_packet(&snap);
+        for pkt in &snap {
+            client.on_client_packet(pkt, dead);
+        }
         assert_eq!(client.pending.len(), 0, "a full ack should drain the queue");
         assert!(
             client.connected(),

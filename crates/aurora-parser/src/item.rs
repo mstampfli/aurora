@@ -25,7 +25,12 @@ impl Parser {
         let kind = match self.kind() {
             TokenKind::Kw(Keyword::Use) => ItemKind::Use(self.parse_use()),
             TokenKind::Kw(Keyword::Mod) => self.parse_mod(),
-            TokenKind::Kw(Keyword::Fn) => ItemKind::Fn(self.parse_fn()),
+            // An `@extern fn` is a signature with no body BY DESIGN - that is what
+            // declares an external symbol - so it is the one top-level function
+            // that does not need one.
+            TokenKind::Kw(Keyword::Fn) => {
+                ItemKind::Fn(self.parse_fn(!aurora_ast::is_extern(&attrs)))
+            }
             TokenKind::Kw(Keyword::Struct) => ItemKind::Struct(self.parse_struct_decl()),
             TokenKind::Kw(Keyword::Enum) => ItemKind::Enum(self.parse_enum()),
             TokenKind::Kw(Keyword::Component) => {
@@ -222,7 +227,20 @@ impl Parser {
 
     // --- functions -----------------------------------------------------------
 
-    fn parse_fn(&mut self) -> FnDecl {
+    /// `body_required` is true for a TOP-LEVEL `fn`, false for a trait/impl
+    /// associated function, where a signature with no body is a trait method
+    /// declaration.
+    ///
+    /// Grammar spec s3.2 makes the block mandatory (`FnDecl ::= "fn" ident ...
+    /// Block`), but the one parser served both positions and accepted it
+    /// everywhere. Measured: `fn ghost() -> i64` next to a `main` that calls it
+    /// parsed with ZERO diagnostics, `aurorac check` said nothing, and `aurorac
+    /// run` failed at JIT time with "cannot find function `ghost` ... run
+    /// `aurorac check` for the source location" - pointing the programmer at the
+    /// one tool that had already declined to look. It is also what a missing
+    /// comma between parameters degrades into, so the silent case is reachable
+    /// from an ordinary typo.
+    fn parse_fn(&mut self, body_required: bool) -> FnDecl {
         self.bump(); // fn
         let name = self.ident();
         let generics = self.parse_generics();
@@ -238,6 +256,9 @@ impl Parser {
         let body = if self.at(&TokenKind::LBrace) {
             Some(self.parse_block())
         } else {
+            if body_required {
+                self.err_expected("`{` - a function needs a body");
+            }
             self.eat(&TokenKind::Semi); // signature-only (trait method)
             None
         };
@@ -549,7 +570,7 @@ impl Parser {
             let _attrs = self.parse_attrs();
             let _vis = self.eat_kw(Keyword::Pub);
             if self.at_kw(Keyword::Fn) {
-                items.push(AssocItem::Fn(self.parse_fn()));
+                items.push(AssocItem::Fn(self.parse_fn(false)));
             } else if self.at_kw(Keyword::Const) {
                 items.push(AssocItem::Const(self.parse_const()));
             } else {

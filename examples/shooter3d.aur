@@ -79,7 +79,7 @@ fn main() {
 
         // Gravity + jump (kinematic character: integrate vertical velocity).
         let grounded = phys3d_grounded(player)
-        if grounded == 1 {
+        if grounded {
             if vy < 0.0 { vy = 0.0 }
             if key_down(4) { vy = 9.0 }
         }

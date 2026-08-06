@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
 
-use crate::anim::AnimPlayer;
+use crate::anim::{AnimPlayer, JointMask};
 use crate::mesh::MeshData;
 // Resolving a name against a model's clip or joint names is ONE rule, and it lives
 // with the asset format beside the other name rules (`names_match`, the motion-root
@@ -88,10 +88,14 @@ struct Asset {
 struct Renderable {
     asset: Arc<Asset>,
     player: AnimPlayer,
-    /// Bitmask of skin joints to HIDE: their skinning matrix is zeroed before drawing, so
-    /// geometry weighted to them collapses to the model origin (used for first-person arms -
-    /// hide the torso/head/legs so only the arms render). Bit i = joint i. 0 = show all.
-    hidden_joints: u64,
+    /// Which skin joints to HIDE: their skinning matrix is collapsed before drawing, so
+    /// geometry weighted to them shrinks to the bone (used for first-person arms - hide the
+    /// torso/head/legs so only the arms render). Empty = show all.
+    ///
+    /// A [`JointMask`] rather than a `u64`, because a rig is as wide as its
+    /// author made it: the 64-bit mask silently ignored joint 64 and up, and
+    /// Mixamo's full-finger rig has 65.
+    hidden_joints: JointMask,
 }
 
 struct Camera {
@@ -166,6 +170,37 @@ pub struct Scene {
     /// nothing now.
     models: std::collections::HashMap<String, Arc<Model>>,
     material_generation: u64,
+    /// How many models have been registered by [`Scene::add_model`]; its cache
+    /// keys are drawn from it, because a code-built model is not a file and has
+    /// no name to be cached under.
+    built_models: u64,
+    /// Post-process the presentation applies over this scene (blur backdrop,
+    /// speed lines, damage/overclock feedback).
+    ///
+    /// It lives HERE, on the thing being rendered, rather than in the window -
+    /// because both the window and an offscreen capture render this scene and
+    /// both must apply the same overlays. Keeping the parameters in the window
+    /// is what made `r3d_capture` composite nothing at all while the live frame
+    /// composited five passes.
+    postfx: crate::postfx::PostFxParams,
+    /// The GPU side of the post-process, one entry per target colour format the
+    /// scene has been presented to. Built on first use; see
+    /// [`Scene::postfx_index`].
+    postfx_gpu: Vec<crate::postfx::PostFx>,
+    /// How many calls have been refused because an index or a handle named
+    /// nothing, and the distinct complaints already printed. See
+    /// [`Scene::refuse`].
+    refusals: std::cell::Cell<u64>,
+    /// One-entry memo for [`Scene::project`], keyed on everything the answer
+    /// depends on: the view-projection, the point, and the framebuffer size.
+    ///
+    /// `r3d_screen_x`, `r3d_screen_y` and `r3d_screen_ok` are three builtins
+    /// asking one question about one point, and each of them used to do a full
+    /// projection. Keying on the inputs rather than on a "camera has moved"
+    /// flag means the memo cannot go stale - there is no second fact that has to
+    /// be kept in step with the first.
+    screen_memo: std::cell::Cell<Option<ScreenMemo>>,
+    complained: std::cell::RefCell<std::collections::HashSet<u64>>,
 }
 
 /// Would binding `material` to `texture` change the table?
@@ -211,6 +246,12 @@ impl Scene {
             clip_cache: std::collections::HashMap::new(),
             models: std::collections::HashMap::new(),
             material_generation: 0,
+            built_models: 0,
+            postfx: crate::postfx::PostFxParams::default(),
+            postfx_gpu: Vec::new(),
+            refusals: std::cell::Cell::new(0),
+            screen_memo: std::cell::Cell::new(None),
+            complained: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         s.update_camera();
         s.renderer
@@ -436,6 +477,10 @@ impl Scene {
         self.material_generation
     }
 
+    // The parameter list mirrors this call's row in `aurora-abi`, which is the
+    // single source of truth for its signature; grouping the arguments would
+    // break the 1:1 correspondence the table is built on.
+    #[allow(clippy::too_many_arguments)]
     fn load_model_inner(
         &mut self,
         device: &wgpu::Device,
@@ -480,7 +525,7 @@ impl Scene {
                 .insert(Renderable {
                     asset: Arc::clone(asset),
                     player: AnimPlayer::new(),
-                    hidden_joints: 0,
+                    hidden_joints: JointMask::new(),
                 })
                 .to_i64();
         }
@@ -783,6 +828,7 @@ impl Scene {
         // hundred times larger there, and a collider built from it would swallow
         // the level.
         let bounds = model.bind_pose_bounds();
+        warn_if_pose_collapses(&model_key, &model);
         let asset = Arc::new(Asset {
             prims,
             model: Some(model),
@@ -796,9 +842,31 @@ impl Scene {
             .insert(Renderable {
                 asset,
                 player: AnimPlayer::new(),
-                hidden_joints: 0,
+                hidden_joints: JointMask::new(),
             })
             .to_i64()
+    }
+
+    /// Register a [`Model`] built in code as a drawable, returning its handle.
+    ///
+    /// Every other way into the scene starts from a FILE, which made the whole
+    /// animation contract - which clip indices are accepted, which joint indices
+    /// are refused, what a batch read answers - checkable only against licensed
+    /// pack art that most machines do not have. A rule about indices should not
+    /// need a 50 MB FBX to state.
+    ///
+    /// It goes through the same `upload_model` every file load does, so a
+    /// code-built body resolves its materials, bounds and caching identically to
+    /// a loaded one; there is no second path to drift.
+    ///
+    /// The cache key is per-call, because a `Model` handed in here is not a file
+    /// and two callers passing structurally equal models mean two models.
+    pub fn add_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: Model) -> i64 {
+        let n = self.built_models;
+        self.built_models += 1;
+        let model_key = format!("#built:{n}");
+        let key = format!("{model_key}#m{}", self.material_generation);
+        self.upload_model(device, queue, key, model_key, Arc::new(model))
     }
 
     /// Assemble one character from modular parts, deriving the rig from them.
@@ -856,7 +924,7 @@ impl Scene {
                 .insert(Renderable {
                     asset: Arc::clone(asset),
                     player: AnimPlayer::new(),
-                    hidden_joints: 0,
+                    hidden_joints: JointMask::new(),
                 })
                 .to_i64();
         }
@@ -955,7 +1023,7 @@ impl Scene {
                     model_key: None,
                 }),
                 player: AnimPlayer::new(),
-                hidden_joints: 0,
+                hidden_joints: JointMask::new(),
             })
             .to_i64()
     }
@@ -1127,17 +1195,62 @@ impl Scene {
         self.add_primitive(device, queue, &MeshData::plane(size, tiles), color)
     }
 
-    /// Project a world point to framebuffer pixel coords (origin top-left), or
-    /// `None` if it is behind the camera.
-    pub fn world_to_screen(&self, p: Vec3) -> Option<(f32, f32)> {
-        let clip = self.renderer.view_proj() * p.extend(1.0);
-        if clip.w <= 0.0001 {
-            return None;
+    /// Where a world point lands on the framebuffer (origin top-left), and
+    /// whether it lands ON it: `(x, y, on_screen)`.
+    ///
+    /// `x` and `y` are NaN - not -1.0, not 0.0 - when the point is BEHIND the
+    /// camera, because there is no projected coordinate for it and every finite
+    /// number is a legitimate one. The builtins answered -1.0, and -1.0 is
+    /// inside the continuous range of real answers: bisected on a 320x180
+    /// surface, world x = -10.32815408706665 projects to -0.9999847412109375 and
+    /// x = -10.328154087066652 projects to -1.0000038146972656, so the sentinel
+    /// is straddled by ordinary results. A caller could not tell "not visible"
+    /// from "just off the left edge", and those want opposite handling.
+    ///
+    /// `on_screen` is the FULL frustum test - in front of the camera AND within
+    /// the viewport - which is what the builtin's doc has always promised and
+    /// what the code never did: the only test was `w > 0`, so an enemy fifty
+    /// metres off the left edge was reported visible at x = -619.42.
+    ///
+    /// One projection answers all three. Asking for x and y separately used to
+    /// do the whole matrix multiply twice per point, and adding the visibility
+    /// question would have made it three times; the memo below makes the repeat
+    /// calls free instead, exactly, because the same point under the same camera
+    /// has the same answer.
+    pub fn project(&self, p: Vec3) -> (f32, f32, bool) {
+        let vp = self.renderer.view_proj();
+        if let Some((mvp, pt, size, out)) = self.screen_memo.get() {
+            if mvp == vp && pt == p && size == self.size {
+                return out;
+            }
         }
-        let ndc = clip.truncate() / clip.w;
-        let x = (ndc.x * 0.5 + 0.5) * self.size.0 as f32;
-        let y = (1.0 - (ndc.y * 0.5 + 0.5)) * self.size.1 as f32;
-        Some((x, y))
+        let clip = vp * p.extend(1.0);
+        let out = if clip.w <= 0.0001 {
+            (f32::NAN, f32::NAN, false)
+        } else {
+            let ndc = clip.truncate() / clip.w;
+            let x = (ndc.x * 0.5 + 0.5) * self.size.0 as f32;
+            let y = (1.0 - (ndc.y * 0.5 + 0.5)) * self.size.1 as f32;
+            let on = x >= 0.0 && y >= 0.0 && x <= self.size.0 as f32 && y <= self.size.1 as f32;
+            (x, y, on)
+        };
+        self.screen_memo.set(Some((vp, p, self.size, out)));
+        out
+    }
+
+    /// Project a world point to framebuffer pixel coords (origin top-left), or
+    /// `None` if it is behind the camera. Off-screen points still project: the
+    /// coordinate is real, it is simply outside the viewport, and an off-screen
+    /// indicator needs it.
+    pub fn world_to_screen(&self, p: Vec3) -> Option<(f32, f32)> {
+        let (x, y, _) = self.project(p);
+        x.is_finite().then_some((x, y))
+    }
+
+    /// Is `p` inside the camera frustum - in front of the camera AND on the
+    /// framebuffer?
+    pub fn on_screen(&self, p: Vec3) -> bool {
+        self.project(p).2
     }
 
     /// A camera-facing sprite: a quad with an unlit (emissive) color. Draw it
@@ -1250,7 +1363,15 @@ impl Scene {
         m.primitives.get(i as usize).map(|x| x.material.as_str())
     }
 
-    /// How long clip `i` runs, in seconds; 0.0 for a stale handle or bad index.
+    /// How long clip `i` runs, in seconds; **-1.0** when there is no such clip.
+    ///
+    /// A duration is never negative, so -1.0 cannot collide with an answer.
+    /// This used to return 0.0 for a stale handle, for an index the model does
+    /// not have AND for a legitimate single-frame clip, which made it useless
+    /// as the validity check it was the only candidate for: a caller computing
+    /// `speed = duration / budget` from a bad index got 0.0 and either divided
+    /// by nothing or held the body on one frame, and either way the number that
+    /// was supposed to reveal the mistake was the number that hid it.
     ///
     /// A game that knows how many ticks an attack is allowed to take, and how
     /// long the clip for it runs, can make the two agree - `speed = duration /
@@ -1262,13 +1383,10 @@ impl Scene {
     ///
     /// The number is loaded already. It was simply not askable.
     pub fn clip_duration(&self, handle: i64, i: i64) -> f32 {
-        let Some(m) = self.item(handle).and_then(|r| r.asset.model.as_ref()) else {
-            return 0.0;
-        };
-        if i < 0 {
-            return 0.0;
+        match self.clip_of(handle, i) {
+            Some(c) => self.model_of(handle).map_or(-1.0, |m| m.clips[c].duration),
+            None => -1.0,
         }
-        m.clips.get(i as usize).map(|c| c.duration).unwrap_or(0.0)
     }
 
     /// Whether the model's current one-shot animation has reached its end.
@@ -1327,9 +1445,29 @@ impl Scene {
         c.duration > 0.0 && r.player.utime >= c.duration
     }
 
-    /// How far into its current clip the model is, in seconds.
+    /// How far into its current clip the model is, in seconds; **-1.0** for a
+    /// handle that is not a model.
+    ///
+    /// A clock is never negative, so -1.0 cannot be a real reading.
     pub fn anim_time(&self, handle: i64) -> f32 {
-        self.item(handle).map(|r| r.player.time).unwrap_or(0.0)
+        self.player_of(handle).map_or(-1.0, |p| p.time)
+    }
+
+    /// The animation player behind `handle`, or `None` when the handle names
+    /// something that is not a model.
+    ///
+    /// EVERY animation reader goes through this rather than through
+    /// [`Scene::item`], and that is the whole difference between the readers
+    /// that were right and the ones that were not. `Scene::items` is ONE
+    /// `SlotMap` holding loaded models and code-built primitives together, so a
+    /// primitive's handle is live, current, and carries a default `AnimPlayer` -
+    /// clip 0, speed 1.0. A reader that stops at `item` therefore answered "clip
+    /// 0, playing at normal speed" for a cube, which is not a sentinel, it is
+    /// the most plausible animation state there is.
+    fn player_of(&self, handle: i64) -> Option<&AnimPlayer> {
+        let r = self.item(handle)?;
+        r.asset.model.as_ref()?;
+        Some(&r.player)
     }
 
     /// The rate the model's BASE clip is actually being played at - 1.0 is the
@@ -1351,10 +1489,7 @@ impl Scene {
     /// rate (a body held on one frame) and a sentinel that collides with a real
     /// answer is one a caller cannot act on.
     pub fn anim_speed(&self, handle: i64) -> f32 {
-        match self.item(handle) {
-            Some(r) => r.player.base_speed(),
-            None => -1.0,
-        }
+        self.player_of(handle).map_or(-1.0, |p| p.base_speed())
     }
 
     /// ROOT MOTION: the ground the last [`Scene::anim_update`] covered, as
@@ -1386,10 +1521,7 @@ impl Scene {
     /// and `anim_time` are already answers about the current clip; this is the
     /// one that says WHICH.
     pub fn anim_clip(&self, handle: i64) -> i64 {
-        match self.item(handle) {
-            Some(r) => r.player.clip as i64,
-            None => -1,
-        }
+        self.player_of(handle).map_or(-1, |p| p.clip as i64)
     }
 
     /// The SECOND clip of a sustained base blend, or -1 when the base is a
@@ -1399,10 +1531,7 @@ impl Scene {
     /// so nothing outside the renderer could tell a blend from a plain clip -
     /// and a two-clip locomotion blend is what a walking character IS.
     pub fn anim_blend_clip(&self, handle: i64) -> i64 {
-        match self.item(handle) {
-            Some(r) => r.player.blend_clip(),
-            None => -1,
-        }
+        self.player_of(handle).map_or(-1, |p| p.blend_clip())
     }
 
     /// How far through a sustained base blend the base layer is (0 = entirely
@@ -1415,17 +1544,14 @@ impl Scene {
     /// clip change and no clock discontinuity, invisible to every other question
     /// the renderer answers.
     pub fn anim_blend_weight(&self, handle: i64) -> f32 {
-        match self.item(handle) {
-            Some(r) => r.player.blend_weight(),
-            None => -1.0,
-        }
+        self.player_of(handle).map_or(-1.0, |p| p.blend_weight())
     }
 
     /// The same for the upper-body overlay: which clip it is playing, or -1 when
     /// no overlay is running.
     pub fn anim_clip_upper(&self, handle: i64) -> i64 {
-        match self.item(handle) {
-            Some(r) if r.player.upper => r.player.uclip as i64,
+        match self.player_of(handle) {
+            Some(p) if p.upper => p.uclip as i64,
             _ => -1,
         }
     }
@@ -1443,11 +1569,44 @@ impl Scene {
         index_or_missing(find_name(m.clips.iter().map(|c| c.name.as_str()), name))
     }
 
+    /// Report that `what` was handed a clip index this handle does not have.
+    ///
+    /// One message for the whole clip-taking family, so every refusal names the
+    /// same three things: which call, which handle, and how many clips it really
+    /// has. See [`Scene::refuse`] for why it is de-duplicated.
+    fn refuse_clip(&self, what: &str, handle: i64, clip: i64) {
+        self.refuse(format_args!(
+            "{what}: handle {handle} has no clip {clip} ({} clips)",
+            self.clip_count(handle)
+        ));
+    }
+
     /// Start (or crossfade to) an animation clip on a model handle, blending from
     /// the current pose over `fade` seconds (0 = instant).
+    ///
+    /// A clip index this model does not have is REFUSED: nothing plays, the
+    /// player keeps whatever it was doing, and the refusal is counted and
+    /// reported.
+    ///
+    /// It used to be accepted, and that is the defect this whole pass is named
+    /// for. `clip.max(0)` turned a NEGATIVE index into clip 0, so a name
+    /// `r3d_clip_index` could not find animated the character with a real but
+    /// entirely different move; and an out-of-range index reached
+    /// `Skeleton::sample(None, t)`, which is the REST POSE. Every reader then
+    /// agreed the animation was running: `anim_clip` echoed the bad index back,
+    /// so a state machine's "am I already playing this?" answered yes about a
+    /// clip that does not exist; `anim_done` never became 1, so a one-shot never
+    /// completed; and the clock ran unbounded. Measured on a one-clip model,
+    /// joint 40's y was 0.8185455203056335 at t = 0.2 and the identical value at
+    /// t = 1.7 (a pose that does not move is not an animation), with done = 0
+    /// still at t = 61.7.
     pub fn anim_play(&mut self, handle: i64, clip: i64, looping: bool, speed: f32, fade: f32) {
+        let Some(c) = self.clip_of(handle, clip) else {
+            self.refuse_clip("r3d_anim_play", handle, clip);
+            return;
+        };
         if let Some(r) = self.item_mut(handle) {
-            r.player.play(clip.max(0) as usize, looping, speed, fade);
+            r.player.play(c, looping, speed, fade);
         }
     }
 
@@ -1457,8 +1616,12 @@ impl Scene {
     /// screen without re-seeding the clock. This is the explicit "again": the
     /// second light attack of a combo that reuses one clip has to replay it.
     pub fn anim_restart(&mut self, handle: i64, clip: i64, looping: bool, speed: f32, fade: f32) {
+        let Some(c) = self.clip_of(handle, clip) else {
+            self.refuse_clip("r3d_anim_restart", handle, clip);
+            return;
+        };
         if let Some(r) = self.item_mut(handle) {
-            r.player.restart(clip.max(0) as usize, looping, speed, fade);
+            r.player.restart(c, looping, speed, fade);
         }
     }
 
@@ -1483,14 +1646,19 @@ impl Scene {
         fade: f32,
         mask_root: i64,
     ) {
+        let Some(c) = self.clip_of(handle, clip) else {
+            self.refuse_clip("r3d_anim_play_upper", handle, clip);
+            return;
+        };
+        let Some(root) = self.joint_of(handle, mask_root) else {
+            self.refuse(format_args!(
+                "r3d_anim_play_upper: handle {handle} has no joint {mask_root} ({} joints)",
+                self.joint_count(handle)
+            ));
+            return;
+        };
         if let Some(r) = self.item_mut(handle) {
-            r.player.play_upper(
-                clip.max(0) as usize,
-                looping,
-                speed,
-                fade,
-                mask_root.max(0) as usize,
-            );
+            r.player.play_upper(c, looping, speed, fade, root);
         }
     }
 
@@ -1513,24 +1681,35 @@ impl Scene {
         fade: f32,
         looping: bool,
     ) {
+        // All four corners must name a clip. A blend space with one bad corner
+        // is not three-quarters right: the corner that names nothing samples the
+        // REST POSE and is then mixed into the other three by weight, so the
+        // body is pulled toward its bind pose by an amount that varies with the
+        // stick - which reads as a rig fault, not as a bad index.
+        let (Some(ca0), Some(ca1), Some(cb0), Some(cb1)) = (
+            self.clip_of(handle, a0),
+            self.clip_of(handle, a1),
+            self.clip_of(handle, b0),
+            self.clip_of(handle, b1),
+        ) else {
+            self.refuse(format_args!(
+                "r3d_anim_blend_space: handle {handle} has no clip among [{a0}, {a1}, {b0}, {b1}] ({} clips)",
+                self.clip_count(handle)
+            ));
+            return;
+        };
         if let Some(r) = self.item_mut(handle) {
             if let Some(model) = &r.asset.model {
-                r.player.blend_space(
-                    model,
-                    a0.max(0) as usize,
-                    a1.max(0) as usize,
-                    b0.max(0) as usize,
-                    b1.max(0) as usize,
-                    dir,
-                    weight,
-                    speed,
-                    fade,
-                    looping,
-                );
+                r.player
+                    .blend_space(model, ca0, ca1, cb0, cb1, dir, weight, speed, fade, looping);
             }
         }
     }
 
+    // The parameter list mirrors this call's row in `aurora-abi`, which is the
+    // single source of truth for its signature; grouping the arguments would
+    // break the 1:1 correspondence the table is built on.
+    #[allow(clippy::too_many_arguments)]
     pub fn anim_blend(
         &mut self,
         handle: i64,
@@ -1541,20 +1720,20 @@ impl Scene {
         fade: f32,
         looping: bool,
     ) {
+        let (Some(ca), Some(cb)) = (self.clip_of(handle, clip_a), self.clip_of(handle, clip_b))
+        else {
+            self.refuse(format_args!(
+                "r3d_anim_blend: handle {handle} has no clip {clip_a} or {clip_b} ({} clips)",
+                self.clip_count(handle)
+            ));
+            return;
+        };
         // Split borrow, as `anim_update` does: swapping the pair re-times the
         // incoming clips against the outgoing ones, and a clip's duration is a
         // fact about the model.
         if let Some(r) = self.item_mut(handle) {
             if let Some(model) = &r.asset.model {
-                r.player.blend(
-                    model,
-                    clip_a.max(0) as usize,
-                    clip_b.max(0) as usize,
-                    weight,
-                    speed,
-                    fade,
-                    looping,
-                );
+                r.player.blend(model, ca, cb, weight, speed, fade, looping);
             }
         }
     }
@@ -1576,24 +1755,39 @@ impl Scene {
         fade: f32,
         mask_root: i64,
     ) {
+        let (Some(ca), Some(cb)) = (self.clip_of(handle, clip_a), self.clip_of(handle, clip_b))
+        else {
+            self.refuse(format_args!(
+                "r3d_anim_aim_upper: handle {handle} has no clip {clip_a} or {clip_b} ({} clips)",
+                self.clip_count(handle)
+            ));
+            return;
+        };
+        let Some(root) = self.joint_of(handle, mask_root) else {
+            self.refuse(format_args!(
+                "r3d_anim_aim_upper: handle {handle} has no joint {mask_root} ({} joints)",
+                self.joint_count(handle)
+            ));
+            return;
+        };
         if let Some(r) = self.item_mut(handle) {
-            r.player.aim_upper(
-                clip_a.max(0) as usize,
-                clip_b.max(0) as usize,
-                weight,
-                speed,
-                fade,
-                mask_root.max(0) as usize,
-            );
+            r.player.aim_upper(ca, cb, weight, speed, fade, root);
         }
     }
 
     /// Set a per-bone pose override (extra local XYZ-Euler rotation on `joint`), e.g. to author a
     /// slide the clips don't have. Set each frame; clear_pose() resets a model to its pure clip pose.
     pub fn pose_bone(&mut self, handle: i64, joint: i64, rx: f32, ry: f32, rz: f32) {
+        let Some(j) = self.joint_of(handle, joint) else {
+            self.refuse(format_args!(
+                "r3d_pose_bone: handle {handle} has no joint {joint} ({} joints)",
+                self.joint_count(handle)
+            ));
+            return;
+        };
         if let Some(r) = self.item_mut(handle) {
             let q = glam::Quat::from_euler(glam::EulerRot::XYZ, rx, ry, rz);
-            r.player.set_pose(joint.max(0) as usize, q);
+            r.player.set_pose(j, q);
         }
     }
 
@@ -1727,19 +1921,43 @@ impl Scene {
     /// Hide one skin joint's geometry on a model (its skinning matrix is zeroed, collapsing that
     /// geometry to the model origin). Accumulates; clear with [`show_joints`]. Used by first-person
     /// arms to drop the torso/head/legs so only the arms render.
+    /// Any joint the rig HAS can be hidden. The mask used to be 64 bits wide
+    /// with no `else` on the range test, so on a 65-bone rig - which is what
+    /// Mixamo exports with fingers - the last joint could not be hidden and
+    /// nothing said so. A joint the rig does NOT have is refused, because
+    /// "hidden" is a claim about a bone and there is no bone.
     pub fn hide_joint(&mut self, handle: i64, joint: i64) {
+        let Some(j) = self.joint_of(handle, joint) else {
+            self.refuse(format_args!(
+                "r3d_hide_joint: handle {handle} has no joint {joint} ({} joints)",
+                self.joint_count(handle)
+            ));
+            return;
+        };
         if let Some(r) = self.item_mut(handle) {
-            if (0..64).contains(&joint) {
-                r.hidden_joints |= 1u64 << joint;
-            }
+            r.hidden_joints.insert(j);
         }
     }
 
     /// Show all joints again (clear the hidden mask).
     pub fn show_joints(&mut self, handle: i64) {
         if let Some(r) = self.item_mut(handle) {
-            r.hidden_joints = 0;
+            r.hidden_joints.clear();
         }
+    }
+
+    /// How many joints this handle's skeleton has; 0 for a handle that is not a
+    /// skinned model.
+    ///
+    /// The counterpart of [`Scene::clip_count`], and the bound every joint index
+    /// is checked against. It was the one fact about a rig a program could not
+    /// ask for, so every caller either hardcoded a number from a dump or probed
+    /// `joint_name` until it returned nothing.
+    pub fn joint_count(&self, handle: i64) -> i64 {
+        self.item(handle)
+            .and_then(|r| r.asset.model.as_ref())
+            .and_then(|m| m.skeleton.as_ref())
+            .map_or(0, |s| s.joints.len() as i64)
     }
 
     /// What every `draw*` variant needs from a handle: the shared skinning
@@ -1759,7 +1977,7 @@ impl Scene {
             r.asset
                 .model
                 .as_ref()
-                .map(|m| r.player.matrices(m, r.hidden_joints))
+                .map(|m| r.player.matrices(m, &r.hidden_joints))
                 .filter(|v| !v.is_empty())
                 .map(Arc::new)
         } else {
@@ -1790,7 +2008,7 @@ impl Scene {
             r.asset
                 .model
                 .as_ref()
-                .map(|m| r.player.matrices(m, 0))
+                .map(|m| r.player.matrices(m, &JointMask::new()))
                 .filter(|v| !v.is_empty())
                 .map(Arc::new)
         });
@@ -1862,27 +2080,41 @@ impl Scene {
         host_xform: Mat4,
         local: Mat4,
     ) {
-        let g = self
-            .item(host)
-            .and_then(|r| {
-                r.asset
-                    .model
-                    .as_ref()
-                    .and_then(|m| r.player.joint_global(m, joint.max(0) as usize))
-            })
-            .unwrap_or(Mat4::IDENTITY);
+        // Two different things used to share the identity fallback, and only one
+        // of them is a fallback. A host with NO SKELETON has no joint to name, so
+        // hanging the prop off the host transform is the documented answer. A host
+        // that HAS a skeleton and was handed an index that skeleton does not
+        // contain is a bad index, and drawing the weapon at the body's origin is
+        // exactly the plausible-looking wrong answer this pass exists to remove -
+        // it reads as a weapon that misses, not as a broken build.
+        let has_rig = self.model_of(host).is_some_and(|m| m.skeleton.is_some());
+        let g = if has_rig {
+            let Some(g) = self.joint_global_mat(host, joint) else {
+                self.refuse(format_args!(
+                    "r3d_draw_on_joint: host {host} has no joint {joint} ({} joints)",
+                    self.joint_count(host)
+                ));
+                return;
+            };
+            g
+        } else {
+            Mat4::IDENTITY
+        };
         self.draw(weapon, host_xform * without_scale(g) * local);
     }
 
     /// The full model-space global transform of `joint` in the host's CURRENT
     /// pose (what `draw_on_joint` composes with). Tooling uses it to draw
     /// attachment gnomons and to solve socket transforms.
+    /// `None` for a joint this host does not have - including a NEGATIVE index,
+    /// which used to be clamped to joint 0 and answered about the root.
     pub fn joint_global_mat(&self, host: i64, joint: i64) -> Option<Mat4> {
+        let j = self.joint_of(host, joint)?;
         let r = self.item(host)?;
         r.asset
             .model
             .as_ref()
-            .and_then(|m| r.player.joint_global(m, joint.max(0) as usize))
+            .and_then(|m| r.player.joint_global(m, j))
     }
 
     /// Index of the joint called `name`, or -1 when this model has no such joint.
@@ -1924,6 +2156,10 @@ impl Scene {
     ///
     /// The placement is a parameter rather than remembered state: a joint's
     /// world position is only meaningful against one.
+    // The parameter list mirrors this call's row in `aurora-abi`, which is the
+    // single source of truth for its signature; grouping the arguments would
+    // break the 1:1 correspondence the table is built on.
+    #[allow(clippy::too_many_arguments)]
     pub fn joint_world(
         &self,
         host: i64,
@@ -1935,12 +2171,7 @@ impl Scene {
         scale: f32,
     ) -> Option<[f32; 3]> {
         let local = self.joint_pos(host, joint)?;
-        let host_xform = Mat4::from_scale_rotation_translation(
-            glam::Vec3::splat(scale),
-            glam::Quat::from_rotation_y(yaw),
-            glam::Vec3::new(x, y, z),
-        );
-        let p = host_xform * glam::Vec4::new(local[0], local[1], local[2], 1.0);
+        let p = placement(x, y, z, yaw, scale) * glam::Vec4::new(local[0], local[1], local[2], 1.0);
         Some([p.x, p.y, p.z])
     }
 
@@ -1953,25 +2184,111 @@ impl Scene {
     ///
     /// `axis` picks the column (0 = X, 1 = Y, 2 = Z), normalised, so a caller
     /// can rotate the prop's own axis by the socket and get a world direction.
+    /// An axis outside 0..=2 is `None`, not the nearest column: it used to be
+    /// `axis.clamp(0, 2)`, so asking for axis 3 answered about Z and asking for
+    /// axis -1 answered about X - with the same shape of number either way.
     pub fn joint_basis(&self, host: i64, joint: i64, axis: i64, yaw: f32) -> Option<[f32; 3]> {
+        let g = self.joint_global_mat(host, joint)?;
+        column(&basis_of(&g, yaw), axis)
+    }
+
+    /// The WORLD position of every joint of `host`'s current pose, for a host
+    /// drawn at that placement: `out[3*j .. 3*j+3]` is joint `j`.
+    ///
+    /// The batch form of [`Scene::joint_world`], and the reason it exists is
+    /// cost, not convenience. A joint's global transform is the product of every
+    /// ancestor's local, and those locals come from sampling the whole clip - so
+    /// there is no such thing as posing one joint. Asking per joint per axis
+    /// therefore re-poses the entire skeleton once per NUMBER: a 65-bone rig read
+    /// completely used to cost 195 full poses to produce 195 floats. This costs
+    /// one.
+    ///
+    /// There is no `axis` parameter, which is the point: with the whole answer
+    /// returned at once there is no component to select and so no component
+    /// index to clamp wrongly.
+    ///
+    /// `Err(needed)` when `out` cannot hold the whole rig. Never a partial fill:
+    /// a caller handed a short buffer would otherwise get a prefix of the
+    /// skeleton and no way to tell it from a rig that small.
+    #[allow(clippy::too_many_arguments)]
+    pub fn joint_worlds(
+        &self,
+        host: i64,
+        x: f32,
+        y: f32,
+        z: f32,
+        yaw: f32,
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<usize, usize> {
+        let globals = self.pose_globals(host).ok_or(0usize)?;
+        write_worlds(&globals, placement(x, y, z, yaw, scale), out)
+    }
+
+    /// The same for a CLIP sampled at a TIME, rather than for the pose on
+    /// screen. The batch form of [`Scene::clip_joint_world`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn clip_joint_worlds(
+        &self,
+        host: i64,
+        clip: i64,
+        time: f32,
+        x: f32,
+        y: f32,
+        z: f32,
+        yaw: f32,
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<usize, usize> {
+        let globals = self.clip_globals(host, clip, time).ok_or(0usize)?;
+        write_worlds(&globals, placement(x, y, z, yaw, scale), out)
+    }
+
+    /// The world rotation BASIS of every joint of `host`'s current pose:
+    /// `out[9*j .. 9*j+9]` is joint `j`'s three normalised columns, X then Y
+    /// then Z.
+    ///
+    /// The twin of [`Scene::joint_worlds`], and it ships in the same change on
+    /// purpose. Batching positions and leaving directions per-component would
+    /// still re-pose the whole skeleton once per number for every caller that
+    /// needs to know which way a socket points - which is every caller that
+    /// places a weapon - and a half-done unification reads as done to whoever
+    /// comes next.
+    ///
+    /// A degenerate column (a joint scaled to nothing) is written as three NaNs,
+    /// so "there is no direction here" cannot be mistaken for a direction.
+    pub fn joint_bases(&self, host: i64, yaw: f32, out: &mut [f32]) -> Result<usize, usize> {
+        let globals = self.pose_globals(host).ok_or(0usize)?;
+        write_bases(&globals, yaw, out)
+    }
+
+    /// The same for a CLIP sampled at a TIME. The batch form of
+    /// [`Scene::clip_joint_basis`].
+    pub fn clip_joint_bases(
+        &self,
+        host: i64,
+        clip: i64,
+        time: f32,
+        yaw: f32,
+        out: &mut [f32],
+    ) -> Result<usize, usize> {
+        let globals = self.clip_globals(host, clip, time).ok_or(0usize)?;
+        write_bases(&globals, yaw, out)
+    }
+
+    /// Model-space global transform of every joint in `host`'s CURRENT pose.
+    /// `None` when the handle is not a skinned model.
+    fn pose_globals(&self, host: i64) -> Option<Vec<Mat4>> {
         let r = self.item(host)?;
-        let g = r
-            .asset
-            .model
-            .as_ref()
-            .and_then(|m| r.player.joint_global(m, joint.max(0) as usize))?;
-        let m = Mat4::from_rotation_y(yaw) * g;
-        let c = match axis.clamp(0, 2) {
-            0 => m.x_axis,
-            1 => m.y_axis,
-            _ => m.z_axis,
-        };
-        let v = glam::Vec3::new(c.x, c.y, c.z);
-        if v.length() < 1e-9 {
-            return None;
-        }
-        let u = v.normalize();
-        Some([u.x, u.y, u.z])
+        r.player.joint_globals(r.asset.model.as_ref()?)
+    }
+
+    /// The same for a CLIP at a TIME. `None` when the handle is not a skinned
+    /// model OR when `clip` names no clip on it - the one place that check has
+    /// to happen for the whole asset-side family.
+    fn clip_globals(&self, host: i64, clip: i64, time: f32) -> Option<Vec<Mat4>> {
+        let c = self.clip_of(host, clip)?;
+        crate::anim::clip_joint_globals(self.model_of(host)?, c, time)
     }
 
     /// Where a joint IS when a CLIP is sampled at a TIME, in world space.
@@ -1998,12 +2315,7 @@ impl Scene {
         scale: f32,
     ) -> Option<[f32; 3]> {
         let local = self.clip_joint_pos(host, clip, time, joint)?;
-        let host_xform = Mat4::from_scale_rotation_translation(
-            glam::Vec3::splat(scale),
-            glam::Quat::from_rotation_y(yaw),
-            glam::Vec3::new(x, y, z),
-        );
-        let p = host_xform * glam::Vec4::new(local[0], local[1], local[2], 1.0);
+        let p = placement(x, y, z, yaw, scale) * glam::Vec4::new(local[0], local[1], local[2], 1.0);
         Some([p.x, p.y, p.z])
     }
 
@@ -2022,41 +2334,31 @@ impl Scene {
         axis: i64,
         yaw: f32,
     ) -> Option<[f32; 3]> {
-        let r = self.item(host)?;
-        let g = r.asset.model.as_ref().and_then(|m| {
-            crate::anim::clip_joint_global(m, clip.max(0) as usize, time, joint.max(0) as usize)
-        })?;
-        let m = Mat4::from_rotation_y(yaw) * g;
-        let c = match axis.clamp(0, 2) {
-            0 => m.x_axis,
-            1 => m.y_axis,
-            _ => m.z_axis,
-        };
-        let v = glam::Vec3::new(c.x, c.y, c.z);
-        if v.length() < 1e-9 {
-            return None;
-        }
-        let u = v.normalize();
-        Some([u.x, u.y, u.z])
+        let g = self.clip_joint_global_mat(host, clip, time, joint)?;
+        column(&basis_of(&g, yaw), axis)
+    }
+
+    /// The model-space global transform of `joint` sampled from `clip` at
+    /// `time`. `None` for a clip or joint this host does not have.
+    pub fn clip_joint_global_mat(
+        &self,
+        host: i64,
+        clip: i64,
+        time: f32,
+        joint: i64,
+    ) -> Option<Mat4> {
+        let j = self.joint_of(host, joint)?;
+        let c = self.clip_of(host, clip)?;
+        crate::anim::clip_joint_global(self.model_of(host)?, c, time, j)
     }
 
     pub fn clip_joint_pos(&self, host: i64, clip: i64, time: f32, joint: i64) -> Option<[f32; 3]> {
-        let r = self.item(host)?;
-        let g = r.asset.model.as_ref().and_then(|m| {
-            crate::anim::clip_joint_global(m, clip.max(0) as usize, time, joint.max(0) as usize)
-        })?;
-        let t = g.w_axis;
+        let t = self.clip_joint_global_mat(host, clip, time, joint)?.w_axis;
         Some([t.x, t.y, t.z])
     }
 
     pub fn joint_pos(&self, host: i64, joint: i64) -> Option<[f32; 3]> {
-        let r = self.item(host)?;
-        let g = r
-            .asset
-            .model
-            .as_ref()
-            .and_then(|m| r.player.joint_global(m, joint.max(0) as usize))?;
-        let t = g.w_axis;
+        let t = self.joint_global_mat(host, joint)?.w_axis;
         Some([t.x, t.y, t.z])
     }
 
@@ -2126,6 +2428,120 @@ impl Scene {
             .render(device, queue, encoder, view, self.clear);
     }
 
+    /// The post-process this scene is presented through. Set it, then present or
+    /// capture; both paths apply it.
+    pub fn postfx_mut(&mut self) -> &mut crate::postfx::PostFxParams {
+        &mut self.postfx
+    }
+
+    /// What the post-process is currently set to.
+    pub fn postfx(&self) -> &crate::postfx::PostFxParams {
+        &self.postfx
+    }
+
+    /// Render this scene into `dst` WITH its post-process applied.
+    ///
+    /// THE presentation path, and the only one. The live window and an offscreen
+    /// capture both go through it, which is the entire point: `r3d_capture` used
+    /// to render the scene straight into its readback target and composite
+    /// nothing at all, while the window composited a blur, speed lines and the
+    /// damage/overclock feedback on top of the identical scene. Two paths that
+    /// must agree to be correct are one path that has not been written yet.
+    ///
+    /// The HUD is composited by the CALLER, afterwards, because the HUD is not
+    /// part of the scene - the window uploads a framebuffer the game owns and a
+    /// capture is handed one as bytes.
+    // Eight parameters, and grouping them would hide the thing that matters:
+    // `dst` and `dst_format` must describe the SAME texture, and `w`/`h` must be
+    // the size it really is. They are listed so a caller sees all four together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_composited(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dst: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+    ) {
+        let i = self.postfx_index(device, dst_format, w, h);
+        // Split borrow: the post-process table and the renderer are different
+        // fields, so the scene target can be borrowed from one while the other
+        // draws into it.
+        let fx = &mut self.postfx_gpu[i];
+        let target = fx.target(device, w, h);
+        self.renderer
+            .render(device, queue, encoder, target, self.clear);
+        self.postfx_gpu[i].apply(queue, encoder, dst, &self.postfx);
+    }
+
+    /// Render one frame of this scene offscreen at `w` x `h` and read it back as
+    /// tightly-packed RGBA8 - the SAME frame the window would present, with the
+    /// post-process composited and the HUD (if any) on top.
+    ///
+    /// The scene's size and camera aspect are RESTORED afterwards. They used to
+    /// not be: `r3d_capture_size` called `scene.resize` and left it there, so
+    /// taking a screenshot permanently changed every projection the program made
+    /// afterwards while `surface_w`/`surface_h` went on reporting the window
+    /// size. Measured on a 320x180 window: the world origin at z=-10 projected
+    /// to (160.0, 90.0), and after one 1280x720 capture the identical point
+    /// projected to (640.0, 360.0). An instrument that changes what it measures
+    /// is not an instrument.
+    ///
+    /// A capture is therefore invisible to the program being captured, which is
+    /// the property every check downstream of it depends on.
+    pub fn capture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        hud: Option<&crate::hud::HudOverlay>,
+    ) -> Vec<u8> {
+        let (w, h) = (w.max(1), h.max(1));
+        let saved = self.size;
+        self.resize(device, w, h);
+        let tex = crate::offscreen_target(device, w, h);
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.render_composited(device, queue, &mut enc, &view, crate::CAPTURE_FORMAT, w, h);
+        if let Some(hud) = hud {
+            hud.composite(&mut enc, &view);
+        }
+        queue.submit(Some(enc.finish()));
+        let px = crate::readback_rgba8(device, queue, &tex, w, h);
+        self.resize(device, saved.0, saved.1);
+        px
+    }
+
+    /// The [`PostFx`](crate::postfx::PostFx) built for `format`, creating it on
+    /// first use.
+    ///
+    /// A render pipeline is tied to its target's colour format, so a scene
+    /// presented to a BGRA surface and the same scene captured into an RGBA
+    /// readback buffer need one set of pipelines each. They are kept in a table
+    /// rather than one slot so that a program which both presents and captures
+    /// does not rebuild five pipelines every frame; there are at most two in
+    /// practice, so a linear scan is the whole lookup.
+    fn postfx_index(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+    ) -> usize {
+        match self.postfx_gpu.iter().position(|f| f.format() == format) {
+            Some(i) => i,
+            None => {
+                self.postfx_gpu
+                    .push(crate::postfx::PostFx::new(device, format, w, h));
+                self.postfx_gpu.len() - 1
+            }
+        }
+    }
+
     /// The item `handle` names, or `None` when it was never issued or has been
     /// freed. Every handle-taking method goes through here or its `_mut`
     /// counterpart, so a stale handle is refused in exactly one place.
@@ -2135,6 +2551,231 @@ impl Scene {
     fn item_mut(&mut self, handle: i64) -> Option<&mut Renderable> {
         self.items.get_mut(ItemId::from_i64(handle)?)
     }
+
+    /// The model behind `handle`, or `None` when the handle is stale OR names
+    /// something that is not a model.
+    ///
+    /// Both cases matter and neither is the other: a code-built primitive is a
+    /// LIVE, CURRENT handle in the very same [`SlotMap`] as a loaded model, so a
+    /// generation tag structurally cannot separate them. Every reader that stops
+    /// at [`Scene::item`] is therefore answering about a box as if it were a
+    /// character - which is how `anim_clip` came to report clip 0 and
+    /// `anim_speed` 1.0 for a cube.
+    fn model_of(&self, handle: i64) -> Option<&Model> {
+        self.item(handle)?.asset.model.as_deref()
+    }
+
+    /// THE clip-index check: the clip `clip` names on `handle`'s model, or
+    /// `None` when it names nothing.
+    ///
+    /// One function, because a clip index arrives on two paths - the live
+    /// animation calls and the asset-side `clip_joint_*` readers - and two
+    /// validators would be two rules that have to agree to be correct. It
+    /// rejects a NEGATIVE index as well as an out-of-range one: `r3d_clip_index`
+    /// answers -1 for a name a model does not have, and the old `clip.max(0)`
+    /// turned that -1 into clip 0, so a typo'd clip NAME played a real,
+    /// plausible, entirely different animation and every reader agreed it was
+    /// the one asked for.
+    ///
+    /// Checked against THAT MODEL'S OWN clip list, not against a constant: the
+    /// point of the check is that a clip index is only meaningful relative to
+    /// the model it indexes.
+    pub fn clip_of(&self, handle: i64, clip: i64) -> Option<usize> {
+        let m = self.model_of(handle)?;
+        let i = usize::try_from(clip).ok()?;
+        (i < m.clips.len()).then_some(i)
+    }
+
+    /// The same for a JOINT index, against that model's own skeleton. `None`
+    /// for a negative index, an index past the end, a model with no skeleton,
+    /// a handle that is not a model, and a stale handle.
+    pub fn joint_of(&self, handle: i64, joint: i64) -> Option<usize> {
+        let skel = self.model_of(handle)?.skeleton.as_ref()?;
+        let i = usize::try_from(joint).ok()?;
+        (i < skel.joints.len()).then_some(i)
+    }
+
+    /// Report a call that was REFUSED because an index or a handle named
+    /// nothing, and count it.
+    ///
+    /// A refusal has to be visible or it is just a quieter version of the silent
+    /// wrong answer it replaces. But these are called from frame loops, so a
+    /// bare `eprintln!` would print sixty times a second and drown the log it is
+    /// meant to stand out in. Each DISTINCT message is printed once; the count
+    /// keeps rising, so a test can see that a refusal happened without parsing
+    /// stderr, and a caller can see it happened many times.
+    ///
+    /// The set is capped: it is keyed on a message that contains a handle, and a
+    /// program that leaks handles would otherwise turn the diagnostic into an
+    /// unbounded leak of its own.
+    fn refuse(&self, what: std::fmt::Arguments<'_>) {
+        use std::hash::{Hash, Hasher};
+        self.refusals.set(self.refusals.get() + 1);
+        let msg = what.to_string();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        msg.hash(&mut h);
+        let key = h.finish();
+        let mut seen = self.complained.borrow_mut();
+        if seen.len() < 4096 && seen.insert(key) {
+            eprintln!("aurora: {msg}");
+        }
+    }
+
+    /// How many calls this scene has REFUSED because an index or a handle named
+    /// nothing.
+    ///
+    /// Monotonic, never reset. The in-band half of [`Scene::refuse`]: a check
+    /// can assert that a bad index was rejected rather than absorbed, without
+    /// depending on stderr.
+    pub fn refusals(&self) -> u64 {
+        self.refusals.get()
+    }
+}
+
+/// Complain when a model's skeleton poses to a POINT.
+///
+/// A clip-only FBX has no rest pose and its translation channels are all zero,
+/// so `r3d_load_model` + `r3d_anim_play` collapses the entire upper body onto
+/// the hip - and then every joint builtin answers plausible finite coordinates
+/// about it. Measured on one: joints 4 through 41 (Spine_03, Neck, Head, both
+/// clavicles, shoulders, elbows and hands, all twenty fingers, both prop
+/// sockets) every one read exactly
+/// `(-0.1420970857143402, 0.7104693055152893, -0.11180800199508667)`, while
+/// `r3d_joint_dump` showed the parent hierarchy intact. Nothing said anything:
+/// the handle is indistinguishable from a real character's, and the one number
+/// that could have told a caller - `r3d_model_extent` - answered 0.0, which was
+/// also its bad-handle answer.
+///
+/// `load_character` exists precisely to prevent this (its `translate`
+/// allow-list), and `load_model` accepted the same file in silence. So the file
+/// is still loaded - refusing would break every legitimate load of a rig that
+/// happens to be small - but the load says so, once, with the numbers.
+///
+/// The pose checked is the one `anim_play(h, 0)` would produce, not the rest
+/// pose, because the rest pose is often FINE on exactly these files and the
+/// collapse only appears once a clip is playing.
+fn warn_if_pose_collapses(what: &str, model: &Model) {
+    let Some(skel) = model.skeleton.as_ref() else {
+        return;
+    };
+    // Two joints cannot say anything: a rig with a root and one child that sit
+    // on top of each other is unusual but not broken.
+    if skel.joints.len() < 3 {
+        return;
+    }
+    let globals = match crate::anim::clip_joint_globals(model, 0, 0.0) {
+        Some(g) => g,
+        None => return,
+    };
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for g in &globals {
+        let t = g.w_axis;
+        for (k, v) in [t.x, t.y, t.z].into_iter().enumerate() {
+            lo[k] = lo[k].min(v);
+            hi[k] = hi[k].max(v);
+        }
+    }
+    let span = (0..3).fold(0.0f32, |m, k| m.max(hi[k] - lo[k]));
+    // A millimetre. Every real rig spans centimetres at the very least, and a
+    // collapsed one spans single-digit MICRONS - the measured case was 0.002 m
+    // across the whole body, and that included the two joints that survived.
+    const COLLAPSED: f32 = 1e-3;
+    if span < COLLAPSED {
+        eprintln!(
+            "aurora: {what}: this skeleton POSES TO A POINT - all {} joints land within \\
+             {span} m of each other. A clip-only export carries no rest pose and zeroed \\
+             translation channels, so playing it collapses the body onto its hip. Load the \\
+             CHARACTER file with r3d_load_character and gather this file as a clip with \\
+             r3d_clip_add, which is what its translate allow-list is for.",
+            skel.joints.len()
+        );
+    }
+}
+
+/// One remembered projection: the view-projection and framebuffer size it was
+/// taken under, the world point, and the `(x, y, on_screen)` it produced.
+///
+/// Keyed on every input the answer depends on, so it cannot go stale - there is
+/// no second fact (a "camera has moved" flag) that something has to remember to
+/// keep in step with the first.
+type ScreenMemo = (Mat4, Vec3, (u32, u32), (f32, f32, bool));
+
+/// The transform a host drawn at `x, y, z`, turned by `yaw` and scaled by
+/// `scale` composes its model-space geometry with.
+///
+/// One function because [`Scene::joint_world`], [`Scene::clip_joint_world`] and
+/// both batch forms all need the SAME placement, and four copies of a
+/// scale-rotate-translate is four chances to get the order wrong in a way that
+/// only shows up on a host that is both turned and offset.
+fn placement(x: f32, y: f32, z: f32, yaw: f32, scale: f32) -> Mat4 {
+    Mat4::from_scale_rotation_translation(
+        glam::Vec3::splat(scale),
+        glam::Quat::from_rotation_y(yaw),
+        glam::Vec3::new(x, y, z),
+    )
+}
+
+/// A joint's world rotation basis as three NORMALISED columns - X, then Y, then
+/// Z - for a host turned by `yaw`.
+///
+/// A degenerate column (a bone scaled to nothing) is three NaNs. There is no
+/// direction there, and every finite triple is a legitimate direction, so the
+/// only honest answer is one that is not a direction at all. The single-column
+/// readers turn that back into `None`.
+fn basis_of(g: &Mat4, yaw: f32) -> [f32; 9] {
+    let m = Mat4::from_rotation_y(yaw) * *g;
+    let mut out = [0.0f32; 9];
+    for (k, c) in [m.x_axis, m.y_axis, m.z_axis].into_iter().enumerate() {
+        let v = glam::Vec3::new(c.x, c.y, c.z);
+        let u = if v.length() < 1e-9 {
+            glam::Vec3::splat(f32::NAN)
+        } else {
+            v.normalize()
+        };
+        out[k * 3..k * 3 + 3].copy_from_slice(&[u.x, u.y, u.z]);
+    }
+    out
+}
+
+/// Column `axis` of a [`basis_of`] triple, or `None` for an axis outside 0..=2
+/// or a degenerate column.
+fn column(b: &[f32; 9], axis: i64) -> Option<[f32; 3]> {
+    let a = usize::try_from(axis).ok().filter(|a| *a < 3)?;
+    let c = [b[a * 3], b[a * 3 + 1], b[a * 3 + 2]];
+    c.iter().all(|v| v.is_finite()).then_some(c)
+}
+
+/// Write one world POSITION per joint into `out`, three floats each.
+///
+/// `Err(needed)` and nothing written when `out` is too small. The refusal is
+/// total on purpose: a partial fill hands back a prefix of the skeleton that is
+/// indistinguishable from a shorter rig, and silent truncation is the exact
+/// shape of defect this pass exists to remove.
+fn write_worlds(globals: &[Mat4], host_xform: Mat4, out: &mut [f32]) -> Result<usize, usize> {
+    let need = globals.len() * 3;
+    if out.len() < need {
+        return Err(need);
+    }
+    for (j, g) in globals.iter().enumerate() {
+        let t = g.w_axis;
+        let p = host_xform * glam::Vec4::new(t.x, t.y, t.z, 1.0);
+        out[j * 3..j * 3 + 3].copy_from_slice(&[p.x, p.y, p.z]);
+    }
+    Ok(need)
+}
+
+/// Write one world BASIS per joint into `out`, nine floats each. Same refusal
+/// rule as [`write_worlds`].
+fn write_bases(globals: &[Mat4], yaw: f32, out: &mut [f32]) -> Result<usize, usize> {
+    let need = globals.len() * 9;
+    if out.len() < need {
+        return Err(need);
+    }
+    for (j, g) in globals.iter().enumerate() {
+        out[j * 9..j * 9 + 9].copy_from_slice(&basis_of(g, yaw));
+    }
+    Ok(need)
 }
 
 /// `m` with its scale divided out: same translation, same orientation, unit

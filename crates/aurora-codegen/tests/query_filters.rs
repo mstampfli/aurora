@@ -113,3 +113,106 @@ fn attach_and_detach_move_an_entity_between_the_two() {
     ));
     assert_eq!(n, 102, "expected 1 flier then 2 walkers, got {n}");
 }
+
+// --- the `where` filter ----------------------------------------------------
+//
+// `QueryExpr::filter` is in the grammar (docs/01 §365), parsed, name-resolved,
+// and honoured by the interpreter - and codegen never read it. Every compiled
+// program iterated the UNFILTERED match set, so a `where` clause was a comment.
+// The same class and the same function as `!T` above, found the same way.
+
+const POS: &str = "component Pos { x: i64 }\n";
+
+/// The filter runs per entity, over that entity's own bindings.
+#[test]
+fn a_where_clause_selects_entities() {
+    let n = run(&format!(
+        "{POS}
+         fn run() -> i64 {{
+             spawn(Pos {{ x: 1 }})
+             spawn(Pos {{ x: 2 }})
+             spawn(Pos {{ x: 3 }})
+             let mut n = 0
+             for p in query<&Pos> where p.x > 2 {{ n = n + 1 }}
+             n
+         }}"
+    ));
+    // One entity has x > 2. Before the fix this was 3: the clause was ignored.
+    assert_eq!(n, 1);
+}
+
+/// A filter that is false for EVERY entity runs the body no times - the case a
+/// "select everything" bug passes and a "select nothing" bug fails.
+#[test]
+fn a_where_clause_that_matches_nothing_runs_the_body_no_times() {
+    let n = run(&format!(
+        "{POS}
+         fn run() -> i64 {{
+             spawn(Pos {{ x: 1 }})
+             spawn(Pos {{ x: 2 }})
+             let mut n = 0
+             for p in query<&Pos> where p.x > 100 {{ n = n + 1 }}
+             n
+         }}"
+    ));
+    assert_eq!(n, 0);
+}
+
+/// And no filter still visits everything, so the guard cannot have been wired in
+/// as "skip unless proven otherwise".
+#[test]
+fn a_query_without_a_where_clause_still_visits_every_match() {
+    let n = run(&format!(
+        "{POS}
+         fn run() -> i64 {{
+             spawn(Pos {{ x: 1 }})
+             spawn(Pos {{ x: 2 }})
+             spawn(Pos {{ x: 3 }})
+             let mut n = 0
+             for p in query<&Pos> {{ n = n + 1 }}
+             n
+         }}"
+    ));
+    assert_eq!(n, 3);
+}
+
+/// A skipped entity must not be MUTATED either - the filter guards the whole
+/// body, not just a counter in it.
+#[test]
+fn a_where_clause_guards_a_mutating_body() {
+    let n = run(&format!(
+        "{POS}
+         fn run() -> i64 {{
+             spawn(Pos {{ x: 1 }})
+             spawn(Pos {{ x: 50 }})
+             for p in query<&mut Pos> where p.x > 10 {{ p.x = p.x + 1000 }}
+             let mut total = 0
+             for p in query<&Pos> {{ total = total + p.x }}
+             total
+         }}"
+    ));
+    // 1 untouched, 50 bumped: 1 + 1050.
+    assert_eq!(n, 1051);
+}
+
+/// The filter is a full expression, and `continue`/`break` in the BODY still
+/// reach this loop with a filter in front of them - the guard is emitted after
+/// the loop frame is pushed, so it shares the same `step` block.
+#[test]
+fn a_where_clause_composes_with_break_in_the_body() {
+    let n = run(&format!(
+        "{POS}
+         fn run() -> i64 {{
+             spawn(Pos {{ x: 1 }})
+             spawn(Pos {{ x: 20 }})
+             spawn(Pos {{ x: 30 }})
+             let mut n = 0
+             for p in query<&Pos> where p.x > 10 {{
+                 n = n + 1
+                 if n == 1 {{ break }}
+             }}
+             n
+         }}"
+    ));
+    assert_eq!(n, 1);
+}

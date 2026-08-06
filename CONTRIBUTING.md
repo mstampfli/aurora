@@ -76,6 +76,34 @@ AURORA_HEADLESS=1 AURORA_MAX_FRAMES=60 ./target/release/aurorac run examples/sho
 It does NOT skip the GPU: an offscreen device is still created, so two heavy programs at once still
 compete for VRAM.
 
+### Running the sanitiser
+
+```sh
+tools/asan.sh                 # aurora-runtime + aurora-codegen under ASan and LSan
+tools/asan.sh -k region       # only the test binaries whose name contains "region"
+```
+
+Nightly only (`-Zsanitizer` is not on stable) and **it builds into its own
+`CARGO_TARGET_DIR`, never `target/`**. That is not tidiness: `-Zsanitizer=address`
+is a `RUSTFLAG`, so building with it in the shared directory changes the
+fingerprint of every crate in the graph and the next ordinary `cargo test` -
+yours and everybody else's in the same checkout - rebuilds the world. The
+default is `qa_tmp/asan-target`; `AURORA_ASAN_TARGET_DIR` moves it.
+
+The script exits non-zero if any binary exits non-zero or prints any ASan/LSan
+report, so it is a gate rather than a thing to read.
+
+**A clean run means something only because of `crates/aurora-runtime/src/asan.rs`.**
+A sanitiser cannot see inside a bump allocator: the region arena, the value
+stack and the ECS component columns are each one large `Vec<u8>`, so to ASan an
+overrun from one slot into the next, or a read of space `region_release` gave
+back, is an access inside a live object. 245 tests once produced zero reports
+while the region arena was measurably filling a live value with `0xDE`. The
+three allocators therefore poison and unpoison their own ranges through that one
+module, and it compiles to nothing without the flag. If you add a fourth
+allocator, it does the same, or `tools/asan.sh` will say "clean" about it
+forever.
+
 ## Adding to the language
 
 | Adding | Touch |

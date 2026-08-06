@@ -20,3 +20,16 @@ cranelift-native = "0.131.2"
 [dev-dependencies]
 aurora-parser.workspace = true
 aurora-std.workspace = true
+# The static checks, so `examples_lower` can gate `aurorac check examples/*.aur`
+# and not only "does it lower". An example that does not TYPE-CHECK is the one a
+# reader copies; an example that does not lower is the one a runner notices.
+aurora-check.workspace = true
+aurora-typeck.workspace = true
+# The OTHER backend, for the differential suite in tests/backend_agreement.rs.
+# A dev-dependency on purpose: the compiler does not need the interpreter to
+# compile, it needs it to be checked against. See that file for what the test
+# named "matches_interpreter" used to be.
+aurora-interp.workspace = true
+# So a test can assert what a runtime `fatal()` abort SAYS, from the compiled
+# path: an image or blob fault exits 101 and takes the test binary with it.
+aurora-fault.workspace = true

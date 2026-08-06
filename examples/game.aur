@@ -2,9 +2,9 @@
 // Combines components, systems (with scheduler ordering), queries with `&mut`
 // write-back, and the builtin graphics — all checked and executed by Aurora.
 
-component Position { x: i32, y: i32 }
-component Velocity { x: i32, y: i32 }
-component Sprite   { r: i32, g: i32, b: i32 }
+component Position { x: i64, y: i64 }
+component Velocity { x: i64, y: i64 }
+component Sprite   { r: i64, g: i64, b: i64 }
 
 // Advance every moving entity.
 system integrate() stage(Update) {
@@ -14,11 +14,12 @@ system integrate() stage(Update) {
     }
 }
 
-// Draw each entity. It reads Position while `integrate` writes it, so it must be
-// ordered after — the ECS data-race check (E0202) requires this.
-system render() stage(Update) after(integrate) {
-    for (p, s) in query<&Position, &Sprite> {
-        triangle(p.x, p.y, p.x + 8, p.y, p.x, p.y + 8, s.r, s.g, s.b)
+// Turn a mover around at the edges. It reads Position while `integrate` writes
+// it, so it must be ordered after — the ECS data-race check (E0202) requires it.
+system bounce() stage(Update) after(integrate) {
+    for (p, v) in query<&Position, &mut Velocity> {
+        if p.x < 0 or p.x > 120 { v.x = 0 - v.x }
+        if p.y < 0 or p.y > 120 { v.y = 0 - v.y }
     }
 }
 
@@ -27,11 +28,21 @@ fn main() {
     clear(15, 15, 25)
 
     spawn(Position { x: 8, y: 8 },  Velocity { x: 4, y: 3 }, Sprite { r: 230, g: 70, b: 70 })
-    spawn(Position { x: 100, y: 12 }, Velocity { x: -3, y: 5 }, Sprite { r: 70, g: 220, b: 90 })
+    spawn(Position { x: 100, y: 12 }, Velocity { x: 0 - 3, y: 5 }, Sprite { r: 70, g: 220, b: 90 })
 
-    // Run several ticks; each tick integrates then renders (a motion trail).
+    // Run several ticks; each tick integrates then bounces, and the FRAME draws
+    // what the systems decided (a motion trail).
+    //
+    // Drawing is not done from a system on purpose, and the compiler enforces
+    // that (E0204): a stage layer runs on worker threads, and the window,
+    // framebuffer, font, audio mixer and GPU belong to the thread that owns the
+    // program. A `triangle` call from a worker would draw into an empty copy and
+    // report success.
     for frame in 1..=12 {
         run_systems()
+        for (p, s) in query<&Position, &Sprite> {
+            triangle(p.x, p.y, p.x + 8, p.y, p.x, p.y + 8, s.r, s.g, s.b)
+        }
     }
 
     save_ppm("aurora_game.ppm")

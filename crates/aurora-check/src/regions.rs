@@ -17,8 +17,8 @@
 //! a `#perm` expression is not flagged. Region-free code is never affected.
 
 use aurora_ast::{
-    AssocItem, Block, Expr, ExprKind, FnDecl, ItemKind, Module, PatKind, RegionKind, Stmt, Type,
-    TypeKind,
+    forwarded_values, AssocItem, Block, Expr, ExprKind, FnDecl, ItemKind, Module, PatKind,
+    RegionKind, Stmt, Type, TypeKind,
 };
 use aurora_diag::Diagnostic;
 use aurora_span::Span;
@@ -246,17 +246,17 @@ fn type_region(t: &Type) -> Option<RegionKind> {
 }
 
 /// The fixed region of an expression that is a region allocation literal,
-/// looking through parentheses and block tails. Does not consult bindings.
+/// looking through everything that merely forwards the value. Does not consult
+/// bindings.
+///
+/// The list of forwarding forms is [`aurora_ast::forwarded_values`], not a copy
+/// written here. Four functions in this file each hand-rolled a different subset
+/// of it, so `#perm x` was recognised through `(..)` in one and not the other,
+/// and through `if`/`match` in neither.
 fn fixed_region_of(e: &Expr) -> Option<RegionKind> {
     match &e.kind {
         ExprKind::Region { region, .. } => Some(region.clone()),
-        ExprKind::Paren(inner) => fixed_region_of(inner),
-        ExprKind::Block(b) | ExprKind::Unsafe(b) => {
-            b.tail.as_ref().and_then(|t| fixed_region_of(t))
-        }
-        // An arena block forwards its tail like any other block.
-        ExprKind::Arena { body, .. } => body.tail.as_ref().and_then(|t| fixed_region_of(t)),
-        _ => None,
+        _ => forwarded_values(e).find_map(fixed_region_of),
     }
 }
 
@@ -298,8 +298,7 @@ fn param_index(e: &Expr, params: &[String]) -> Option<usize> {
         ExprKind::Path(p) if p.segments.len() == 1 => {
             params.iter().position(|n| n == &p.segments[0].ident.name)
         }
-        ExprKind::Paren(inner) => param_index(inner, params),
-        _ => None,
+        _ => forwarded_values(e).find_map(|f| param_index(f, params)),
     }
 }
 
@@ -439,7 +438,26 @@ fn cons_expr(
                 cons_expr(&a.value, None, params, cons, arenas);
             }
         }
-        _ => {}
+        // A `where` filter runs, so a parameter stored into a region inside one
+        // is stored just as much.
+        ExprKind::Query(q) => {
+            if let Some(f) = &q.filter {
+                cons_expr(f, None, params, cons, arenas);
+            }
+        }
+        // Leaves: no subexpression, and nothing that can be stored.
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_)
+        | ExprKind::SelfExpr
+        | ExprKind::Dot(_)
+        | ExprKind::Continue
+        | ExprKind::Return(None)
+        | ExprKind::Break(None)
+        | ExprKind::Error => {}
     }
 }
 
@@ -497,8 +515,7 @@ impl RegionChk<'_> {
                 self.binding_region(&p.segments[0].ident.name)
             }
             ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => self.lvalue_region(base),
-            ExprKind::Paren(inner) => self.lvalue_region(inner),
-            _ => None,
+            _ => forwarded_values(e).find_map(|f| self.lvalue_region(f)),
         }
     }
 
@@ -508,11 +525,6 @@ impl RegionChk<'_> {
     fn region_of(&self, e: &Expr) -> Option<(RegionKind, Span)> {
         match &e.kind {
             ExprKind::Region { region, .. } => Some((region.clone(), e.span)),
-            ExprKind::Paren(inner) => self.region_of(inner),
-            ExprKind::Arena { body, .. } => body.tail.as_ref().and_then(|t| self.region_of(t)),
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
-                b.tail.as_ref().and_then(|t| self.region_of(t))
-            }
             ExprKind::Path(p) if p.segments.len() == 1 => {
                 self.binding_region(&p.segments[0].ident.name)
             }
@@ -534,7 +546,7 @@ impl RegionChk<'_> {
                     None => None,
                 }
             }
-            _ => None,
+            _ => forwarded_values(e).find_map(|f| self.region_of(f)),
         }
     }
 
@@ -746,7 +758,26 @@ impl RegionChk<'_> {
                     self.expr(inner, None);
                 }
             }
-            _ => {}
+            // A `where` FILTER IS AN EXPRESSION and it was checked by nothing:
+            // measured, `#perm Outer { inner: #frame 5 }` is E0410 at top level
+            // and was accepted verbatim inside `query<&P> where ..`. It is not a
+            // storage position, so the enclosing region resets.
+            ExprKind::Query(q) => {
+                if let Some(f) = &q.filter {
+                    self.expr(f, None);
+                }
+            }
+            // Leaves: no subexpression, and nothing that can be stored.
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Str(_)
+            | ExprKind::Char(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Path(_)
+            | ExprKind::SelfExpr
+            | ExprKind::Dot(_)
+            | ExprKind::Continue
+            | ExprKind::Error => {}
         }
     }
 }

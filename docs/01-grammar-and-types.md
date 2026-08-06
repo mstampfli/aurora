@@ -8,6 +8,23 @@ semantics** (the type system). It is written to be *implementable*: every rule
 here maps to a phase in the frontend (lexer → parser → resolver → typer → region
 checker → borrow checker).
 
+> **How to read the NOT IMPLEMENTED notes.** Parts of this specification describe
+> a language Aurora is not yet. Every one of them is marked **NOT IMPLEMENTED**
+> where it is written, with what the compiler actually does — not in a footnote,
+> because a normative reference that describes a different language is the most
+> expensive kind of wrong: it is trusted. The marked surfaces are `~T` as a value,
+> `rc<T>`/`weak<T>`/`.share()`, `defer`, swizzles, `Option` constructors,
+> `Handle<T>` as a producible value, and dynamic arrays. `AUDIT.md` is where any
+> of this changing gets recorded.
+>
+> `x |> f(a)` with extra arguments came off that list: both backends always
+> desugared it and only the checker did not (§5.2).
+>
+> Everything else here is real, including the ones most often assumed not to be:
+> `trait`/`impl Trait for T`/`dyn Trait`, `pipeline`, `comptime`, system
+> parameters, generics over functions, structs and enums, closures, `mod`, and
+> `@extern`.
+
 ---
 
 ## 0. Design invariants the grammar must protect
@@ -18,6 +35,8 @@ checker → borrow checker).
 2. **No GC.** All heap data is either single-owner (`~T`), refcounted (`rc<T>`),
    or region-bound (`#frame`/`#level`/`#perm`). The grammar makes the region a
    syntactic property of allocation, so the checker never has to guess.
+   *Of these three, regions are what ships: `~T` has a move checker but no way to
+   build a value, and `rc<T>` has neither (§8.1).*
 3. **Borrow checking is opt-in.** Value types (POD structs, primitives) copy
    freely. Borrow/lifetime rules apply *only* to references into owned/region
    memory (§8). Everyday gameplay code never sees a lifetime annotation.
@@ -96,9 +115,32 @@ StrLit    ::= '"' { escape | any-char-except-quote } '"'
 RawStrLit ::= 'r"' {any char} '"'            // no escapes
 ```
 
-Default numeric types: an unsuffixed `FloatLit` defaults to **`f32`** (games want
-f32 by default), an unsuffixed `IntLit` defaults to **`i32`**. These defaults are
-overridden by bidirectional inference from context (§7.2).
+Default numeric types: an unsuffixed `FloatLit` defaults to **`f64`** and an
+unsuffixed `IntLit` to **`i64`**. These defaults are overridden by bidirectional
+inference from context (§7.2).
+
+This says f32/i32 in the design and it is not what shipped. Measured on the
+release binary: `0.1 + 0.2` prints `0.30000000000000004` (an f32 sum prints
+`0.3`), `1.0e300` and `3000000000` both round-trip, and every float in the ABI
+table is `F64`.
+
+**NOT IMPLEMENTED: sized numeric types.** A suffix or annotation narrowing to
+`i32`/`u8`/`f32` is a no-op at RUNTIME: every integer lives in an 8-byte slot and
+every float is an `f64`. Measured: `let c: f32 = 0.1` then `c + 0.2` prints
+`0.30000000000000004`, and `let c: u32 = 0 - 1` prints `-1`. Both backends agree,
+so no differential test can see it; treat a sized numeric annotation as a
+statement of intent until `AUDIT.md` says otherwise.
+
+Two parts of it ARE enforced, because both are decidable from the types alone
+and both used to be silent:
+
+- A LITERAL must fit its annotation. `let b: u8 = 300` and
+  `let a: i32 = 3000000000` are `E0328`, at every position that checks a value
+  against a declared type — a `let`, an argument, a struct field, an enum
+  payload, a `const`. What is still not caught is a value that arrives by
+  ARITHMETIC (`0 - 1` above): that is the representation, not the type.
+- Two numerics of the same kind must agree on their width (§7.4). `i32 + i64`
+  and `f32 + f64` are errors, in either operand order.
 
 ### 2.4 Sigils & operators (the distinctive ones)
 ```
@@ -111,6 +153,13 @@ overridden by bidirectional inference from context (§7.2).
 "|>"  pipe operator (UFCS sugar)
 swizzle access via "." on vector types: v.xyz, v.xxzw, v.rgb
 ```
+
+**NOT IMPLEMENTED: `~` as a value, and swizzles.** `~e` parses and passes `check`,
+then the backend refuses it: "unsupported unary operator in JIT". `~T` as a
+parameter TYPE is checked (`fn f(p: ~P)` rejects a plain `P` with `E0300`), so the
+move checker of §8.1 is real, but nothing can produce a `~T` to hand it. A swizzle
+is `E0301: no field 'xy' on 'Vec3'` — `Vec2`/`Vec3` are prelude structs with named
+`x`/`y`/`z` fields (`docs/04`), not builtin vector types.
 
 ---
 
@@ -192,12 +241,42 @@ WhereClause  ::= "where" ( ident ":" TraitBound ) ~ ","
 ```
 
 ### 3.3 Statement termination (ASI rule)
-A statement is terminated by `;`. When `;` is absent, the parser inserts one iff:
-the current token sequence forms a complete statement/expression **and** the next
-token cannot continue it (it is not an infix/postfix operator, `.`, `(`, `[`, or
-`{` in expression position). A trailing expression with no `;` in a block is the
-block's value (§5.1). This keeps the language brace-delimited and unambiguous
-while letting most lines omit `;`.
+A statement is terminated by `;`. When `;` is absent, a **newline** terminates it
+if the tokens so far form a complete statement/expression and the next token does
+not continue it. A trailing expression with no `;` in a block is the block's value
+(§5.1). This keeps the language brace-delimited and unambiguous while letting most
+lines omit `;`.
+
+What continues a statement across a newline:
+
+| next token | continues? |
+|---|---|
+| an infix or postfix operator, `.`, `?`, `as` | yes |
+| `(` or `[` | **no** — a new line beginning with `(` or `[` is a new statement |
+| `{` in expression position | yes (a block/struct literal already in progress) |
+| anything else | no |
+
+`(` and `[` deliberately do NOT continue a statement, which is the one place this
+rule differs from what a purely token-based reading would give. The reason is that
+they are the two tokens that are both a postfix operator and a perfectly good way
+to START a line:
+
+```
+let f = g          // f is g, and the next line is its own statement
+(1 + 2) * 3        // NOT g(1 + 2) * 3
+```
+
+Without the newline rule, every parenthesised or bracketed line silently became a
+call or an index on the line above, and nothing said so. The same rule governs the
+optional operand of `return`, `break` and a range end: a newline after `return`
+means it returns nothing.
+
+```
+fn f() -> i64 { return
+7 }                        // returns NOTHING; `7` is a separate statement
+let r = 0..
+println(n)                 // an unbounded range, then a call - not `0..println(n)`
+```
 
 ---
 
@@ -230,18 +309,44 @@ Variant   ::= ident [ "(" Type ~ "," ")" | "{" FieldList "}" ]
             | ident "=" IntLit                              // C-like discriminant
 ```
 
+**"Exhaustive" in that heading is enforced.** It was aspirational for a long
+time and the cost was silent: a `match` that omitted a variant compiled and
+answered 0 for the missing case (and in statement position did nothing at all),
+a pattern naming a DIFFERENT enum's variant matched on tag index alone, and a
+variant pattern with more elements than the variant has fields read past the
+value. The checker judges coverage over a pattern MATRIX now, so
+`match (a, b)` over two enums and nested variant patterns are judged too, and
+the diagnostic names an uncovered value:
+
+| code | what |
+|---|---|
+| `E0318` | non-exhaustive `match`, with a witness it does not cover |
+| `E0319` | unreachable arm (a duplicate, or one after a wildcard) |
+| `E0321` | the pattern names no variant of the scrutinee's type — a typo, another enum's variant, or a bare name that reads as a variant and behaves as `_` |
+| `E0322` | wrong field count or wrong variant shape in a pattern or a construction |
+| `E0323` | refutable pattern in `let` |
+
+A GUARDED arm never counts towards coverage: nothing here can know whether the
+guard holds.
+
 ### 4.3 Components (ECS storage units)
 ```
 ComponentDecl ::= "component" ident [ Generics ] "{" [ FieldList ] "}"
 ```
 A `component` is structurally a struct but:
 - It is registered in the world's component table (gets a stable `ComponentId`).
-- Its instances are stored **SoA** (struct-of-arrays) per archetype by default;
-  `@aos` overrides to array-of-structs for components always accessed together.
-- It may carry replication attributes (`@replicated`, `@interp`, `@predict`) — see
-  the netcode spec.
-- It may **not** contain `~T` owned heap pointers unless tagged `@boxed`
-  (keeps archetype storage trivially relocatable). `rc<T>` and `Handle<T>` are fine.
+- Its instances are stored in a **dense chunked column per component type**: one
+  `Store` per `ComponentId`, holding rows packed contiguously with a free list, a
+  liveness byte per open query match, and a reverse index from entity to row. A
+  query hands the compiled loop one base pointer per component and strides it.
+  (This says "SoA per archetype, `@aos` to override" in the design. There are no
+  archetypes: the words "archetype" and "SoA" appear nowhere in `aurora-runtime`
+  or `aurora-codegen`, and `@aos` is one of the attributes that is accepted and
+  ignored. `AUDIT.md` items 4, 19 and 23 are what the storage actually is.)
+- It may carry replication attributes (`@replicated`, `@interp`, `@predict`), which
+  are **accepted and ignored** — see the header of the netcode spec.
+- It may **not** contain `~T` owned heap pointers unless tagged `@boxed`. Nothing
+  enforces this, because nothing can build a `~T` value (§2.4).
 
 ### 4.4 Systems (scheduled functions over queries)
 ```
@@ -317,6 +422,12 @@ ExprStmt  ::= Expr ";"  |  BlockExpr           // if/match/for/while/loop need n
 DeferStmt ::= "defer" Expr ";"                 // runs on scope exit (LIFO)
 ```
 
+**NOT IMPLEMENTED: `defer`.** It parses and passes `check` — `aurorac check` on a
+`main` containing `defer println("bye")` reports "ok: checked 1 item(s), no
+errors" — and then the backend refuses the whole function: "`defer` is not
+supported by the JIT". Nothing runs, which is at least loud; an accepted `defer`
+that silently never fired would not be.
+
 ### 5.2 Expression grammar (precedence-climbing)
 ```
 Expr        ::= Assign
@@ -327,9 +438,9 @@ AndExpr     ::= CmpExpr   { "and" CmpExpr }
 CmpExpr     ::= AddExpr   { ("=="|"!="|"<"|">"|"<="|">=") AddExpr }
 AddExpr     ::= MulExpr   { ("+"|"-") MulExpr }
 MulExpr     ::= UnaryExpr { ("*"|"/"|"%") UnaryExpr }
-UnaryExpr   ::= ("-"|"not"|"&"|"&mut"|"~"|"*") UnaryExpr | PipeExpr
+UnaryExpr   ::= ("-"|"not"|"!"|"&"|"&mut"|"~"|"*") UnaryExpr | PipeExpr
 PipeExpr    ::= Postfix { "|>" Postfix }        // x |> f(a)  ==  f(x, a)
-Postfix     ::= Primary { CallSuffix | IndexSuffix | FieldSuffix | RangeSuffix }
+Postfix     ::= Primary { CallSuffix | IndexSuffix | FieldSuffix | RangeSuffix | "?" }
 CallSuffix  ::= [ "::" "<" Type ~ "," ">" ] "(" [ Args ] ")"
 IndexSuffix ::= "[" Expr "]"
 FieldSuffix ::= "." ( ident | IntLit | Swizzle )
@@ -340,8 +451,27 @@ Arg         ::= [ ident ":" ] Expr              // named args allowed
 Primary     ::= Literal | Path | "self" | "Self"
               | "(" Expr ")" | TupleExpr | ArrayExpr | StructLit
               | IfExpr | MatchExpr | ForExpr | WhileExpr | LoopExpr | Block
-              | QueryExpr | SpawnExpr | RegionExpr | ClosureExpr | "unsafe" Block
+              | QueryExpr | RegionExpr | ArenaExpr | ClosureExpr | "unsafe" Block
 ```
+
+**`!` and `not` are the same operator.** The table listed only `not`; `!x` was a
+parse error, so the operator table and the parser disagreed about a spelling the
+table itself implies (`!=` is there, `!T` is a query term). Both work now.
+
+**`spawn` is not a production.** It was listed here as `SpawnExpr ::= "spawn" "("
+Args ")"`, but `spawn(P { v: 1 })` parses as an ordinary call to the path `spawn`,
+like `despawn`. There is no spawn expression and there never was one in the
+parser.
+
+Both forms work: `3 |> inc` is `inc(3)`, and `x |> f(a)` is `f(x, a)`.
+
+> This entry used to read **PARTLY IMPLEMENTED**, and the diagnosis in it was
+> right: both backends already desugared `x |> f(a)` to `f(x, a)`, and the
+> CHECKER did not — it inferred the two halves separately, so `f` alone was
+> counted as a call with one argument missing and the documented form was
+> `error[E0312]`. The checker desugars it the same way now, which also means
+> the pipeline form is argument-checked like the direct form instead of being
+> the one call shape in the language that was checked by nothing.
 
 ### 5.3 Compound expressions
 ```
@@ -356,9 +486,16 @@ LoopExpr    ::= "loop" Block
 ForExpr     ::= "for" Pattern "in" Expr Block
 MatchExpr   ::= "match" Expr "{" MatchArm ~ "," "}"
 MatchArm    ::= Pattern [ "if" Expr ] "=>" ( Expr | Block )
-SpawnExpr   ::= "spawn" "(" Args ")"            // spawn(CompA{..}, CompB{..}) -> Entity
-RegionExpr  ::= "#" ("frame"|"level"|"perm") Expr   // allocate Expr in region
+RegionExpr  ::= "#" ("frame"|"level"|"perm"|ident) Expr   // allocate Expr in region
+ArenaExpr   ::= "arena" ident [ ":" "#" ("frame"|"level"|"perm") ] Block
 ```
+
+`RegionExpr` also takes the NAME of an arena in scope (`#tmp e`), which is the
+whole point of `ArenaExpr` naming one.
+
+`ArenaExpr` ends in `}` like every other block form, so it needs no `;` or newline
+after it as a statement (§3.3) - it was the one block form the parser demanded a
+separator after.
 
 ### 5.4 Query expressions (the ECS access primitive)
 ```
@@ -418,6 +555,23 @@ query into a helper would silently remove it from the theorem, and two systems t
 both write a component through helpers would be declared independent and run
 concurrently over it.
 
+**And a query is not the only way to touch component storage.** Everything that
+creates or destroys rows is in the access set too, or the theorem would be proved
+over a set that omits the largest writes in the language:
+
+- `attach(e, C { .. })` and `spawn(C { .. })` **write** `C`: they create a row in
+  a column another system may be iterating. `detach(e, C)` writes it by
+  destroying one.
+- `despawn(e)`, `world_clear()` and `scene_load(..)` **write every component**:
+  which components an entity carries is not known statically, so they conflict
+  with any system that touches any. `scene_save(..)` **reads every component**,
+  and so conflicts with any system that writes one.
+
+`spawn` used to contribute nothing, on the grounds that it mints an id no other
+system can be holding. That is true of the id and false of the component: whether
+the new entity is in a concurrent system's match set this frame or the next was
+decided by which thread got there first.
+
 Ordering is a partial order, not a set of adjacent pairs:
 
 - `after`/`before` are **transitive**. `a after(b)` and `b after(c)` orders a
@@ -439,15 +593,33 @@ Ordering is a partial order, not a set of adjacent pairs:
   `run_systems()` first, then draw what the systems decided.
 - Ordering does not compose across stages, since stages already run in sequence.
 
-Because access sets are derived from `query<...>` types, the compiler proves the
-absence of data races *without* a borrow checker over component storage. This is
-the "safe where it's free" payoff: parallelism is the default and it's sound.
+Because access sets are derived from `query<...>` types and from the structural
+commands above, the compiler proves the absence of data races *without* a borrow
+checker over component storage. This is the "safe where it's free" payoff:
+parallelism is the default and it's sound.
 
 ### 6.3 Structural commands
 - `spawn(c1, c2, ...)` → `Entity`. Component types must be distinct.
-- `despawn(e)` schedules removal (applied at command-buffer flush, end of stage).
-- Structural changes inside a system are buffered, not immediate, to keep iteration
-  invalidation impossible during a query loop.
+- `despawn(e)` removes the entity **immediately**. Measured: a system that
+  despawns the only entity and then reads `entity_count()` in the same loop body
+  reads `0`, not `1`.
+- `attach(e, C { .. })` / `detach(e, C)` are likewise immediate.
+
+Structural changes inside a system are **not** buffered — this section said they
+were, and no command buffer exists. Iteration invalidation is made impossible a
+different way, and the difference matters to anyone reasoning about it:
+
+- **Rows never move.** A column is chunked and a removal vacates its row in place
+  onto a free list, so a pointer the compiled loop was handed stays valid whether
+  the column grows or shrinks. A swap-remove used to move a live entity's bytes
+  under a pointer the loop was still going to use.
+- **A dead entity is not visited.** Each open query frame carries one liveness
+  byte per match; `despawn` and `detach` clear it in O(1) through the reverse
+  index, and the loop tests it before the body.
+
+So `despawn(e)` inside `for (e, m) in query<Entity, &mut M>` is safe, and it is
+safe without deferring the effect. What you may NOT assume is that the world still
+contains the entity for the rest of the stage. See `AUDIT.md` items 4, 19 and 23.
 
 ---
 
@@ -459,7 +631,7 @@ Type      ::= Primitive | Path [ "<" Type ~ "," ">" ]
             | "~" Type                          // owned heap
             | "rc" "<" Type ">"                 // refcounted heap
             | "&" Type | "&mut" Type            // borrows
-            | "[" Type [ ";" Expr ] "]"         // slice / fixed array
+            | "[" Type [ ";" Expr ] "]"         // slice [T] (§8.5) / fixed array [T; N]
             | "(" Type ~ "," ")"                // tuple
             | "dyn" Path                         // trait object
             | "fn" "(" [Type ~ ","] ")" "->" Type
@@ -489,6 +661,19 @@ A type `T` is classified:
 ### 7.4 Coercions
 - `i32 → i64`, `f32 → f64` widening: **explicit only** (`as`), no implicit numeric
   coercion (prevents silent precision bugs in physics/netcode).
+
+  This is now true of ARITHMETIC as well, and it was the one place it was not.
+  `a + b` never unified two numerics of the same kind: it answered whichever
+  operand happened to be concrete, in practice the left one, so with
+  `a: f32, b: f64` the type of `a + b` depended on the operand ORDER —
+  `takes_f32(a + b)` checked clean and then failed the codegen verifier, while
+  `takes_f64(a + b)`, a correct program, was refused, and writing either as
+  `b + a` swapped both verdicts. An unsuffixed literal still adapts to a
+  concrete operand; two CONCRETE widths must match.
+- `as` converts between SCALARS only — numeric widths, and `bool`/`char` through
+  an integer (`E0326` otherwise). It used to ignore the operand's type entirely,
+  so a struct cast to `i64` handed the program a heap address and an integer
+  cast to a struct segfaulted, both from source containing no `unsafe`.
 - `&mut T → &T` reborrow: implicit.
 - `~T → &T` / `~T → &mut T`: implicit borrow of owned data.
 - `T → Option<T>` via `Some`: not implicit; `none`/`some(x)` constructors.
@@ -542,6 +727,27 @@ bound to one, it gets its own storage:
 Sharing is never implicit: an out-parameter is spelled `&mut T` in the signature
 and `&mut x` at the call, so both ends say so.
 
+**`&T` / `&mut T` is a PARAMETER form, and only that.** The four rows above that
+share are a `&`/`&mut` parameter, a `let` bound directly to `&x` / `&mut x`, and
+a method's `self`. Anywhere else the marker is refused with **`E0323`** — a
+return type, a struct/component field, an enum variant's field, an array or
+tuple element, a `fn(..) -> &T` type, or a `const`. There is nothing behind it
+in those positions: the generated code gives `&T` the same representation as
+`T`, so a `-> &mut T` return goes through the aggregate-return path as a COPY
+and a `&mut T` field is an inline nested aggregate. The signature would promise
+sharing while the machine performed copying:
+
+```aurora
+fn passthru(p: &mut P) -> &mut P { p }      // E0323
+let r = passthru(&mut b); r.x = 99          // ..b.x would still be 1
+
+struct Holder { p: &mut P }                 // E0323
+h.p.x = 99                                  // ..a.x would still be 1
+```
+
+A returned reference therefore cannot dangle in Aurora — not because a checker
+proves it safe, but because it was never a reference.
+
 ```aurora
 fn split(v: i64, out: &mut [i64; 2]) -> i64 {
     out[0] = v / 10
@@ -566,6 +772,21 @@ no address, so taking a reference to one is an error.
 - `rc<T>` is reference-counted; `.share()` increments, drop decrements, payload
   freed at zero. No cycle collector — cycles are a (documented) leak; break them
   with `weak<T>`.
+
+**PARTLY IMPLEMENTED: `~T`. NOT IMPLEMENTED: `rc<T>`, `weak<T>`, `.share()`.**
+
+The MOVE CHECKER is real and is the half that matters: `aurora-check::moves`
+tracks use-after-move (`E0400`), move-in-loop (`E0401`), consuming versus
+borrowing contexts, reassignment revival and branch merging, for `~T` bindings —
+and `fn f(p: ~P)` refuses a plain `P` with `E0300`. What is missing is any way to
+BUILD one: `~e` passes `check` and the backend then refuses the function
+("unsupported unary operator in JIT"), so no program can reach the move checker's
+rules by running.
+
+`rc(x)` is `E0313: unknown function 'rc'` and `x.share()` fails to compile in the
+backend. `rc<T>` and `weak<T>` are accepted as type ANNOTATIONS and nothing
+produces a value of either. Region-bound memory (§8.2) is the allocation strategy
+that does ship, and it is the one the language is designed around.
 
 ### 8.2 Regions (the GC replacement)
 Three built-in region lifetimes, ordered by outlivedness:
@@ -638,14 +859,105 @@ to component access (governed by the scheduler's access-set disjointness, §6.2)
 The result: the borrow checker is invisible in ~90% of gameplay code and only
 appears when you deliberately reach for `~`/`rc`/raw references.
 
+**What is actually enforced today**, so the paragraph above is not read as a
+promise the compiler keeps. The aliasing discipline (one `&mut` or many `&`) is
+NOT checked: nothing counts overlapping borrows. The outlives rule is enforced
+for region memory by §8.2's checker, and it is *vacuous* for a stack local,
+because a reference to one is not a pointer at all (§8.0). What closes the class
+instead is a set of refusals, each of which removes a way for a value to name
+storage that dies first:
+
+| Refusal | What it removes |
+|---|---|
+| `E0320` | a capturing closure that escapes its frame |
+| `E0321` | a slice stored where the array it borrows cannot follow (§8.5) |
+| `E0322` | a slice returned out of the frame that owns its bytes (§8.5) |
+| `E0323` | `&T`/`&mut T` outside a parameter or `self` (§8.0) |
+
+The remaining pointer-carrying value shapes are accounted for: `str` interns its
+bytes, so it may be stored and returned freely; an aggregate is copied at every
+binding, so it carries no outside pointer to begin with.
+
+### 8.5 Slices — `[T]`
+`[T; N]` is an array — `N` elements, the length in the type. `[T]` is a
+**slice**: a borrow of somebody else's array, carrying the length as data rather
+than as a type. Written `[` Type `]`, with no `;` (§5.1's `Type` grammar).
+
+An array coerces to a slice, one direction only, at exactly four positions — a
+function argument, a `let` binding, a function's declared return type, and a
+returned value:
+
+```aurora
+fn total(xs: [i64]) -> i64 { let mut s = 0; for x in xs { s = s + x }; s }
+
+let a = [11, 22, 33]
+total(a)                     // 66 - the array coerces at the argument
+let xs: [i64] = a            // ..and at a let
+```
+
+A slice may not stand in for an array anywhere: it has no static length, so
+there would be nothing for the bounds check to be a check against.
+
+**Where a slice may not go, and why it has to be that way.** A slice does not own
+its bytes, and Aurora has no lifetimes to tie it to the array it borrows. So it
+is allowed only where that array is guaranteed to outlive it — as a parameter,
+as a local in the same frame as the array, and as a return value derived from a
+parameter. Everywhere else is refused:
+
+| Written | |
+|---|---|
+| `struct S { xs: [i64] }` | `E0321` — a field is storage the array cannot follow |
+| `enum E { A([i64]) }` | `E0321` |
+| `[[i64]; 4]`, `([i64], i64)` | `E0321` — an element of an aggregate is the same |
+| `const C: [i64]` | `E0321` |
+| `fn f() -> [i64] { let a = [1,2]; a }` | `E0322` — the array dies at the return |
+| `fn f(a: [i64; 3]) -> [i64] { a }` | `E0322` — see below |
+
+That last row is the one that surprises. A by-value `[T; N]` **parameter** is no
+safer than a local: a parameter is a value (§8.0), so the callee copies the array
+into its own frame at entry, and a slice of that copy dangles the instant the
+callee returns. A returned slice must derive from a `[T]` parameter or from a
+`&`/`&mut [T; N]` parameter — the two forms that name the *caller's* array.
+
+`str` is not a precedent for storing a slice, although it is the same two-slot
+shape. A string may be returned and kept forever because its bytes are
+**interned** (§8.2), not because the shape is safe to escape.
+
+The refusals look through everything that merely forwards a value — `(xs)`,
+`{ .. ; xs }`, `unsafe { xs }`, `arena t { xs }`, both branches of an `if`, every
+arm of a `match`, `#frame xs`, `xs?` — so no wrapper switches them off. Both
+branches of an `if` must be safe, not one: the value is whichever branch ran.
+
+**IMPLEMENTED: the static rules above (`E0321`, `E0322`) and the array-to-slice
+coercion in the type checker. NOT YET IMPLEMENTED: the runtime representation.**
+A slice still lowers to a zero-length array in the backend, so `len(xs)` answers
+`0`, `for x in xs` runs no iterations and `xs[0]` aborts against a bound of `0`.
+Until that lands, `[T]` is a type the front end understands and the backend does
+not; use `[T; N]` in code that runs.
+
 ### 8.4 `unsafe`
 `unsafe { ... }` permits: raw pointer deref, `extern` FFI calls, transmute,
 manual region/lifetime assertions. The compiler trusts the programmer inside;
 everything outside remains checked. C ABI: `extern "C" fn`.
 
+FFI is `@extern fn hypot(x: f64, y: f64) -> f64`, which binds a C-ABI symbol and
+needs no `unsafe` block around the call.
+
 ---
 
-## 9. Worked example (parses & type-checks under the above)
+## 9. Worked example
+
+**NOT IMPLEMENTED — this program does not compile.** It is here as the shape the
+language is aiming at, and it was labelled "parses & type-checks under the above"
+for a long time while `aurorac check` reported two errors on it. `App`, `Camera`,
+`Transform`, `Mesh`, `Time` and `Quat` do not exist; `Handle<Mesh>` names a type
+nothing can produce; `s.speed * dt` is `f32 * Time`, and there is no `Time` and no
+coercion from one.
+
+The same program in the Aurora that exists is
+[`examples/spinner.aur`](../examples/spinner.aur): two systems over one component,
+ordered because they conflict, and a frame that draws what they decided. It checks
+clean and runs.
 
 ```aurora
 use engine::{App, Camera, Transform, Mesh, load}
@@ -683,9 +995,13 @@ fn main() {
 }
 ```
 
-Notes the checker verifies here:
+Notes the checker would verify here:
 - `spin` (writes Transform) and `integrate` (writes Transform) **conflict** →
   `after(spin)` resolves the ordering; without it, a scheduling error is raised.
+  This part is real, and `examples/game.aur` proves it both ways: with the
+  `after` clause `aurorac check` is clean, and deleting that one clause gives
+  `error[E0202]: systems 'integrate' and 'bounce' conflict on component
+  'Position' but are not ordered`.
 - `vs`/`fs` type-check in GPU mode; `camera`/`albedo` lift to bindings of pipeline
   `standard`.
 - `cube` is a `Handle<Mesh>` (Copy), freely passed to `spawn`.

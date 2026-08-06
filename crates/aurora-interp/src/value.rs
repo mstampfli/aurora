@@ -114,7 +114,10 @@ impl fmt::Display for Value {
                 }
                 write!(f, " }}")
             }
-            Value::Entity(id) => write!(f, "Entity#{id}"),
+            // The handle itself, which is what a compiled program prints and
+            // what `entity_alive(e)` takes back. `Entity#3` was a second
+            // rendering of the same value that only this backend produced.
+            Value::Entity(id) => write!(f, "{id}"),
             Value::Closure { params, .. } => write!(f, "<closure/{}>", params.len()),
             Value::Enum {
                 enm,

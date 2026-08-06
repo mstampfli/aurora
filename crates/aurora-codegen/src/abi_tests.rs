@@ -18,7 +18,7 @@ fn declared_imports() -> (Type, Vec<DeclaredImport>) {
     register_host_symbols(&mut builder);
     let mut jmod = JITModule::new(builder);
     let m = monomorphized(&module).expect("monomorphize failed");
-    let (env, _) = lower(&m, &mut jmod, false, false, false, Vec::new()).expect("lower failed");
+    let (env, _) = lower(&m, &mut jmod, false, &crate::BuildOpts::release()).expect("lower failed");
     let mut out: Vec<_> = env
         .hosts
         .iter()
@@ -111,8 +111,16 @@ fn scalar_dispatch_agrees_with_the_declared_import() {
             returns, want_ret,
             "`{key}` returns a type its import does not return"
         );
-        // The compiled type the call site yields must follow the same mapping.
-        assert_eq!(sig_ret.map(abi_cty), sig_ret.map(|t| clif_to_cty(clif(t))));
+        // The compiled type the call site yields must have the same MACHINE
+        // type as the import's return - not necessarily the same `Cty`. `bool`
+        // is its own compiled type, so `println` can print `true`/`false`
+        // instead of `1`/`0`, and it travels in an `i64` slot like any other
+        // integer. Comparing the Ctys directly would forbid exactly that.
+        assert_eq!(
+            sig_ret.map(|t| abi_cty(t).clif(types::I64)),
+            sig_ret.map(clif),
+            "`{key}`'s compiled result type does not fit its import's machine type"
+        );
         checked += 1;
     }
     assert_eq!(
@@ -122,14 +130,6 @@ fn scalar_dispatch_agrees_with_the_declared_import() {
             .filter(|b| b.kind == aurora_abi::Kind::Scalar)
             .count()
     );
-}
-
-fn clif_to_cty(t: Type) -> Cty {
-    if t == types::F64 {
-        Cty::F64
-    } else {
-        Cty::I64
-    }
 }
 
 /// Every builtin Aurora source can call is either lowered inline or backed by an

@@ -11,6 +11,16 @@
 //!    systems whose access sets conflict must be explicitly ordered, otherwise
 //!    their parallel execution would race. This is the data-race-freedom
 //!    theorem, enforced at compile time.
+//! 5. **Escaping slices and references** — a `[T]` slice is a borrow of somebody
+//!    else's array, so it may not be stored where the array cannot follow it, nor
+//!    returned out of the frame that owns its bytes (`slices`). And `&T`/`&mut T`
+//!    outside a parameter or `self` is refused outright, because there the
+//!    machine silently copies while the signature says it shares (`refs`).
+//! 6. **`@extern` re-declaring a runtime function** — the JIT is handed every
+//!    builtin's symbol, so a bodiless `@extern("aurora_load_settings") fn
+//!    poke(addr: i64, n: i64)` re-typed an integer as the pointer the runtime
+//!    writes through: an arbitrary write from source with no `unsafe` and no
+//!    pointer type in it (`externs`).
 //!
 //! These are the checks that don't require resolving expression types, so they
 //! land before the full type checker. `query` access sets drive (2) and (3).
@@ -21,9 +31,12 @@
 
 mod ecs;
 mod escape;
+mod externs;
 mod moves;
+mod refs;
 mod regions;
 mod resolve;
+mod slices;
 mod symbols;
 mod walk;
 
@@ -39,5 +52,8 @@ pub fn check(module: &Module) -> Vec<Diagnostic> {
     moves::check_moves(module, &mut diags);
     regions::check_regions(module, &mut diags);
     escape::check_escapes(module, &mut diags);
+    slices::check_slices(module, &mut diags);
+    refs::check_reference_positions(module, &mut diags);
+    externs::check_externs(module, &mut diags);
     diags
 }

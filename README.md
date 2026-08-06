@@ -45,25 +45,42 @@ aurorac run hello.aur
 
 ## A taste
 
-Race-free ECS. `render` reads `Position` while `integrate` writes it, so the
-ordering is required or `aurorac check` reports `E0202`:
+Race-free ECS. `bounce` reads `Position` while `integrate` writes it, so the
+ordering is required or `aurorac check` reports `E0202`. Drawing is not done from
+a system, and the compiler enforces that too (`E0204`): a stage layer runs on
+worker threads, and the window, framebuffer, font, audio mixer and GPU belong to
+the thread that owns the program:
 
 ```aurora
-component Position { x: f64, y: f64 }
-component Velocity { x: f64, y: f64 }
+component Position { x: i64, y: i64 }
+component Velocity { x: i64, y: i64 }
+component Sprite   { r: i64, g: i64, b: i64 }
 
 system integrate() stage(Update) {
-    for (p, v) in query<&mut Position, &Velocity> { p.x += v.x; p.y += v.y }
+    for (p, v) in query<&mut Position, &Velocity> {
+        p.x += v.x
+        p.y += v.y
+    }
 }
-system render() stage(Update) after(integrate) {
-    for (p, s) in query<&Position, &Sprite> { triangle(/* ... */) }
+system bounce() stage(Update) after(integrate) {
+    for (p, v) in query<&Position, &mut Velocity> {
+        if p.x < 0 or p.x > 120 { v.x = 0 - v.x }
+    }
 }
 
 fn main() {
-    spawn(Position { x: 0.0, y: 0.0 }, Velocity { x: 1.0, y: 0.0 })
+    framebuffer(128, 128)
+    spawn(Position { x: 8, y: 8 }, Velocity { x: 4, y: 3 },
+          Sprite { r: 230, g: 70, b: 70 })
+
     run_systems()
+    for (p, s) in query<&Position, &Sprite> {
+        triangle(p.x, p.y, p.x + 8, p.y, p.x, p.y + 8, s.r, s.g, s.b)
+    }
 }
 ```
+
+That is [`examples/game.aur`](examples/game.aur), which runs.
 
 A shader is just an Aurora function. `aurorac wgsl` lowers it to WGSL and
 `aurorac gpu` runs it on real hardware:
@@ -80,7 +97,7 @@ renderer does the depth buffer, lighting, textures, and skeletal animation:
 ```aurora
 window_open(960, 540)
 let hero = r3d_load_model("hero.glb")   // glTF/GLB/OBJ; or r3d_make_box(r,g,b)
-r3d_anim_play(hero, 0, 1, 1.0)          // clip 0, looping, 1x speed
+r3d_anim_play(hero, 0, 1, 1.0, 0.0)     // clip 0, looping, 1x speed, no crossfade
 
 while r3d_present() {
     r3d_begin()
@@ -118,7 +135,7 @@ fn main() {
 
 ## Project layout
 
-`ARCHITECTURE.md` has the codemap of all 25 crates, the pipeline from source to native code, the
+`ARCHITECTURE.md` has the codemap of all 27 crates, the pipeline from source to native code, the
 dependency direction, the invariants and where each is enforced. Each crate's `lib.rs` header
 states that crate's own job, its place in the graph, and what it must never do.
 
@@ -128,9 +145,15 @@ renderer feature.
 ## Building
 
 ```sh
-cargo build --release --workspace    # the toolchain (Cranelift takes a moment the first time)
-cargo test  --release                # the gate
+cargo build --release --workspace                       # the toolchain (Cranelift takes a moment the first time)
+cargo test --workspace --profile release-test -j 4      # the gate. About two minutes
+cargo fmt --check                                       # also part of the gate
 ```
+
+The gate needs `AURORA_TEST_FBX_DIR` pointing at a directory of `.fbx` files: the
+importer suites FAIL rather than skip without it, on purpose, because eight of
+them were passing without running. `CONTRIBUTING.md` has the details and the
+`AURORA_SKIP_FIXTURE_TESTS=1` escape hatch.
 
 ## CLI
 
@@ -159,11 +182,19 @@ the auto-included standard library).
 ## Tests
 
 ```sh
-cargo test --release          # the whole workspace, including GPU and socket suites
+AURORA_TEST_FBX_DIR=/path/to/fbx cargo test --workspace --profile release-test -j 4
 ```
 
-Every capability above is backed by passing tests and a runnable example in
-[`examples/`](examples/).
+That is the whole workspace, including the GPU and socket suites. `cargo test
+--release` is the abandoned ninety-minute build of the same thing; the
+`release-test` profile exists because a ninety-minute gate is a gate that stops
+being run.
+
+Every file in [`examples/`](examples/) passes `aurorac check` and lowers to native
+code with no stubbed function. That is enforced rather than asserted:
+`aurora-codegen`'s `examples_lower` suite puts all of them through the same
+pipeline the driver runs, and its two known-failure lists are both empty and may
+only shrink.
 
 ## Status
 

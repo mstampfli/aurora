@@ -1,27 +1,25 @@
 //! Real-time window + input for Aurora games (winit + wgpu).
 //!
-//! [`run`] opens a window and drives a frame loop: each frame your callback gets
-//! the current [`Input`] and delta-time and draws into a [`Framebuffer`], which
-//! is uploaded to the GPU and presented. The input/timing core lives in
-//! [`input`] and is unit-tested without a window; this module is the windowing
-//! and presentation glue.
+//! ONE window and ONE input state, both in `imm`: a thread-local `ImmApp`
+//! holding the winit window, the wgpu surface, the held keys and buttons, the
+//! typed-character queue and the gamepad routing, driven by the immediate-mode
+//! builtins the Aurora runtime calls.
 //!
-//! ```no_run
-//! use aurora_window::{run, Key};
-//! let mut x = 0.0f32;
-//! run("demo", 320, 180, move |input, dt, fb| {
-//!     if input.is_down(Key::Right) { x += 60.0 * dt; }
-//!     fb.clear(aurora_gfx::Color::rgb(10, 12, 20));
-//!     fb.set(x as i32, 90, aurora_gfx::Color::WHITE);
-//! }).unwrap();
-//! ```
+//! There used to be two. A `run(title, w, h, |input, dt, fb|)` callback loop
+//! with its own `App`, its own event handler and its own `Input`/`Key` types sat
+//! beside it, reachable only from `aurorac window`; nothing an Aurora program
+//! could do went through it. Its input core WAS unit-tested and the live one was
+//! not, so this module's own header claimed "the input/timing core lives in
+//! `input` and is unit-tested without a window" - true of the copy nobody ran,
+//! and read as a statement about the input a game actually gets. The demo is
+//! built on the real path now, and the edges of THAT path are what the tests in
+//! `imm` cover.
 //!
 //! **Place in the graph.** Sits on `gfx` and `render3d`; called by `aurora-runtime`.
 //!
 //! **Never.** Never contains rendering algorithms; it owns the window, the event loop and the immediate-mode surface.
 
 mod imm;
-mod input;
 // Gamepads. A module rather than a pile of `imm_pad_*` re-exports: pad state is
 // not window state - it exists with no window open, which is what lets a
 // headless test drive a controller.
@@ -60,13 +58,13 @@ pub use imm::{
     r3d_draw_skinned as imm_r3d_draw_skinned, r3d_draw_tint as imm_r3d_draw_tint,
     r3d_fog as imm_r3d_fog, r3d_free_model as imm_r3d_free_model,
     r3d_frustum_cull as imm_r3d_frustum_cull, r3d_hide_joint as imm_r3d_hide_joint,
-    r3d_joint_basis as imm_r3d_joint_basis, r3d_joint_dump as imm_r3d_joint_dump,
-    r3d_joint_index as imm_r3d_joint_index, r3d_joint_name as imm_r3d_joint_name,
-    r3d_joint_pos as imm_r3d_joint_pos, r3d_joint_world as imm_r3d_joint_world,
-    r3d_light as imm_r3d_light, r3d_load_assembly as imm_r3d_load_assembly,
-    r3d_load_character as imm_r3d_load_character, r3d_load_model as imm_r3d_load_model,
-    r3d_load_part as imm_r3d_load_part, r3d_make_box as imm_r3d_make_box,
-    r3d_make_box_emissive as imm_r3d_make_box_emissive,
+    r3d_joint_basis as imm_r3d_joint_basis, r3d_joint_count as imm_r3d_joint_count,
+    r3d_joint_dump as imm_r3d_joint_dump, r3d_joint_index as imm_r3d_joint_index,
+    r3d_joint_name as imm_r3d_joint_name, r3d_joint_pos as imm_r3d_joint_pos,
+    r3d_joint_world as imm_r3d_joint_world, r3d_light as imm_r3d_light,
+    r3d_load_assembly as imm_r3d_load_assembly, r3d_load_character as imm_r3d_load_character,
+    r3d_load_model as imm_r3d_load_model, r3d_load_part as imm_r3d_load_part,
+    r3d_make_box as imm_r3d_make_box, r3d_make_box_emissive as imm_r3d_make_box_emissive,
     r3d_make_box_sized as imm_r3d_make_box_sized, r3d_make_plane as imm_r3d_make_plane,
     r3d_make_sphere as imm_r3d_make_sphere, r3d_make_sprite as imm_r3d_make_sprite,
     r3d_material_count as imm_r3d_material_count, r3d_material_name as imm_r3d_material_name,
@@ -76,26 +74,23 @@ pub use imm::{
     r3d_model_mesh as imm_r3d_model_mesh, r3d_part_add as imm_r3d_part_add,
     r3d_point_light as imm_r3d_point_light, r3d_point_shadows as imm_r3d_point_shadows,
     r3d_pose_bone as imm_r3d_pose_bone, r3d_present as imm_r3d_present,
-    r3d_root_dx as imm_r3d_root_dx, r3d_root_dy as imm_r3d_root_dy, r3d_root_dz as imm_r3d_root_dz,
-    r3d_shadows as imm_r3d_shadows, r3d_show_joints as imm_r3d_show_joints, r3d_sky as imm_r3d_sky,
-    r3d_ssao as imm_r3d_ssao, r3d_texture_bytes as imm_r3d_texture_bytes,
-    r3d_texture_count as imm_r3d_texture_count, r3d_viewmodel as imm_r3d_viewmodel,
-    r3d_world_to_screen as imm_r3d_world_to_screen, r3d_yaw_rotate as imm_r3d_yaw_rotate,
-    scroll as imm_scroll, speedlines as imm_speedlines, surface_h as imm_surface_h,
-    surface_w as imm_surface_w, terrain_draw as imm_terrain_draw,
+    r3d_recipe_clear as imm_r3d_recipe_clear, r3d_root_dx as imm_r3d_root_dx,
+    r3d_root_dy as imm_r3d_root_dy, r3d_root_dz as imm_r3d_root_dz,
+    r3d_screen_ok as imm_r3d_screen_ok, r3d_shadows as imm_r3d_shadows,
+    r3d_show_joints as imm_r3d_show_joints, r3d_sky as imm_r3d_sky, r3d_ssao as imm_r3d_ssao,
+    r3d_texture_bytes as imm_r3d_texture_bytes, r3d_texture_count as imm_r3d_texture_count,
+    r3d_viewmodel as imm_r3d_viewmodel, r3d_world_to_screen as imm_r3d_world_to_screen,
+    r3d_yaw_rotate as imm_r3d_yaw_rotate, scroll as imm_scroll, speedlines as imm_speedlines,
+    surface_h as imm_surface_h, surface_w as imm_surface_w, terrain_draw as imm_terrain_draw,
     window_fullscreen as imm_window_fullscreen,
 };
-pub use input::{Input, Key};
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use aurora_gfx::Framebuffer;
-use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::event_loop::EventLoop;
+use winit::window::Window;
 
 /// Build a winit event loop. On the free-unix backends (X11/Wayland) winit panics if the event loop
 /// is created off the main thread, but the flag is just advisory there, so the Aurora runtime runs
@@ -119,214 +114,82 @@ pub(crate) fn new_event_loop() -> Result<EventLoop<()>, winit::error::EventLoopE
     builder.build()
 }
 
-/// Open a window of `width`Ã—`height` (the framebuffer resolution) titled `title`
-/// and run the frame loop until the user closes it (or presses Escape). `frame`
-/// is called once per presented frame with input, delta-seconds, and the
-/// framebuffer to draw into.
-pub fn run(
-    title: &str,
-    width: u32,
-    height: u32,
-    frame: impl FnMut(&Input, f32, &mut Framebuffer) + 'static,
-) -> Result<(), String> {
-    let event_loop = new_event_loop().map_err(|e| format!("event loop: {e}"))?;
-    let mut app = App {
-        title: title.to_string(),
-        width,
-        height,
-        window: None,
-        gfx: None,
-        fb: Framebuffer::new(width, height),
-        input: Input::new(),
-        last: Instant::now(),
-        frame: Box::new(frame),
-    };
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| format!("run: {e}"))
-}
-
 /// A built-in interactive demo: an arrow-key/WASD-controlled box with simple
 /// momentum and wall bounces, drawn each frame. Opens a window and blocks until
-/// closed. Useful as a smoke test that the real-time path works end to end.
+/// closed. Useful as a smoke test that the real-time path works end to end -
+/// and it is the REAL path now: the same `imm` window, the same held-key state
+/// and the same present that every Aurora program uses.
+///
+/// It used to drive a second window implementation (`run` + `App` + `Input` +
+/// `Key` + a second winit event handler) that existed for this function alone.
+/// A smoke test that exercises a copy of the system proves the copy works.
 pub fn demo() -> Result<(), String> {
     use aurora_gfx::Color;
     let (w, h) = (200u32, 150u32);
     let mut x = (w / 2) as f32;
     let mut y = (h / 2) as f32;
     let (mut vx, mut vy) = (48.0f32, 33.0f32);
-    run(
-        "Aurora â€” live window (arrows/WASD move, Esc quits)",
-        w,
-        h,
-        move |input, dt, fb| {
-            let dt = dt.min(0.05); // clamp huge first-frame dt
-            let accel = 320.0;
-            if input.is_down(Key::Left) || input.is_down(Key::A) {
-                vx -= accel * dt;
-            }
-            if input.is_down(Key::Right) || input.is_down(Key::D) {
-                vx += accel * dt;
-            }
-            if input.is_down(Key::Up) || input.is_down(Key::W) {
-                vy -= accel * dt;
-            }
-            if input.is_down(Key::Down) || input.is_down(Key::S) {
-                vy += accel * dt;
-            }
-            x += vx * dt;
-            y += vy * dt;
-            // Bounce off the walls.
-            if x < 4.0 {
-                x = 4.0;
-                vx = vx.abs();
-            }
-            if x > (w - 4) as f32 {
-                x = (w - 4) as f32;
-                vx = -vx.abs();
-            }
-            if y < 4.0 {
-                y = 4.0;
-                vy = vy.abs();
-            }
-            if y > (h - 4) as f32 {
-                y = (h - 4) as f32;
-                vy = -vy.abs();
-            }
 
-            fb.clear(Color::rgb(10, 12, 22));
-            let c = Color::rgb(120, 200, 255);
-            for dy in -3..=3 {
-                for dx in -3..=3 {
-                    fb.set(x as i32 + dx, y as i32 + dy, c);
-                }
-            }
-        },
-    )
-}
+    imm::open(w, h);
+    // Aurora key codes resolved BY NAME, so the demo cannot drift from the one
+    // key table (see `imm::key_code`).
+    let code = |n: &str| imm::key_code(n).ok_or_else(|| format!("no key {n}"));
+    let (left, right, up, down) = (code("Left")?, code("Right")?, code("Up")?, code("Down")?);
+    let (ka, kd, kw, ks) = (code("A")?, code("D")?, code("W")?, code("S")?);
+    let esc = code("Escape")?;
 
-/// The per-frame callback a window is driven by: given this frame's input
-/// and delta time, it draws into the framebuffer that is then presented.
-type FrameFn = Box<dyn FnMut(&Input, f32, &mut Framebuffer)>;
+    let mut fb = Framebuffer::new(w, h);
+    let mut last = Instant::now();
+    loop {
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f32().min(0.05);
+        last = now;
 
-struct App {
-    title: String,
-    width: u32,
-    height: u32,
-    window: Option<Arc<Window>>,
-    gfx: Option<Gfx>,
-    fb: Framebuffer,
-    input: Input,
-    last: Instant,
-    frame: FrameFn,
-}
-
-impl ApplicationHandler for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+        let accel = 320.0;
+        if imm::key_down(left) || imm::key_down(ka) {
+            vx -= accel * dt;
         }
-        let attrs = Window::default_attributes()
-            .with_title(&self.title)
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                self.width * 2,
-                self.height * 2,
-            ));
-        let window = match el.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => {
-                eprintln!("aurora-window: cannot create window: {e}");
-                el.exit();
-                return;
-            }
-        };
-        match Gfx::new(window.clone(), self.width, self.height) {
-            Ok(gfx) => self.gfx = Some(gfx),
-            Err(e) => {
-                eprintln!("aurora-window: GPU init failed: {e}");
-                el.exit();
-                return;
+        if imm::key_down(right) || imm::key_down(kd) {
+            vx += accel * dt;
+        }
+        if imm::key_down(up) || imm::key_down(kw) {
+            vy -= accel * dt;
+        }
+        if imm::key_down(down) || imm::key_down(ks) {
+            vy += accel * dt;
+        }
+        x += vx * dt;
+        y += vy * dt;
+        // Bounce off the walls.
+        if x < 4.0 {
+            x = 4.0;
+            vx = vx.abs();
+        }
+        if x > (w - 4) as f32 {
+            x = (w - 4) as f32;
+            vx = -vx.abs();
+        }
+        if y < 4.0 {
+            y = 4.0;
+            vy = vy.abs();
+        }
+        if y > (h - 4) as f32 {
+            y = (h - 4) as f32;
+            vy = -vy.abs();
+        }
+
+        fb.clear(Color::rgb(10, 12, 22));
+        let c = Color::rgb(120, 200, 255);
+        for dy in -3..=3 {
+            for dx in -3..=3 {
+                fb.set(x as i32 + dx, y as i32 + dy, c);
             }
         }
-        self.window = Some(window);
-        self.last = Instant::now();
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => {
-                self.input.close = true;
-                el.exit();
-            }
-            WindowEvent::Resized(size) => {
-                if let Some(g) = self.gfx.as_mut() {
-                    g.resize(size.width, size.height);
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.input.mouse = (position.x as f32, position.y as f32);
-            }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.input.mouse_down = state == ElementState::Pressed;
-            }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    if let Some(key) = map_key(code) {
-                        self.input
-                            .set_key(key, event.state == ElementState::Pressed);
-                    }
-                    if code == KeyCode::Escape {
-                        el.exit();
-                    }
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                let now = Instant::now();
-                let dt = (now - self.last).as_secs_f32();
-                self.last = now;
-
-                (self.frame)(&self.input, dt, &mut self.fb);
-                self.input.end_frame();
-
-                if let Some(g) = self.gfx.as_mut() {
-                    g.present(&self.fb);
-                }
-            }
-            _ => {}
+        if !imm::present(&fb.rgba()) || imm::key_down(esc) {
+            break;
         }
     }
-
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        // Drive a continuous animation loop.
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
-    }
-}
-
-fn map_key(code: KeyCode) -> Option<Key> {
-    Some(match code {
-        KeyCode::KeyW => Key::W,
-        KeyCode::KeyA => Key::A,
-        KeyCode::KeyS => Key::S,
-        KeyCode::KeyD => Key::D,
-        KeyCode::KeyQ => Key::Q,
-        KeyCode::KeyE => Key::E,
-        KeyCode::KeyR => Key::R,
-        KeyCode::KeyF => Key::F,
-        KeyCode::ArrowUp => Key::Up,
-        KeyCode::ArrowDown => Key::Down,
-        KeyCode::ArrowLeft => Key::Left,
-        KeyCode::ArrowRight => Key::Right,
-        KeyCode::Space => Key::Space,
-        KeyCode::Enter => Key::Enter,
-        KeyCode::Escape => Key::Escape,
-        _ => return None,
-    })
+    Ok(())
 }
 
 /// wgpu surface + a blit pipeline that presents the CPU framebuffer texture,
@@ -350,117 +213,15 @@ pub(crate) struct Gfx {
     /// The renderer's type, not a private one, because `r3d_capture` composites
     /// the same overlay offscreen and the two must be the same pass.
     hud: aurora_render3d::HudOverlay,
-    /// Procedural speed/wind lines overlay (a uniform-driven fullscreen pass).
-    sl_pipeline: wgpu::RenderPipeline,
-    sl_bind_group: wgpu::BindGroup,
-    sl_buf: wgpu::Buffer,
-    /// Damage feedback overlay (low-health vignette + directional hit glow).
-    dmg_pipeline: wgpu::RenderPipeline,
-    dmg_bind_group: wgpu::BindGroup,
-    dmg_buf: wgpu::Buffer,
-    /// Offscreen colour target the 3D scene renders into, so the blur pass has a
-    /// texture to sample. Then a fullscreen blur/blit pass copies it to the surface.
-    post_tex: wgpu::Texture,
-    post_view: wgpu::TextureView,
-    post_w: u32,
-    post_h: u32,
-    blur_pipeline: wgpu::RenderPipeline,
-    blur_bind_group: wgpu::BindGroup,
-    blur_sampler: wgpu::Sampler,
-    blur_buf: wgpu::Buffer,
 }
 
-// Procedural radial speed/wind lines: soft, diffuse white streaks anchored at the
-// screen edges, fading to a clear centre. Driven by a wind intensity + time uniform.
-const SPEEDLINES_WGSL: &str = r#"
-struct SL { wind: f32, time: f32, aspect: f32, pad: f32 };
-@group(0) @binding(0) var<uniform> u: SL;
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> VOut {
-    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    var o: VOut;
-    let xy = p[i];
-    o.pos = vec4<f32>(xy, 0.0, 1.0);
-    o.uv = vec2<f32>(xy.x * 0.5 + 0.5, 1.0 - (xy.y * 0.5 + 0.5));
-    return o;
-}
-// Periodic value noise over the circle (so streaks are IRREGULAR, no seam at +-pi).
-fn hashp(n: f32, period: f32) -> f32 {
-    let m = n - floor(n / period) * period;
-    return fract(sin(m * 17.23) * 43758.5453);
-}
-fn vnoisep(x: f32, period: f32) -> f32 {
-    let i = floor(x);
-    let f = fract(x);
-    let w = f * f * (3.0 - 2.0 * f);
-    return mix(hashp(i, period), hashp(i + 1.0, period), w);
-}
-@fragment
-fn fs(in: VOut) -> @location(0) vec4<f32> {
-    var p = in.uv * 2.0 - 1.0;
-    p.x = p.x * u.aspect;
-    let r = length(p);
-    let a = atan2(p.y, p.x);
-    let ta = a / 6.2831853 + 0.5;          // 0..1 around the circle
-    // Irregular multi-scale angular streaks (value noise -> random widths/spacing).
-    var s = vnoisep(ta * 23.0, 23.0) * 0.6
-          + vnoisep(ta * 57.0, 57.0) * 0.3
-          + vnoisep(ta * 131.0, 131.0) * 0.1;
-    s = pow(clamp(s, 0.0, 1.0), 9.5);      // high contrast -> crisp, defined streaks
-    s = s * (0.7 + 0.3 * sin(u.time * 2.0 + ta * 60.0));   // subtle shimmer
-    // Clear centre, ramping to the edges; wind pushes the inner edge inward (longer).
-    // Per-angle noise varies how far IN each streak reaches, so lengths are irregular.
-    let lenvar = vnoisep(ta * 19.0, 19.0);
-    let inner = 1.0 - 0.6 * u.wind * (0.4 + 0.6 * lenvar);
-    let radial = smoothstep(inner, 1.25, r);
-    // Per-angle brightness so some streaks are much stronger than others (irregular).
-    let intvar = 0.35 + 1.0 * vnoisep(ta * 13.0, 13.0);
-    let alpha = clamp(s * radial * intvar * u.wind * 5.2, 0.0, 1.0);
-    return vec4<f32>(1.0, 1.0, 1.0, alpha);
-}
-"#;
-
-// Damage feedback: a red low-health vignette (edges, scaled by `vig`) plus a
-// directional red glow at the edge in the hit direction (`dir`, scaled by `hit`).
-const DAMAGE_WGSL: &str = r#"
-struct DMG { vig: f32, hit: f32, dirx: f32, diry: f32, aspect: f32, oc: f32, p1: f32, p2: f32 };
-@group(0) @binding(0) var<uniform> u: DMG;
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> VOut {
-    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    var o: VOut;
-    let xy = p[i];
-    o.pos = vec4<f32>(xy, 0.0, 1.0);
-    o.uv = vec2<f32>(xy.x * 0.5 + 0.5, 1.0 - (xy.y * 0.5 + 0.5));
-    return o;
-}
-@fragment
-fn fs(in: VOut) -> @location(0) vec4<f32> {
-    let p = in.uv * 2.0 - 1.0;
-    let pa = vec2<f32>(p.x * u.aspect, p.y);
-    let r = length(pa);
-    // Low-health vignette: red glow at the edges, stronger as vig rises.
-    let vig = smoothstep(0.35, 1.15, r) * u.vig;
-    // Directional hit glow: a red cone at the edge pointing at the attacker.
-    var dirg = 0.0;
-    if (u.hit > 0.001 && length(p) > 0.001) {
-        let pd = p / length(p);
-        let d = dot(pd, vec2<f32>(u.dirx, u.diry));
-        dirg = pow(max(d, 0.0), 3.0) * smoothstep(0.15, 1.1, r) * u.hit;
-    }
-    let dmg_a = clamp(vig + dirg, 0.0, 1.0);
-    // Overclock: gently DARKEN the surroundings (a bit more at the edges) so glowing
-    // enemies pop - a Reyna/Empress-style highlight rather than a full screen tint.
-    let oc_a = clamp(u.oc * (0.22 + 0.12 * smoothstep(0.2, 1.25, r)), 0.0, 1.0);
-    let tot = dmg_a + oc_a;
-    if (tot < 0.001) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
-    // red damage tint + near-black overclock dim, blended by weight.
-    let col = (vec3<f32>(0.92, 0.06, 0.06) * dmg_a + vec3<f32>(0.02, 0.02, 0.05) * oc_a) / tot;
-    return vec4<f32>(col, clamp(tot, 0.0, 1.0));
-}
-"#;
+// The speed lines, the damage/overclock feedback and the paused-menu blur used to
+// be five pipelines and three WGSL programs RIGHT HERE, private to the live
+// surface path. They are `aurora_render3d::PostFx` now, one level down, so the
+// offscreen capture composites exactly what the window composites instead of
+// compositing nothing - which is what it did, measurably: image_diff was 0.0
+// between a capture with every overlay at full strength and one with them all
+// off. Dependencies point down, so the parameters travel on the Scene.
 
 const BLIT_WGSL: &str = r#"
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
@@ -481,40 +242,6 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     // coverage over anything - force opaque. Without this a 2D game that
     // cleared its background would present a transparent frame.
     return vec4<f32>(textureSample(tex, samp, in.uv).rgb, 1.0);
-}
-"#;
-
-// Fullscreen blur of the rendered scene. Samples a 24-tap golden-angle spiral disc
-// (linear filtering) at a uniform-driven pixel radius. At radius 0 it is a plain copy,
-// so the scene looks identical when the blur is off. Used for the paused/menu backdrop.
-const BLUR_WGSL: &str = r#"
-struct BL { radius: f32, texx: f32, texy: f32, pad: f32 };
-@group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
-@group(0) @binding(2) var<uniform> u: BL;
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> VOut {
-    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    var o: VOut;
-    let xy = p[i];
-    o.pos = vec4<f32>(xy, 0.0, 1.0);
-    o.uv = vec2<f32>(xy.x * 0.5 + 0.5, 1.0 - (xy.y * 0.5 + 0.5));
-    return o;
-}
-@fragment
-fn fs(in: VOut) -> @location(0) vec4<f32> {
-    if (u.radius < 0.25) { return textureSampleLevel(tex, samp, in.uv, 0.0); }
-    var acc = vec3<f32>(0.0);
-    let texel = vec2<f32>(u.texx, u.texy);
-    for (var k: i32 = 0; k < 24; k = k + 1) {
-        let fk = f32(k);
-        let ang = fk * 2.39996323;                       // golden angle -> even spread
-        let rad = sqrt((fk + 0.5) / 24.0) * u.radius;    // even disc coverage
-        let off = vec2<f32>(cos(ang), sin(ang)) * rad * texel;
-        acc = acc + textureSampleLevel(tex, samp, in.uv + off, 0.0).rgb;
-    }
-    return vec4<f32>(acc / 24.0, 1.0);
 }
 "#;
 
@@ -690,245 +417,6 @@ impl Gfx {
         // HUD overlay: the renderer's shared pass (see `aurora_render3d::hud`).
         let hud = aurora_render3d::HudOverlay::new(&device, format, tex_w, tex_h);
 
-        // Speed/wind lines: a uniform-driven procedural fullscreen pass (alpha-blended).
-        let sl_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("speedlines"),
-            source: wgpu::ShaderSource::Wgsl(SPEEDLINES_WGSL.into()),
-        });
-        let sl_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("speedlines-uniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let sl_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("speedlines"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let sl_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("speedlines"),
-            bind_group_layouts: &[&sl_layout],
-            push_constant_ranges: &[],
-        });
-        let sl_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("speedlines"),
-            layout: Some(&sl_pl),
-            vertex: wgpu::VertexState {
-                module: &sl_module,
-                entry_point: "vs",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sl_module,
-                entry_point: "fs",
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let sl_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("speedlines"),
-            layout: &sl_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: sl_buf.as_entire_binding(),
-            }],
-        });
-
-        // Damage feedback overlay (same uniform-driven fullscreen pattern).
-        let dmg_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("damage"),
-            source: wgpu::ShaderSource::Wgsl(DAMAGE_WGSL.into()),
-        });
-        let dmg_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("damage-uniform"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dmg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("damage"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let dmg_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("damage"),
-            bind_group_layouts: &[&dmg_layout],
-            push_constant_ranges: &[],
-        });
-        let dmg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("damage"),
-            layout: Some(&dmg_pl),
-            vertex: wgpu::VertexState {
-                module: &dmg_module,
-                entry_point: "vs",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &dmg_module,
-                entry_point: "fs",
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let dmg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("damage"),
-            layout: &dmg_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: dmg_buf.as_entire_binding(),
-            }],
-        });
-
-        // Offscreen scene target + fullscreen blur/blit pass (the paused/menu backdrop).
-        let (post_w, post_h) = (config.width.max(1), config.height.max(1));
-        let post_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("post-scene"),
-            size: wgpu::Extent3d {
-                width: post_w,
-                height: post_h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let post_view = post_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let blur_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("blur"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let blur_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("blur"),
-            source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
-        });
-        let blur_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("blur-uniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("blur"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("blur"),
-            bind_group_layouts: &[&blur_layout],
-            push_constant_ranges: &[],
-        });
-        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("blur"),
-            layout: Some(&blur_pl),
-            vertex: wgpu::VertexState {
-                module: &blur_module,
-                entry_point: "vs",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &blur_module,
-                entry_point: "fs",
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let blur_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blur"),
-            layout: &blur_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&post_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&blur_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: blur_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         Ok(Gfx {
             surface,
             device,
@@ -941,20 +429,6 @@ impl Gfx {
             tex_h,
             scene: None,
             hud,
-            sl_pipeline,
-            sl_bind_group,
-            sl_buf,
-            dmg_pipeline,
-            dmg_bind_group,
-            dmg_buf,
-            post_tex,
-            post_view,
-            post_w,
-            post_h,
-            blur_pipeline,
-            blur_bind_group,
-            blur_sampler,
-            blur_buf,
         })
     }
 
@@ -1022,91 +496,28 @@ impl Gfx {
         self.tex_h = h;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
+    /// Present the 3D scene to the surface: the scene, its post-process, then
+    /// the HUD on top.
+    ///
+    /// The middle step used to be five inline render passes right here, which is
+    /// why the offscreen capture - which cannot reach into this function -
+    /// composited none of them. It is `Scene::render_composited` now, one level
+    /// down, and `r3d_capture` calls the same thing.
     fn present_scene(
         &mut self,
         hud_rgba: &[u8],
         hud_w: u32,
         hud_h: u32,
-        sl_wind: f32,
-        sl_time: f32,
-        dmg_vig: f32,
-        dmg_hit: f32,
-        dmg_dx: f32,
-        dmg_dy: f32,
-        dmg_oc: f32,
-        blur: f32,
+        postfx: aurora_render3d::PostFxParams,
     ) {
         let (w, h) = (self.config.width.max(1), self.config.height.max(1));
-        // Keep the offscreen scene target sized to the surface, recreating its bind group
-        // so the blur pass samples a matching texture.
-        if w != self.post_w || h != self.post_h {
-            self.post_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("post-scene"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.config.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            self.post_view = self
-                .post_tex
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            self.blur_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("blur"),
-                layout: &self.blur_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.post_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.blur_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.blur_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            self.post_w = w;
-            self.post_h = h;
-        }
-        // Blur uniform: radius in pixels + texel size.
-        let mut blu = [0u8; 16];
-        blu[0..4].copy_from_slice(&blur.to_ne_bytes());
-        blu[4..8].copy_from_slice(&(1.0f32 / w as f32).to_ne_bytes());
-        blu[8..12].copy_from_slice(&(1.0f32 / h as f32).to_ne_bytes());
-        self.queue.write_buffer(&self.blur_buf, 0, &blu);
-        // Update the speed-lines uniform (wind, time, aspect).
-        let aspect = w as f32 / h.max(1) as f32;
-        let mut slu = [0u8; 16];
-        slu[0..4].copy_from_slice(&sl_wind.to_ne_bytes());
-        slu[4..8].copy_from_slice(&sl_time.to_ne_bytes());
-        slu[8..12].copy_from_slice(&aspect.to_ne_bytes());
-        self.queue.write_buffer(&self.sl_buf, 0, &slu);
-        // Update the damage uniform (vig, hit, dir, aspect).
-        let mut dmu = [0u8; 32];
-        dmu[0..4].copy_from_slice(&dmg_vig.to_ne_bytes());
-        dmu[4..8].copy_from_slice(&dmg_hit.to_ne_bytes());
-        dmu[8..12].copy_from_slice(&dmg_dx.to_ne_bytes());
-        dmu[12..16].copy_from_slice(&dmg_dy.to_ne_bytes());
-        dmu[16..20].copy_from_slice(&aspect.to_ne_bytes());
-        dmu[20..24].copy_from_slice(&dmg_oc.to_ne_bytes());
-        self.queue.write_buffer(&self.dmg_buf, 0, &dmu);
-        if let Some(scene) = self.scene.as_mut() {
-            scene.resize(&self.device, w, h);
-        } else {
-            return;
+        let format = self.config.format;
+        match self.scene.as_mut() {
+            Some(scene) => {
+                scene.resize(&self.device, w, h);
+                *scene.postfx_mut() = postfx;
+            }
+            None => return,
         }
         // Upload the HUD framebuffer for the overlay pass. It sizes itself to
         // what the game gave us, so a HUD can track the live window.
@@ -1132,71 +543,10 @@ impl Gfx {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        // Render the 3D scene into the offscreen target, then a fullscreen pass copies it
-        // to the surface - blurred when `blur` > 0 (paused/menu), an exact copy otherwise.
         if let Some(scene) = self.scene.as_mut() {
-            scene.render(&self.device, &self.queue, &mut enc, &self.post_view);
+            scene.render_composited(&self.device, &self.queue, &mut enc, &view, format, w, h);
         }
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("blur"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &self.blur_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        // Speed/wind lines pass (over the 3D, under the HUD) when wind is active.
-        if sl_wind > 0.001 {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("speedlines"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.sl_pipeline);
-            pass.set_bind_group(0, &self.sl_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        // Damage feedback pass (red vignette + hit glow + gold overclock) when active.
-        if dmg_vig > 0.001 || dmg_hit > 0.001 || dmg_oc > 0.001 {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("damage"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.dmg_pipeline);
-            pass.set_bind_group(0, &self.dmg_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        // HUD overlay pass (load the 3D result, blend the HUD on top).
+        // HUD overlay pass (load the composited result, blend the HUD on top).
         if has_hud {
             self.hud.composite(&mut enc, &view);
         }
@@ -1240,10 +590,6 @@ impl Gfx {
             self.config.height = h;
             self.surface.configure(&self.device, &self.config);
         }
-    }
-
-    fn present(&mut self, fb: &Framebuffer) {
-        self.present_rgba(&fb.rgba(), fb.width(), fb.height());
     }
 
     /// Present tightly-packed RGBA8 bytes for a `w` x `h` framebuffer.

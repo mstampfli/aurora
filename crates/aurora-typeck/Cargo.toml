@@ -14,3 +14,4 @@ aurora-abi.workspace = true
 
 [dev-dependencies]
 aurora-parser.workspace = true
+aurora-std.workspace = true

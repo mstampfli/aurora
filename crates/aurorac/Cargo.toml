@@ -16,7 +16,6 @@ aurora-lexer.workspace = true
 aurora-parser.workspace = true
 aurora-check.workspace = true
 aurora-typeck.workspace = true
-aurora-interp.workspace = true
 aurora-codegen.workspace = true
 aurora-gfx.workspace = true
 aurora-shader.workspace = true

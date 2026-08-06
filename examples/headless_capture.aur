@@ -19,7 +19,7 @@ fn main() {
     let mut captured_early = 0
     let mut captured_late = 0
 
-    while r3d_present() == 1 {
+    while r3d_present() {
         let dt = frame_dt()
 
         // Injected input drives the sim exactly like a player would:

@@ -212,12 +212,16 @@ version = "0.1.0"
 dependencies = [
  "aurora-abi",
  "aurora-ast",
+ "aurora-check",
+ "aurora-fault",
  "aurora-gfx",
+ "aurora-interp",
  "aurora-lexer",
  "aurora-parser",
  "aurora-runtime",
  "aurora-span",
  "aurora-std",
+ "aurora-typeck",
  "cranelift",
  "cranelift-jit",
  "cranelift-module",
@@ -250,6 +254,10 @@ version = "0.1.0"
 dependencies = [
  "aurora-runtime",
 ]
+
+[[package]]
+name = "aurora-fault"
+version = "0.1.0"
 
 [[package]]
 name = "aurora-fixtures"
@@ -339,6 +347,7 @@ version = "0.1.0"
 dependencies = [
  "aurora-abi",
  "aurora-audio",
+ "aurora-fault",
  "aurora-gfx",
  "aurora-gpu",
  "aurora-net",
@@ -390,6 +399,7 @@ dependencies = [
  "aurora-lexer",
  "aurora-parser",
  "aurora-span",
+ "aurora-std",
  "aurora-types",
 ]
 
@@ -426,7 +436,6 @@ dependencies = [
  "aurora-diag",
  "aurora-gfx",
  "aurora-gpu",
- "aurora-interp",
  "aurora-lexer",
  "aurora-parser",
  "aurora-runtime",

@@ -1,30 +1,36 @@
-//! Every shipped example must lower to native code with NO stubbed function.
+//! Every shipped example must pass `aurorac check`, and must lower to native
+//! code with NO stubbed function.
 //!
-//! A body that fails to lower is replaced with a stub returning 0, so a
-//! regression here does not surface as a build failure: it surfaces as a
-//! program that runs and quietly computes nothing. This test compiles each
-//! example (it never executes one, so nothing can open a window) and reports the
-//! offending function names and reasons.
+//! Two properties, two ratchets, because they fail differently. An example that
+//! does not TYPE-CHECK is the one a reader copies out of the README and cannot
+//! compile; six of the twenty-three were in that state, three of them named in
+//! `docs/04` as the reference. An example that does not LOWER is worse and
+//! quieter: a body that fails to lower is replaced with a stub returning 0, so it
+//! surfaces as a program that runs and computes nothing.
 //!
-//! [`KNOWN_STUBBED`] lists the examples that do NOT compile cleanly today; they
-//! are pre-existing gaps, not regressions. The list is a ratchet: a new example
-//! is covered automatically, and an example that starts compiling cleanly fails
+//! Both lists are ratchets in the shape of `documentation_debt_only_shrinks`: a
+//! new example is covered automatically, and an example that starts passing fails
 //! the test until it is removed from the list, so the debt can only shrink.
+//!
+//! Neither test ever EXECUTES an example, so nothing can open a window.
 
 use std::path::{Path, PathBuf};
 
+/// Examples that do not pass the static checks yet, and why.
+///
+/// Do not grow this list. `README.md` points at it rather than restating what is
+/// in it, so this is the one place the state of the examples is written down.
+///
+/// It is EMPTY, and it has been non-empty exactly once: `headless_capture`,
+/// `mp_shooter3d` and `shooter3d` all wrote the condition form the reference
+/// documents - `while r3d_present() { }` and `if key_down(..)` - which was
+/// `E0300: expected bool, found i64` until the predicate rows of the ABI table
+/// carried `Ty::Bool`. Three of the twenty-three shipped examples, all three named
+/// in `docs/04` as the reference, and nothing ran `aurorac check` over them.
+const KNOWN_UNCHECKED: &[(&str, &str)] = &[];
+
 /// Examples with a known-stubbed function, and why. Do not grow this list.
-const KNOWN_STUBBED: &[(&str, &str)] = &[
-    // Spec showcases written ahead of the backend.
-    (
-        "netcode.aur",
-        "uses region/field forms the backend does not lower yet",
-    ),
-    (
-        "spinner.aur",
-        "uses the unimplemented `App` API and `Transform::rotate`",
-    ),
-];
+const KNOWN_STUBBED: &[(&str, &str)] = &[];
 
 fn examples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -33,8 +39,8 @@ fn examples_dir() -> PathBuf {
         .join("examples")
 }
 
-#[test]
-fn every_example_lowers_with_no_stubbed_functions() {
+/// Every `examples/*.aur`, sorted, with its file name.
+fn examples() -> Vec<(String, PathBuf)> {
     let dir = examples_dir();
     let mut sources: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
@@ -43,17 +49,64 @@ fn every_example_lowers_with_no_stubbed_functions() {
         .collect();
     sources.sort();
     assert!(
-        !sources.is_empty(),
-        "no examples found in {}",
+        sources.len() > 15,
+        "only {} examples found in {} - the sweep has stopped finding them, and \
+         both tests in this file would pass by looking at nothing",
+        sources.len(),
         dir.display()
     );
+    sources
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+        .collect()
+}
 
+/// `README.md` says every capability is backed by a runnable example. This is
+/// what makes that enforced rather than asserted.
+///
+/// It runs exactly what `aurorac check` runs - the user's source plus the
+/// prelude, through the parser, `aurora-check` and `aurora-typeck` - so an
+/// example cannot pass here and fail at the command line.
+#[test]
+fn every_example_passes_the_static_checks() {
     let mut regressions: Vec<String> = Vec::new();
-    for path in &sources {
-        let src = std::fs::read_to_string(path).expect("read example");
+    for (name, path) in examples() {
+        let src = std::fs::read_to_string(&path).expect("read example");
+        let (module, mut diags) = aurora_parser::parse_str(&aurora_std::with_std(&src));
+        diags.extend(aurora_check::check(&module));
+        diags.extend(aurora_typeck::check_types(&module));
+        let errors: Vec<String> = diags
+            .iter()
+            .filter(|d| d.is_error())
+            .map(|d| d.message.clone())
+            .collect();
+
+        match KNOWN_UNCHECKED.iter().find(|(n, _)| *n == name) {
+            Some((_, why)) if errors.is_empty() => regressions.push(format!(
+                "{name}: passes `aurorac check` now ({why}) - remove it from KNOWN_UNCHECKED"
+            )),
+            Some(_) => {}
+            None => {
+                for e in errors {
+                    regressions.push(format!("{name}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(
+        regressions.is_empty(),
+        "examples do not pass `aurorac check`:\n  {}",
+        regressions.join("\n  ")
+    );
+}
+
+#[test]
+fn every_example_lowers_with_no_stubbed_functions() {
+    let mut regressions: Vec<String> = Vec::new();
+    for (name, path) in examples() {
+        let src = std::fs::read_to_string(&path).expect("read example");
         // The same program the driver compiles: user source plus the prelude.
         let (module, diags) = aurora_parser::parse_str(&aurora_std::with_std(&src));
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(
             !diags.iter().any(|d| d.is_error()),
             "{name}: example does not parse: {diags:?}"
