@@ -826,3 +826,26 @@ fn an_inline_builtin_result_is_typed() {
     );
     assert!(ok.is_empty(), "correct uses must still check, got {ok:?}");
 }
+
+/// A `where` filter is an expression that RUNS, once per candidate row, and
+/// until this test it was typechecked by NOTHING: `ExprKind::Query(_)` threw the
+/// whole `QueryExpr` away, so no pass in this crate ever saw the filter.
+///
+/// It cost nothing while codegen also ignored the filter - an unchecked
+/// expression that is never lowered is inert. Once codegen started lowering it,
+/// the same expression went straight into the JIT unchecked, and
+/// `for p in query<&Pos> where totally_undefined_fn(p.x) {}` made `aurorac
+/// check` exit 0 with "no errors" and `aurorac run` exit 1 with "cannot find
+/// function ... run `aurorac check` for the source location" - the compiler
+/// telling the user to run the tool that had just approved the program. That is
+/// the sentence rule 16 exists to make unspeakable.
+#[test]
+fn a_where_filter_is_typechecked() {
+    let errs = errors(
+        "component Pos { x: i64 }\nfn main() { for p in query<&Pos> where totally_undefined_fn(p.x) { } }",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("totally_undefined_fn")),
+        "a `where` filter was not typechecked at all; got {errs:?}"
+    );
+}

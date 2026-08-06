@@ -968,6 +968,13 @@ impl Typeck {
                 let elem = self.iter_elem_ty(iter);
                 self.push();
                 self.check_pat(pat, &elem);
+                // A `where` filter runs once per candidate row WITH THE LOOP
+                // BINDING IN SCOPE, so it is checked here - after `check_pat`
+                // has bound the pattern, and inside the same scope - and not at
+                // the query expression below, where the row has no name yet.
+                if let ExprKind::Query(q) = &iter.kind {
+                    self.check_query_filter(q);
+                }
                 self.check_block_no_scope(body);
                 self.pop();
                 Ty::Unit
@@ -995,7 +1002,15 @@ impl Typeck {
                 self.pop();
                 Ty::Fn(param_tys, Box::new(ret))
             }
-            ExprKind::Query(_) => Ty::named("Query"),
+            // The `_` that used to be here is why a `where` filter was
+            // typechecked by nothing at all: it threw away the whole
+            // `QueryExpr`. A query reached in expression position rather than as
+            // a `for` iterator still carries a filter, and that filter is still
+            // an expression that runs.
+            ExprKind::Query(q) => {
+                self.check_query_filter(q);
+                Ty::named("Query")
+            }
             ExprKind::Spawn(args) => {
                 for a in args {
                     self.infer(&a.value);
@@ -1140,6 +1155,24 @@ impl Typeck {
         } else {
             self.expect(span, a, b, "arithmetic operands");
             Ty::Error
+        }
+    }
+
+    /// Typecheck a query's `where` filter.
+    ///
+    /// A filter is an ordinary expression that RUNS, once per candidate row, and
+    /// it must answer `bool` - so it is checked exactly like any other
+    /// condition. It reached this crate through neither: the `ExprKind::Query`
+    /// arm discarded the whole `QueryExpr`, and `iter_elem_ty` reads the element
+    /// type off the syntax and returns before `infer` is ever called on the
+    /// query. `grep -rn filter crates/aurora-typeck/src` had zero hits on it.
+    ///
+    /// aurora-check DID walk the filter the whole time (`walk.rs`, `moves.rs`),
+    /// which is why the gap survived: the expression was visited by the borrow
+    /// and move checkers and by nothing that judged its TYPE.
+    fn check_query_filter(&mut self, q: &QueryExpr) {
+        if let Some(f) = &q.filter {
+            self.check_cond(f);
         }
     }
 
