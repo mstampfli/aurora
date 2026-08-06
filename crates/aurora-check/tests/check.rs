@@ -1328,3 +1328,38 @@ fn a_system_may_still_reach_what_the_batch_really_shares() {
         );
     }
 }
+
+/// A closure that escapes its frame is E0320. The capture analysis behind it
+/// filtered every name the body READS against a FLAT set of every name the body
+/// BINDS, so a binding anywhere silenced the capture of the outer name it
+/// shadows - and a missed capture is a false ACCEPT, which is the unsafe
+/// direction: the escaping closure is allowed and holds a dangling frame.
+///
+/// The walk order was already right (`let` visits its initialiser before
+/// binding); the flat set threw that away afterwards.
+#[test]
+fn a_shadowing_let_does_not_hide_a_capture() {
+    let ctl = check_src("fn make(s: i64) -> fn() -> i64 { || s }");
+    assert!(
+        ctl.iter().any(|e| e.contains("cannot be returned")),
+        "control did not fire, so this test proves nothing: {ctl:?}"
+    );
+    let errs = check_src("fn make(s: i64) -> fn() -> i64 { || { let s = s \n s } }");
+    assert!(
+        errs.iter().any(|e| e.contains("cannot be returned")),
+        "a shadowing `let` hid the capture of `s`: {errs:?}"
+    );
+}
+
+/// The same hole reached through a CLOSED block rather than a shadowing `let`:
+/// `s` is bound inside an inner block that has already ended, so it cannot
+/// possibly shadow the read that follows it - but a flat set does not know that
+/// a scope ever closes.
+#[test]
+fn a_binding_in_a_closed_block_does_not_hide_a_later_capture() {
+    let errs = check_src("fn make(s: i64) -> fn() -> i64 { || { { let s = 1 \n s } \n s } }");
+    assert!(
+        errs.iter().any(|e| e.contains("cannot be returned")),
+        "a binding in a CLOSED block hid the capture of `s`: {errs:?}"
+    );
+}
