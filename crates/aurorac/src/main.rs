@@ -94,13 +94,28 @@ fn split_argv(args: &[String]) -> Argv {
 fn build_opts_from(flags: &[String]) -> Result<aurora_codegen::BuildOpts, String> {
     let mut opts = aurora_codegen::BuildOpts::release();
     for f in flags {
-        match f.as_str() {
-            "--release" => opts.profile = aurora_codegen::Profile::Release,
-            "--debug" => opts.profile = aurora_codegen::Profile::Debug,
-            other => return Err(format!("unknown option `{other}`")),
+        if !apply_build_flag(&mut opts, f) {
+            return Err(format!("unknown option `{f}`"));
         }
     }
     Ok(opts)
+}
+
+/// Apply one build flag, answering whether it was one.
+///
+/// ONE place, because `build` parses its arguments by walking an index (it has
+/// to interleave `-o` and the path) while everything else folds over a flag
+/// list. Two matches over the same flag names is two things that must agree,
+/// and the way that fails is a flag which works for `run` and is rejected by
+/// `build` - or worse, accepted by both and honoured by one.
+fn apply_build_flag(opts: &mut aurora_codegen::BuildOpts, f: &str) -> bool {
+    match f {
+        "--release" => opts.profile = aurora_codegen::Profile::Release,
+        "--debug" => opts.profile = aurora_codegen::Profile::Debug,
+        "--trace" => opts.trace = true,
+        _ => return false,
+    }
+    true
 }
 
 fn run_cli() -> ExitCode {
@@ -158,7 +173,7 @@ fn run_cli() -> ExitCode {
                 Ok(o) => o,
                 Err(e) => {
                     eprintln!("run: {e}");
-                    eprintln!("usage: aurorac run [--debug|--release] <file> [args...]");
+                    eprintln!("usage: aurorac run [--debug|--release] [--trace] <file> [args...]");
                     return ExitCode::from(2);
                 }
             };
@@ -269,7 +284,7 @@ fn run_cli() -> ExitCode {
                 "  aurorac lower <file>    check, then LOWER it - fails on a stubbed function"
             );
             println!(
-                "  aurorac run [--debug|--release] <file> [args...]  check, compile `main` & run"
+                "  aurorac run [--debug|--release] [--trace] <file> [args...]  check, compile `main` & run"
             );
             println!("                          (flags BEFORE the file are the compiler's;");
             println!("                           args AFTER it go to the PROGRAM: sys_arg)");
@@ -277,10 +292,13 @@ fn run_cli() -> ExitCode {
                 "  aurorac native <file>   compile `main` to native code & run (no interpreter)"
             );
             println!(
-                "  aurorac build [--debug|--release] <file> [-o <out>]  standalone executable"
+                "  aurorac build [--debug|--release] [--trace] <file> [-o <out>]  standalone executable"
             );
             println!("                          --release (default): optimized, arithmetic wraps");
             println!("                          --debug: unoptimized, verified, overflow aborts");
+            println!(
+                "                          --trace: record every component write, readable with `trace_len`/`trace_at`"
+            );
             println!("  aurorac jit <file> <fn> [args]  compile a fn to native code & run");
             println!("  aurorac render <out.ppm>        render a demo scene (CPU rasterizer)");
             println!("  aurorac wgsl <file>             lower @vertex/@fragment fns to WGSL");
@@ -1282,15 +1300,10 @@ fn cmd_build(path: &str, flags: &[String], rest: &[String]) -> ExitCode {
                     i += 2;
                     continue;
                 }
-                eprintln!("usage: aurorac build [--debug|--release] <file> [-o <out>]");
+                eprintln!("usage: aurorac build [--debug|--release] [--trace] <file> [-o <out>]");
                 return ExitCode::from(2);
             }
-            "--release" => {
-                opts.profile = aurora_codegen::Profile::Release;
-                i += 1;
-            }
-            "--debug" => {
-                opts.profile = aurora_codegen::Profile::Debug;
+            other if apply_build_flag(&mut opts, other) => {
                 i += 1;
             }
             other => {
