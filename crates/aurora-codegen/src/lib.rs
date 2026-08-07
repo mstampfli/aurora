@@ -576,6 +576,162 @@ fn bitcast_to_i64(b: &mut FunctionBuilder, v: Value, cty: &Cty) -> Value {
 /// Also used for SYSTEM names in a trace record. One scheme rather than two:
 /// the record says which field an id belongs to, so the namespaces cannot be
 /// confused, and a second hash would be a second thing to keep in agreement.
+/// The component and field an indexed write belongs to - `s.hit[i] = x` is a
+/// write to `Sfx.hit`.
+///
+/// A `let ... else` rather than a `match` with a catch-all, and not to dodge
+/// `exprkind_catch_alls_only_shrink`: that guard exists so a WALKER cannot
+/// silently skip a new AST form. This is a "is it this shape" predicate, where
+/// every other shape correctly answers "no name for it" - there is no arm to go
+/// stale, because there are no arms.
+fn element_owner(l: &Locals, env: &Env, base: &Expr) -> Option<(String, String)> {
+    let ExprKind::Field { base: inner, field } = &base.kind else {
+        return None;
+    };
+    let comp = component_named_by(l, env, inner)?;
+    Some((comp, field_trace_name(field)))
+}
+
+/// The COMPONENT an expression names, if it names one directly.
+///
+/// Only the simple case - a binding whose type is a component struct, which is
+/// what a query loop gives (`for b in query<&mut Sfx>`). That is enough for
+/// `b.hit[i] = x` to say which component it wrote, and anything more elaborate
+/// records nothing rather than guessing wrong.
+fn component_named_by(l: &Locals, env: &Env, e: &Expr) -> Option<String> {
+    let ExprKind::Path(p) = &e.kind else {
+        return None;
+    };
+    if p.segments.len() != 1 {
+        return None;
+    }
+    let (_, cty) = l.scope.get(&p.segments[0].ident.name)?;
+    let Cty::Struct(sname) = cty else {
+        return None;
+    };
+    env.components.contains(sname).then(|| sname.clone())
+}
+
+/// A field's name as the trace records it.
+///
+/// A tuple element has no identifier, so it is recorded as `.N` - a form no
+/// identifier can collide with. One home for this, because the scalar and
+/// aggregate write paths must agree on what a field is called or the same field
+/// hashes to two different ids depending on its type.
+fn field_trace_name(field: &aurora_ast::FieldAccess) -> String {
+    match field {
+        aurora_ast::FieldAccess::Named(n) => n.name.clone(),
+        aurora_ast::FieldAccess::Index(i) => format!(".{i}"),
+    }
+}
+
+/// What a traced aggregate write needs between "before" and "after".
+///
+/// `None` when there is nothing to trace - the flag is off, this is not a
+/// component, or there is no entity in scope - so the call sites stay two plain
+/// lines rather than two nested `if`s.
+struct AggTrace {
+    sysid: Value,
+    compid: Value,
+    fieldid: Value,
+    ent: Value,
+    addr: Value,
+    len: Value,
+    before: Value,
+}
+
+/// Hash the bytes a component's aggregate field or element occupies, BEFORE the
+/// copy that is about to overwrite them.
+#[allow(clippy::too_many_arguments)]
+fn trace_agg_setup(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    l: &Locals,
+    env: &Env,
+    cty: &Cty,
+    ptr: Value,
+    off: u32,
+    fcty: &Cty,
+    field_name: &str,
+) -> Option<AggTrace> {
+    if !env.trace {
+        return None;
+    }
+    let Cty::Struct(sname) = cty else {
+        return None;
+    };
+    if !env.components.contains(sname) {
+        return None;
+    }
+    let ent = l.cur_entity?;
+    let sname = sname.as_str();
+    let addr = if off == 0 {
+        ptr
+    } else {
+        b.ins().iadd_imm(ptr, off as i64)
+    };
+    let len = b.ins().iconst(types::I64, byte_size(env, fcty) as i64);
+    let f = m.declare_func_in_func(env.hosts["hash_bytes"], b.func);
+    let call = b.ins().call(f, &[addr, len]);
+    let before = b.inst_results(call)[0];
+    Some(AggTrace {
+        sysid: b.ins().iconst(types::I64, comp_id(&l.system_name)),
+        compid: b.ins().iconst(types::I64, comp_id(sname)),
+        fieldid: b.ins().iconst(types::I64, comp_id(field_name)),
+        ent,
+        addr,
+        len,
+        before,
+    })
+}
+
+/// The same, for one ELEMENT of a component's array field.
+///
+/// The field is recorded as `field[]` rather than `field[3]`: the index is a
+/// runtime value, and a per-index name would make the id set unbounded and
+/// unmatchable across two runs that indexed differently.
+fn trace_elem_setup(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    l: &Locals,
+    env: &Env,
+    owner: &Option<(String, String)>,
+    addr: Value,
+    elem: &Cty,
+) -> Option<AggTrace> {
+    if !env.trace {
+        return None;
+    }
+    let (comp, field) = owner.as_ref()?;
+    let ent = l.cur_entity?;
+    let len = b.ins().iconst(types::I64, byte_size(env, elem) as i64);
+    let f = m.declare_func_in_func(env.hosts["hash_bytes"], b.func);
+    let call = b.ins().call(f, &[addr, len]);
+    let before = b.inst_results(call)[0];
+    Some(AggTrace {
+        sysid: b.ins().iconst(types::I64, comp_id(&l.system_name)),
+        compid: b.ins().iconst(types::I64, comp_id(comp)),
+        fieldid: b.ins().iconst(types::I64, comp_id(&format!("{field}[]"))),
+        ent,
+        addr,
+        len,
+        before,
+    })
+}
+
+/// Hash the same bytes AFTER the copy and record the pair.
+fn trace_agg_finish(m: &mut dyn Module, b: &mut FunctionBuilder, env: &Env, agg: Option<AggTrace>) {
+    let Some(a) = agg else {
+        return;
+    };
+    let h = m.declare_func_in_func(env.hosts["hash_bytes"], b.func);
+    let call = b.ins().call(h, &[a.addr, a.len]);
+    let after = b.inst_results(call)[0];
+    let f = m.declare_func_in_func(env.hosts["trace_write"], b.func);
+    b.ins()
+        .call(f, &[a.sysid, a.compid, a.fieldid, a.ent, a.before, after]);
+}
+
 fn comp_id(name: &str) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.bytes() {
@@ -5665,7 +5821,25 @@ fn assign(
                 if op.is_some() {
                     return Err("compound assign to an aggregate field in JIT".into());
                 }
+                // AN AGGREGATE FIELD IS A COMPONENT WRITE TOO. It used to return
+                // here untraced, so a fold over traced writes reported two runs
+                // as agreeing about a region it had never inspected. The value
+                // does not fit the scalar `before`/`after` slots, so it is
+                // recorded as a DIGEST of the bytes - which compares, where "a
+                // write happened, value unknown" would not.
+                let agg = trace_agg_setup(
+                    m,
+                    b,
+                    l,
+                    env,
+                    &cty,
+                    ptr,
+                    off,
+                    &fcty,
+                    &field_trace_name(field),
+                );
                 copy_agg(b, env, ptr, off, rv, &fcty); // rv is the rhs pointer
+                trace_agg_finish(m, b, env, agg);
                 return Ok(());
             }
             let newv = match op {
@@ -5707,13 +5881,9 @@ fn assign(
                         // entity) collapses every field into whichever was
                         // written last, and two runs that disagree about a
                         // position read as agreeing.
-                        // `.0` on a tuple has no name, so it is recorded by
-                        // INDEX under a form no identifier can collide with.
-                        let fname = match field {
-                            aurora_ast::FieldAccess::Named(n) => n.name.clone(),
-                            aurora_ast::FieldAccess::Index(i) => format!(".{i}"),
-                        };
-                        let fieldid = b.ins().iconst(types::I64, comp_id(&fname));
+                        let fieldid = b
+                            .ins()
+                            .iconst(types::I64, comp_id(&field_trace_name(field)));
                         let f = m.declare_func_in_func(env.hosts["trace_write"], b.func);
                         b.ins()
                             .call(f, &[sysid, compid, fieldid, ent, bbits, abits]);
@@ -5724,6 +5894,10 @@ fn assign(
             Ok(())
         }
         ExprKind::Index { base, index } => {
+            // WHICH COMPONENT THIS ELEMENT BELONGS TO, worked out from the AST
+            // before anything is emitted - `base` is still evaluated exactly
+            // once below.
+            let owner = element_owner(l, env, base);
             let (ptr, cty) = val(m, b, l, env, base)?;
             let Cty::Array(elem, len) = &cty else {
                 return Err("indexed assignment to a non-array in JIT".into());
@@ -5736,13 +5910,26 @@ fn assign(
             let stridev = b.ins().iconst(types::I64, stride as i64);
             let off = b.ins().imul(iv, stridev);
             let addr = b.ins().iadd(ptr, off);
+            // AN ELEMENT OF A COMPONENT'S ARRAY IS A COMPONENT WRITE. Both
+            // element paths below used to return without tracing, so `b.guard[i]
+            // = x` was invisible and a fold over traced writes reported
+            // agreement about it having never looked. Recorded against the
+            // element's own address, under the field name `<elem>` because the
+            // index is a runtime value and a per-index name would be unbounded.
             if !elem.is_scalar() {
                 if op.is_some() {
                     return Err("compound assign to an aggregate element in JIT".into());
                 }
+                let agg = trace_elem_setup(m, b, l, env, &owner, addr, &elem);
                 copy_agg(b, env, addr, 0, rv, &elem);
+                trace_agg_finish(m, b, env, agg);
                 return Ok(());
             }
+            // A SCALAR ELEMENT OF A COMPONENT ARRAY - the path that fires for
+            // `s.hit[i] = handle`. Traced through the same digest helpers as the
+            // aggregate cases so every element write, of either shape, is
+            // recorded by one mechanism rather than two that must agree.
+            let agg = trace_elem_setup(m, b, l, env, &owner, addr, &elem);
             let newv = match op {
                 None => rv,
                 Some(binop) => {
@@ -5753,6 +5940,7 @@ fn assign(
                 }
             };
             b.ins().store(MemFlags::new(), newv, addr, 0);
+            trace_agg_finish(m, b, env, agg);
             Ok(())
         }
         _ => Err("unsupported assignment target in JIT".into()),

@@ -201,3 +201,73 @@ fn a_plain_struct_write_is_not_recorded() {
          so it fires on every local in the program"
     );
 }
+
+/// EVERY WAY A COMPONENT CAN BE WRITTEN SHOWS UP, not just the scalar field
+/// store.
+///
+/// The trace started with only `ExprKind::Field` on a scalar, and each missing
+/// path cost the same way: a fold over traced writes reported two runs as
+/// AGREEING about a region it had never inspected. Aggregate fields returned
+/// early through `copy_agg`, array elements went through the index arm, and
+/// spawn/attach are written by the runtime with no assignment at all.
+///
+/// Counting by FIELD id rather than asserting a total, because how many times
+/// each runs is a fact about pacing - the same reason this file does not assert
+/// the record count.
+const WRITES_EVERY_SHAPE: &str = r#"
+component Bag { n: i64, xs: [i64; 3] }
+
+system touch() stage(FixedUpdate) {
+    for g in query<&mut Bag> {
+        g.n = 5
+        g.xs = [7, 8, 9]
+        g.xs[1] = 4
+    }
+}
+
+fn main() {
+    trace_begin()
+    let e = spawn(Bag { n: 1, xs: [0, 0, 0] })
+    run_systems()
+    trace_end()
+    println("records=" + str(trace_len()))
+}
+"#;
+
+#[test]
+fn every_component_write_path_is_recorded() {
+    run(WRITES_EVERY_SHAPE, true).expect("compiles with the trace");
+    let n = aurora_runtime::aurora_trace_len();
+    assert!(n > 0, "nothing was recorded at all");
+
+    // comp_id of each name, derived here rather than asked of the compiler.
+    const N: i64 = -5808549176572512143; // comp_id("n")
+    const XS: i64 = 644372121103751708; // comp_id("xs")
+    const XS_ELEM: i64 = -236742082439186584; // comp_id("xs[]")
+    const ROW: i64 = -4776338828997371603; // comp_id("<row>")
+
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..n {
+        seen.insert(aurora_runtime::aurora_trace_at(i, 6));
+    }
+    for (id, what) in [
+        (N, "a scalar field (`g.n = 5`)"),
+        (
+            XS,
+            "a whole aggregate field (`g.xs = [..]`) - the `copy_agg` path",
+        ),
+        (XS_ELEM, "an array element (`g.xs[1] = 4`) - the index path"),
+        (
+            ROW,
+            "spawn/attach - written by the runtime, with no assignment",
+        ),
+    ] {
+        assert!(
+            seen.contains(&id),
+            "no record for {what}. That write path emits nothing, so a fold over \
+             the trace will report two runs as agreeing about it having never \
+             looked - which is the exact failure this trace exists to prevent. \
+             Field ids seen: {seen:?}"
+        );
+    }
+}

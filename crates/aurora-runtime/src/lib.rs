@@ -3270,6 +3270,28 @@ pub extern "C" fn aurora_entity_alive(e: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn aurora_store_component(e: i64, tid: i64, ptr: *const u8, size: i64) {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, size.max(0) as usize) };
+    // SPAWN AND ATTACH ARE COMPONENT WRITES TOO, and codegen cannot see them:
+    // the value arrives as a blob the runtime stores, with no field assignment
+    // for the trace to hang off. Leaving them out meant a fold over traced
+    // writes could report two runs as agreeing when they had spawned different
+    // values, which is exactly the false agreement this trace exists to prevent.
+    //
+    // `field` is `comp_id("<row>")` - a name no identifier can collide with,
+    // because the whole row moved rather than one field of it.
+    if TRACE_ON.with(|t| t.get()) {
+        let after = aurora_hash_bytes(ptr as i64, size);
+        let before = with_world(|w| {
+            match w
+                .stores
+                .get(&tid)
+                .and_then(|st| st.row(ent_index(e)).map(|r| st.row_ptr(r)))
+            {
+                Some(p) => aurora_hash_bytes(p as i64, size),
+                None => 0,
+            }
+        });
+        aurora_trace_write(STORE_WRITER, tid, ROW_FIELD, e, before, after);
+    }
     let created = with_world(|w| {
         if !w.alive(e) {
             stale(e, "attaching a component")
@@ -4051,6 +4073,37 @@ thread_local! {
 /// The tick is read here rather than passed: the runtime already owns it
 /// (`aurora_tick_count`), and a caller that supplies it is a second answer to a
 /// question this side has.
+/// `comp_id("store_component")` - the writer recorded for a spawn or an attach,
+/// where the runtime stores the row and no Aurora function is on the stack.
+const STORE_WRITER: i64 = -588303407430175714;
+/// `comp_id("<row>")` - the field recorded when the WHOLE row moved rather than
+/// one field of it. The angle brackets are the point: no identifier can collide.
+const ROW_FIELD: i64 = -4776338828997371603;
+
+/// Hash `len` bytes at `ptr`, for tracing a write whose value is not one slot.
+///
+/// An aggregate field or an array element does not fit in the `before`/`after`
+/// i64s a scalar write uses, and the choice was between recording those writes
+/// with no value at all or recording a digest of them. A digest compares, which
+/// is the whole point of the trace; "a write happened, value unknown" does not.
+///
+/// Same fold as `world_hash`, so a value that reads equal here reads equal there.
+#[no_mangle]
+pub extern "C" fn aurora_hash_bytes(ptr: i64, len: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    // SAFETY: codegen passes the address and byte width of a field it is about
+    // to write, both derived from the same layout the store was built with.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h as i64
+}
+
 #[no_mangle]
 pub extern "C" fn aurora_trace_write(
     system: i64,
