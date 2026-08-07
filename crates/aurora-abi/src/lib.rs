@@ -381,6 +381,7 @@ macro_rules! for_each_builtin {
         [internal, query_end,                     aurora_query_end,                      [],                                              void, shared, none]
         [internal, hash_bytes,                    aurora_hash_bytes,                     [I64, I64],                                      I64, shared, none]
         [internal, trace_write,                   aurora_trace_write,                    [I64, I64, I64, I64, I64, I64],                       void, shared, write]
+        [internal, trace_write_changed,           aurora_trace_write_changed,            [I64, I64, I64, I64, I64, I64],                       void, shared, write]
         [scalar,   trace_begin,                   aurora_trace_begin,                    [],                                              void, shared, write]
         [scalar,   trace_end,                     aurora_trace_end,                      [],                                              void, shared, write]
         [scalar,   trace_len,                     aurora_trace_len,                      [],                                              I64, shared, none]

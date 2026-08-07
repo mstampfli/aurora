@@ -4182,6 +4182,42 @@ pub extern "C" fn aurora_trace_write(
     });
 }
 
+/// Record a write made THROUGH A METHOD, and only if it changed anything.
+///
+/// A mailbox post - `b.want_x.set(v)` - stores inside `Held::set`, through a
+/// `self` pointer, at a place where the compiler no longer knows it is inside a
+/// component or which entity owns it. The store path therefore cannot record it
+/// and never did: measured on one component in one loop, a plain field store
+/// produced a record and `Held::set` and `Impulse::add` produced none, with the
+/// value provably changed either way. Held and Impulse are the whole
+/// frame-to-tick handoff, so the trace was blind to exactly the surface that
+/// pacing bugs live on.
+///
+/// The CALL SITE knows the component, the field and the entity, so it records
+/// there. It does not know what the method did - only what the bytes were either
+/// side of it - so the record is a digest pair, like the aggregate path's.
+///
+/// UNCHANGED IS NOT RECORDED, and that is the one real difference from the
+/// scalar path. A call site cannot tell a mutator from a reader: `b.want_x.get()`
+/// has the same shape as `b.want_x.set(v)`, and only the bytes tell them apart.
+/// Recording every getter would bury the writes it exists to show. The scalar
+/// path still records a store of an identical value, because there the compiler
+/// KNOWS a write happened and the record is about the write, not the change.
+#[no_mangle]
+pub extern "C" fn aurora_trace_write_changed(
+    system: i64,
+    component: i64,
+    field: i64,
+    entity: i64,
+    before: i64,
+    after: i64,
+) {
+    if before == after {
+        return;
+    }
+    aurora_trace_write(system, component, field, entity, before, after);
+}
+
 /// Start recording, and drop whatever a previous run left.
 #[no_mangle]
 pub extern "C" fn aurora_trace_begin() {

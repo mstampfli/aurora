@@ -215,19 +215,20 @@ fn a_plain_struct_write_is_not_recorded() {
 /// each runs is a fact about pacing - the same reason this file does not assert
 /// the record count.
 const WRITES_EVERY_SHAPE: &str = r#"
-component Bag { n: i64, xs: [i64; 3] }
+component Bag { n: i64, xs: [i64; 3], h: Held<f64> }
 
 system touch() stage(FixedUpdate) {
     for g in query<&mut Bag> {
         g.n = 5
         g.xs = [7, 8, 9]
         g.xs[1] = 4
+        g.h.set(2.5)
     }
 }
 
 fn main() {
     trace_begin()
-    let e = spawn(Bag { n: 1, xs: [0, 0, 0] })
+    let e = spawn(Bag { n: 1, xs: [0, 0, 0], h: held(0.0) })
     run_systems()
     trace_end()
     println("records=" + str(trace_len()))
@@ -245,6 +246,7 @@ fn every_component_write_path_is_recorded() {
     const XS: i64 = 644372121103751708; // comp_id("xs")
     const XS_ELEM: i64 = -236742082439186584; // comp_id("xs[]")
     const ROW: i64 = -4776338828997371603; // comp_id("<row>")
+    const H: i64 = -5808546977549255721; // comp_id("h")
 
     let mut seen = std::collections::HashSet::new();
     for i in 0..n {
@@ -260,6 +262,16 @@ fn every_component_write_path_is_recorded() {
         (
             ROW,
             "spawn/attach - written by the runtime, with no assignment",
+        ),
+        (
+            H,
+            "a MAILBOX post (`g.h.set(2.5)`) - the method path. The store is \
+             inside `Held::set`, through a `self` pointer where neither the \
+             component nor the entity is in scope, so it is recorded at the CALL \
+             SITE from the bytes either side of the call. This case is the reason \
+             the list above was four entries long while the test was called \
+             `every_component_write_path_is_recorded`: `Held` and `Impulse` are \
+             the whole frame-to-tick handoff, and every post to one was invisible",
         ),
     ] {
         assert!(

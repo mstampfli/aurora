@@ -4668,6 +4668,27 @@ fn tr_call(
     } = &callee.kind
     {
         let (recv, cty) = val(m, b, l, env, base)?;
+        // A METHOD ON A COMPONENT'S FIELD IS A COMPONENT WRITE, and the store
+        // inside the method cannot say so.
+        //
+        // `b.want_x.set(v)` stores through `Held::set`'s `self`, where the
+        // component and the entity are both out of scope - so the store path
+        // records nothing, and `Held`/`Impulse` are the entire frame-to-tick
+        // handoff. Here both are still known, and the bytes either side of the
+        // call say whether anything moved. Same digest shape the aggregate path
+        // uses, and it covers any nested mutator rather than naming these two.
+        let mail = if env.trace {
+            element_owner(l, env, base)
+                .zip(l.cur_entity)
+                .map(|((comp, fname), ent)| {
+                    let len = b.ins().iconst(types::I64, byte_size(env, &cty) as i64);
+                    let h = m.declare_func_in_func(env.hosts["hash_bytes"], b.func);
+                    let call = b.ins().call(h, &[recv, len]);
+                    (comp, fname, ent, len, b.inst_results(call)[0])
+                })
+        } else {
+            None
+        };
         // `dyn Trait` receiver: dispatch dynamically on the runtime type id.
         if let Cty::Dyn(trait_name) = &cty {
             return tr_dyn_call(m, b, l, env, trait_name, &mname.name, recv, args);
@@ -4698,6 +4719,17 @@ fn tr_call(
         }
         let fref = m.declare_func_in_func(id, b.func);
         let call = b.ins().call(fref, &argv);
+        if let Some((comp, fname, ent, len, before)) = mail {
+            let h = m.declare_func_in_func(env.hosts["hash_bytes"], b.func);
+            let after = b.ins().call(h, &[recv, len]);
+            let after = b.inst_results(after)[0];
+            let sysid = b.ins().iconst(types::I64, comp_id(&l.system_name));
+            let compid = b.ins().iconst(types::I64, comp_id(&comp));
+            let fieldid = b.ins().iconst(types::I64, comp_id(&fname));
+            let f = m.declare_func_in_func(env.hosts["trace_write_changed"], b.func);
+            b.ins()
+                .call(f, &[sysid, compid, fieldid, ent, before, after]);
+        }
         let result = sret_ptr.unwrap_or_else(|| b.inst_results(call)[0]);
         return Ok(Term::Val(result, ret));
     }
