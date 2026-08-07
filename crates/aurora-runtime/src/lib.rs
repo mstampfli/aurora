@@ -3622,10 +3622,20 @@ pub extern "C" fn aurora_world_hash() -> i64 {
         // FNV-1a, 64-bit. Chosen because it is order-sensitive, has no seed to
         // vary between runs, and is a dozen lines - a hash whose own behaviour
         // needs looking up is a poor foundation for a determinism check.
+        //
+        // THE PRIME IS `0x100_0000_01b3`, and it was written `0x1000_0000_01b3`
+        // here first - one extra zero. The hash still worked: any odd multiplier
+        // is deterministic and order-sensitive, so all four tests passed and
+        // every measurement taken with it stood. What was wrong was the COMMENT
+        // above, which named an algorithm the code did not implement.
+        //
+        // `comp_id` in aurora-codegen already hashes names with the real prime.
+        // Two hashes in one codebase both calling themselves FNV must not
+        // disagree about what FNV is.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |b: u8, h: &mut u64| {
             *h ^= b as u64;
-            *h = h.wrapping_mul(0x1000_0000_01b3);
+            *h = h.wrapping_mul(0x100_0000_01b3);
         };
 
         let mut keys: Vec<i64> = w.stores.keys().copied().collect();
