@@ -63,6 +63,23 @@ impl Path {
     pub fn is_single(&self) -> bool {
         self.segments.len() == 1 && self.segments[0].args.is_empty()
     }
+
+    /// The whole path as ONE name: `sim::Body`, not `Body`.
+    ///
+    /// THE FLATTENER MANGLES A DECLARATION TO `module::Name`, so the joined path
+    /// IS the name the declaration carries afterwards. Reading only the last
+    /// segment therefore turns two modules' same-named types into ONE type -
+    /// which is the collision module flattening exists to prevent, and it has
+    /// now been fixed three times in three places (`arena::Meshes` read as bare
+    /// `Meshes` in `convert.rs`, and a `query<&mut sim::Body>` binding read as
+    /// bare `Body`). This is the one place that answers the question.
+    pub fn joined(&self) -> String {
+        self.segments
+            .iter()
+            .map(|s| s.ident.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::")
+    }
 }
 
 // ---------------------------------------------------------------------------

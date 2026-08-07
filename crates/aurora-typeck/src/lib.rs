@@ -2667,13 +2667,17 @@ fn query_elem_ty(q: &QueryExpr) -> Ty {
     }
 }
 
+/// The component a query term names, under the name its DECLARATION carries.
+///
+/// `query<&mut sim::Body>` binds a `sim::Body`, not a `Body`. This read the last
+/// segment only, so every module's `Body` was the same type: poly-souls declares
+/// `component Body` in both `bodies` and `sim`, and `query<&sim::Body>` handed
+/// back the OTHER one - `b.want_x` then failed to compile as "no field `want_x`
+/// on `Body`", naming a type the program never declared. Codegen saw the bare
+/// name too, did not find it among the components, and silently emitted no write
+/// record for any of them.
 fn named(p: &aurora_ast::Path) -> Ty {
-    Ty::named(
-        p.segments
-            .last()
-            .map(|s| s.ident.name.clone())
-            .unwrap_or_default(),
-    )
+    Ty::named(p.joined())
 }
 
 /// Look through every wrapper that does not change WHICH type a value has:
