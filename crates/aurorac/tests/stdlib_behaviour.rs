@@ -1443,3 +1443,104 @@ fn main() {
          {next_} ticks, not the 4 it was given. That is the whole point of it."
     );
 }
+
+/// A PAUSED timer is not a cancelled one, and neither is running or done.
+///
+/// The distinction is the whole reason `Timer` carries `armed`: both stop the
+/// inner stopwatch, so without it they would be one state. It is a real
+/// requirement rather than a tidy one - a boss's attack gap counts down only
+/// between moves, and a micro-staggered boss's gap is frozen. A length that
+/// elapsed against the tick regardless would have bosses coming out of a stagger
+/// and attacking sooner.
+///
+/// The claim is stated as TICKS THE TIMER WAS SEEN RUNNING BY A FIXED SYSTEM,
+/// which is the only thing a gap cares about, and the paused stretch is twice as
+/// long as the running one so a timer that ignored the pause could not pass by
+/// coincidence.
+#[test]
+fn a_paused_timer_holds_and_a_cancelled_one_is_gone() {
+    let src = r#"
+component Seen { p: i64, c: i64 }
+component Two { paused: Timer, cancelled: Timer }
+
+system watch() stage(FixedUpdate) {
+    for s in query<&mut Seen> {
+        for t in query<&Two> {
+            if t.paused.running() == 1 { s.p = s.p + 1 }
+            if t.cancelled.running() == 1 { s.c = s.c + 1 }
+        }
+    }
+}
+
+fn step(n: i64) {
+    let mut i = 0
+    while i < n { run_systems(); i = i + 1 }
+}
+
+fn main() {
+    set_tick_rate(60.0)
+    set_fixed_dt(1.0 / 60.0)
+    spawn(Seen { p: 0, c: 0 })
+    spawn(Two { paused: timer(6), cancelled: timer(6) })
+    // `start_next`, because this arms them BETWEEN ticks exactly as a frame
+    // does - with `start` the first tick is lost and the total comes to 5, which
+    // is what this test measured before it used the right one.
+    for t in query<&mut Two> { t.paused.start_next(6); t.cancelled.start_next(6) }
+    step(2)
+    for t in query<&mut Two> { t.paused.pause(); t.cancelled.cancel() }
+    // A long stretch with both stopped: neither may be seen running.
+    println("held " + str(held_p()) + " " + str(held_c()))
+    step(8)
+    for t in query<&mut Two> { t.paused.resume(); t.cancelled.resume() }
+    step(8)
+    for s in query<&Seen> { println("seen " + str(s.p) + " " + str(s.c)) }
+}
+
+fn held_p() -> i64 {
+    let mut v = 0
+    for t in query<&Two> { v = t.paused.paused() * 10 + t.paused.done() }
+    v
+}
+
+fn held_c() -> i64 {
+    let mut v = 0
+    for t in query<&Two> { v = t.cancelled.paused() * 10 + t.cancelled.done() }
+    v
+}
+"#;
+    let out = run_ok("timer_pause", src);
+    let mut got = std::collections::HashMap::new();
+    for r in rows(&out) {
+        got.insert(r[0].clone(), r[1..].to_vec());
+    }
+    let held = got.get("held").expect("held row");
+    assert_eq!(
+        held[0], "10",
+        "a paused timer must report paused=1 and done=0 (got {}). Paused is not \
+         finished - it has not started counting again.",
+        held[0]
+    );
+    assert_eq!(
+        held[1], "0",
+        "a CANCELLED timer must report paused=0 and done=0 (got {}) - it is idle, \
+         not merely stopped. If this equals the paused reading the two states have \
+         collapsed into one.",
+        held[1]
+    );
+
+    let seen = got.get("seen").expect("seen row");
+    assert_eq!(
+        seen[0], "6",
+        "a 6-tick timer paused after 2 ticks and resumed 8 later was seen running \
+         on {} ticks, not 6. If it is 2 the pause never resumed; if it is 10 the \
+         pause did not hold and the paused stretch elapsed against the tick - the \
+         bug that would have bosses attacking sooner out of a stagger.",
+        seen[0]
+    );
+    assert_eq!(
+        seen[1], "2",
+        "a CANCELLED timer was seen running on {} ticks after cancellation, not \
+         the 2 it managed before. `resume` must not revive a cancelled timer.",
+        seen[1]
+    );
+}

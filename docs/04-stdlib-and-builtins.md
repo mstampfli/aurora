@@ -1641,8 +1641,15 @@ legitimately stopped, and a countdown that is not counted freezes.
 A length measured against `tick_count()` cannot freeze, because nobody has to
 tick it.
 
-`running` and `done` are not complements: a timer never started, or cancelled, is
-neither. Collapsing idle into "done" is how something fires once at startup for a
+PAUSING IS NOT CANCELLING, and that is why the type carries an `armed` flag.
+Both stop the inner stopwatch, so without it they would be one state and a game
+could not say "this gap does not run while you are staggered" - which is a real
+requirement: a boss's attack gap counts down only between moves, and a
+micro-staggered boss's gap is frozen. A length that elapsed against the tick
+regardless would have bosses coming out of a stagger and attacking sooner.
+
+`running` and `done` are not complements: a timer never started, cancelled, or
+paused is neither. Collapsing idle into "done" is how something fires once at startup for a
 reason nobody can find.
 
 | Name | Contract |
@@ -1653,6 +1660,9 @@ reason nobody can find.
 | `Timer::start_next(ticks)` | set the length and start it from the NEXT tick. For something decided BETWEEN ticks - a frame reads `tick_count()` as the last tick that COMPLETED, so `start_for` from a frame is already one tick old when the first fixed system sees it, and an N-tick budget buys N-1 ticks of consumption |
 | `Timer::at_least(ticks)` | ensure at least `ticks` remain; extends, never shortens. What hitstop's `if n > stop { stop = n }` means |
 | `Timer::cancel()` | idle again - neither running nor done |
+| `Timer::pause()` | stop counting, staying ARMED. Neither running nor done while paused |
+| `Timer::resume()` | count again from where it stopped. A no-op on a cancelled timer |
+| `Timer::paused() -> i64` | 1 while armed but not counting |
 | `Timer::running() -> i64` | 1 while counting and not expired. What a hand-rolled `if x > 0` asked |
 | `Timer::done() -> i64` | 1 once expired, and only if it was ever started |
 | `Timer::left() -> i64` | ticks remaining, never negative, 0 when idle |

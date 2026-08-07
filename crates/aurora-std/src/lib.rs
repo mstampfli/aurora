@@ -541,20 +541,24 @@ impl Stopwatch {
 //
 // Built ON `Stopwatch` rather than beside it, so there is exactly one place in
 // this prelude that derives elapsed time from the tick.
-struct Timer { w: Stopwatch, len: i64 }
+struct Timer { w: Stopwatch, len: i64, armed: i64 }
 
 // A timer of `ticks` length, not yet started. Idle: neither running nor done.
-fn timer(ticks: i64) -> Timer { Timer { w: stopwatch(), len: ticks } }
+fn timer(ticks: i64) -> Timer { Timer { w: stopwatch(), len: ticks, armed: 0 } }
 
 impl Timer {
     // Start, keeping the length it was made with.
-    fn start(self) { self.w.start() }
+    fn start(self) {
+        self.w.start()
+        self.armed = 1
+    }
 
     // Start, and set the length now - the usual call, because a duration is
     // normally chosen at the moment the thing happens.
     fn start_for(self, ticks: i64) {
         self.len = ticks
         self.w.start()
+        self.armed = 1
     }
 
     // Begin at the NEXT tick, for something decided BETWEEN ticks.
@@ -576,6 +580,7 @@ impl Timer {
         self.len = ticks
         self.w.start()
         self.w.at = self.w.at + 1
+        self.armed = 1
     }
 
     // Ensure at least `ticks` remain, extending but never shortening.
@@ -591,7 +596,42 @@ impl Timer {
     }
 
     // Cancel. Neither running nor done afterwards - it is idle again.
-    fn cancel(self) { self.w.stop() }
+    fn cancel(self) {
+        self.w.stop()
+        self.armed = 0
+    }
+
+    // PAUSE, which is NOT cancelling, and the difference is the whole reason
+    // this type carries `armed`.
+    //
+    // A paused timer is still armed and will resume where it stopped; a
+    // cancelled one is gone. Both stop the inner stopwatch, so without a flag to
+    // tell them apart they would be one state, and a game that wanted "the gap
+    // does not run while you are staggered" could not say it.
+    //
+    // That is a real requirement, not a hypothetical: a boss's attack gap counts
+    // down only between moves, and a micro-staggered boss's gap is frozen. A
+    // length that elapsed against the tick regardless would have bosses coming
+    // out of a stagger and attacking sooner.
+    //
+    // Paused is NEITHER running NOR done - it is not counting, and it has not
+    // finished.
+    fn pause(self) { self.w.stop() }
+
+    // No `armed` guard here, deliberately. Reviving the inner stopwatch on a
+    // CANCELLED timer is unobservable, because `running` and `done` both ask
+    // `armed` first - and a guard whose removal no test can see is a line that
+    // reads like protection and provides none. Mutating it away was tried; the
+    // suite stayed green, which is what removed it.
+    fn resume(self) { self.w.resume() }
+
+    // 1 while armed but not counting.
+    fn paused(self) -> i64 {
+        if self.armed == 0 {
+            return 0
+        }
+        if self.w.running() == 1 { 0 } else { 1 }
+    }
 
     fn length(self) -> i64 { self.len }
     fn elapsed(self) -> i64 { self.w.ticks() }
@@ -599,6 +639,9 @@ impl Timer {
     // 1 while it is counting and has not expired. This is what a hand-rolled
     // `if x > 0` was asking.
     fn running(self) -> i64 {
+        if self.armed == 0 {
+            return 0
+        }
         if self.w.running() == 0 {
             return 0
         }
@@ -612,7 +655,13 @@ impl Timer {
     // into "done" is how a thing fires once at startup for a reason nobody can
     // find.
     fn done(self) -> i64 {
-        if self.w.running() == 0 {
+        // ARMED, not "the stopwatch is running" - which is what this used to
+        // ask, and it was only ever right by accident. An unstarted timer read
+        // not-done because 0 elapsed is below its length, which fails at length
+        // ZERO; and a PAUSED timer past its length would have read not-done,
+        // which is wrong for a different reason. `armed` says the one thing that
+        // matters: has this been started and not cancelled.
+        if self.armed == 0 {
             return 0
         }
         if self.w.ticks() >= self.len { 1 } else { 0 }
@@ -620,13 +669,19 @@ impl Timer {
 
     // Ticks remaining, never negative, and 0 when idle.
     fn left(self) -> i64 {
-        if self.running() == 0 {
+        if self.armed == 0 {
+            return 0
+        }
+        // Answered while PAUSED too - a frozen gap still has a remainder, and
+        // reporting 0 for it would say "finished" about something that has not
+        // started counting again.
+        let n = self.len - self.w.ticks()
+        if n < 0 {
             return 0
         }
         // Never more than its own length. A `start_next` timer reads a negative
         // elapsed for the remainder of the frame that armed it, and "N + 1 left
         // on an N-tick timer" is a number no caller should have to think about.
-        let n = self.len - self.w.ticks()
         if n > self.len { self.len } else { n }
     }
 
