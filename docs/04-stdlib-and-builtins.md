@@ -1595,6 +1595,39 @@ identical bytes.
 | `Stopwatch::seconds() -> f64` | the reading in seconds at `tick_rate()`, the simulation's rate rather than the display's |
 | `Stopwatch::reached(n) -> i64` | 1 once `n` ticks have elapsed. Named so `>=` versus `>` is decided once rather than by every caller |
 
+### `Held` and `Impulse` - carrying a value from the frame to the tick
+
+A frame drains a variable number of fixed ticks - zero on a fast frame, two or
+three on a slow one. That puts a hazard at the boundary which is invisible at
+exactly one tick per frame, which is what everybody develops at.
+
+A frame hands the tick one of exactly two things:
+
+- **Held** - true until restated: a stick position, an analogue trigger, a
+  facing. Every tick of the frame reads the same one and it is never consumed.
+- **Impulse** - a one-off that must reach exactly one tick: a shove, a queued
+  press, a teleport. Applied twice it happens twice; lost, it never happens. It
+  accumulates while no tick runs and empties the moment one does.
+
+Written by hand these are the same field plus somebody remembering whether to
+clear it, and getting it wrong is silent and frame-rate dependent. Measured in a
+game on this engine: a movement intent banked once per frame by an accumulating
+`owe_step`, spent and cleared once per tick by the mover - a correct Impulse used
+for something that is Held.
+
+They are two types so that confusing them is a call that does not compile rather
+than a bug that appears at 30 fps. `Impulse` has `take`; `Held` does not.
+
+| Name | Contract |
+|---|---|
+| `held(v) -> Held` | a held value, initially `v` |
+| `Held::set(v)` | frame side: what is being asked for now |
+| `Held::get() -> f64` | tick side: the value, unconsumed. Every tick of a frame reads the same one |
+| `impulse() -> Impulse` | an empty impulse |
+| `Impulse::add(d)` | frame side: ACCUMULATES, so a shove survives a frame that drained no ticks |
+| `Impulse::peek() -> f64` | what is pending, without taking it |
+| `Impulse::take() -> f64` | tick side: the value, once. The next tick of the same frame gets 0 |
+
 ### `List<T>` - the bounded list
 
 One implementation for every element type. `LIST_CAPACITY` is **32** and is the

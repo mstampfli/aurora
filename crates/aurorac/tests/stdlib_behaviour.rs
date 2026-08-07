@@ -1155,3 +1155,92 @@ fn main() {
         "time().since(mark) is not the elapsed tick count"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Held and Impulse
+// ---------------------------------------------------------------------------
+
+/// A `Held` reaches every tick; an `Impulse` reaches exactly one.
+///
+/// Run at one and at three ticks per frame with the SAME total tick count, so
+/// only the frame count differs. Each assertion discriminates against the type
+/// having been implemented as the other one, which is the confusion these exist
+/// to make impossible:
+///
+/// * `Held` summed per tick is `ticks * v` at BOTH pacings. Implemented with
+///   take-semantics it would be `frames * v`, so the three-ticks-per-frame case
+///   would report a third of the total - the same input meaning less on a slower
+///   machine.
+/// * `Impulse` summed per tick is `adds * d`, one delivery per `add`. Implemented
+///   without the clear it would be `ticks * d`, so a single shove would be
+///   applied three times on a frame that drained three ticks.
+///
+/// Both expected values are computed in Rust from the frame count and the pinned
+/// dt. At one tick per frame the two types behave identically, which is why this
+/// runs at three and why nothing catches this class on a developer's machine.
+#[test]
+fn held_reaches_every_tick_and_an_impulse_reaches_one() {
+    // (dt, frames) chosen so both runs cover exactly 12 ticks.
+    for (dt, frames, per_frame) in [("1.0 / 60.0", 12, 1), ("3.0 / 60.0", 4, 3)] {
+        let src = format!(
+            r#"
+component Bag {{ hold: Held, kick: Impulse, sum_h: f64, sum_k: f64, n: i64 }}
+
+system drain() stage(FixedUpdate) {{
+    for b in query<&mut Bag> {{
+        b.sum_h = b.sum_h + b.hold.get()
+        b.sum_k = b.sum_k + b.kick.take()
+        b.n = b.n + 1
+    }}
+}}
+
+fn main() {{
+    set_tick_rate(60.0)
+    set_fixed_dt({dt})
+    spawn(Bag {{ hold: held(0.0), kick: impulse(), sum_h: 0.0, sum_k: 0.0, n: 0 }})
+    let mut i = 0
+    while i < {frames} {{
+        for b in query<&mut Bag> {{
+            b.hold.set(2.0)
+            b.kick.add(5.0)
+        }}
+        run_systems()
+        i = i + 1
+    }}
+    for b in query<&Bag> {{
+        println("out " + str(b.n) + " " + str(b.sum_h) + " " + str(b.sum_k))
+    }}
+}}
+"#
+        );
+        let out = run_ok("held_impulse", &src);
+        let row = rows(&out).into_iter().next().expect("one row");
+        let ticks: i64 = row[1].parse().expect("ticks");
+        let sum_h: f64 = row[2].parse().expect("sum_h");
+        let sum_k: f64 = row[3].parse().expect("sum_k");
+
+        assert_eq!(
+            ticks,
+            frames * per_frame,
+            "dt={dt}: {frames} frames at {per_frame} ticks each should be \
+             {} ticks, got {ticks}",
+            frames * per_frame
+        );
+        assert_eq!(
+            sum_h,
+            (ticks as f64) * 2.0,
+            "dt={dt}: a Held summed once per tick is {sum_h} where ticks*v is {}. \
+             A Held that is CONSUMED reaches only the first tick of each frame, so \
+             the same input means less on a slower machine.",
+            (ticks as f64) * 2.0
+        );
+        assert_eq!(
+            sum_k,
+            (frames as f64) * 5.0,
+            "dt={dt}: an Impulse summed once per tick is {sum_k} where one delivery \
+             per add is {}. More than that means it reached several ticks of one \
+             frame, so a single shove is applied once per tick the frame drained.",
+            (frames as f64) * 5.0
+        );
+    }
+}

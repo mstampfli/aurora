@@ -514,6 +514,76 @@ impl Stopwatch {
 }
 
 // ============================================================================
+// Held and Impulse - carrying a value from the FRAME to the TICK
+// ============================================================================
+//
+// This engine drains a variable number of fixed ticks per frame: zero on a fast
+// frame, two or three on a slow one. That is the whole point of a fixed stage,
+// and it puts a hazard at the boundary that only shows up off the developer's
+// machine - because at exactly one tick per frame the two cases below are
+// indistinguishable, and one tick per frame is what everybody develops at.
+//
+// A frame hands the tick one of exactly two things:
+//
+//   HELD    a value that is TRUE UNTIL RESTATED - a stick position, an analogue
+//           trigger, a facing. Every tick of the frame reads the same one, and
+//           it is never consumed. Reading it twice is not a bug; it is the
+//           point.
+//
+//   IMPULSE a one-off that must reach EXACTLY ONE tick - a shove, a queued
+//           press, a teleport. Delivered twice it is applied twice; delivered
+//           zero times it is lost. It must accumulate while no tick runs, and
+//           empty itself the moment one does.
+//
+// Written by hand these look identical - a field, plus somebody remembering
+// whether to clear it - and the failure is silent and frame-rate dependent.
+// Measured in a game on this engine: a movement intent banked once per frame by
+// an `owe_step` that accumulated, and spent-and-cleared once per tick by the
+// mover. That is a correct IMPULSE being used for something that is HELD.
+//
+// So they are two TYPES. `Impulse` has `take`; `Held` does not. Using one where
+// the other was meant stops being a bug that shows up at 30 fps and becomes a
+// call that does not compile.
+//
+// Both are values, so they live in components and are part of the world: they
+// hash, save and replicate like anything else.
+
+/// A value the frame states and every tick reads. True until restated.
+struct Held { v: f64 }
+
+fn held(v: f64) -> Held { Held { v: v } }
+
+impl Held {
+    // FRAME side: this is what is being asked for now.
+    fn set(self, v: f64) { self.v = v }
+    // TICK side. Deliberately NOT consuming: every tick of a frame that drained
+    // three must read the same thing, or the same input means less on a slower
+    // machine.
+    fn get(self) -> f64 { self.v }
+}
+
+/// A one-off handed from the frame to exactly one tick.
+struct Impulse { v: f64 }
+
+fn impulse() -> Impulse { Impulse { v: 0.0 } }
+
+impl Impulse {
+    // FRAME side. ACCUMULATES, because a frame may drain no ticks at all and a
+    // shove delivered into a frame with nowhere to put it must survive to the
+    // next one rather than being overwritten or dropped.
+    fn add(self, d: f64) { self.v = self.v + d }
+    // What is pending, without taking it.
+    fn peek(self) -> f64 { self.v }
+    // TICK side: the value, once. The next tick of the same frame gets 0, which
+    // is what "exactly one tick" means.
+    fn take(self) -> f64 {
+        let out = self.v
+        self.v = 0.0
+        out
+    }
+}
+
+// ============================================================================
 // A bounded list — ONE implementation for every element type
 // ============================================================================
 //
