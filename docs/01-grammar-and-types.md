@@ -21,9 +21,14 @@ checker → borrow checker).
 > desugared it and only the checker did not (§5.2).
 >
 > Everything else here is real, including the ones most often assumed not to be:
-> `trait`/`impl Trait for T`/`dyn Trait`, `pipeline`, `comptime`, system
-> parameters, generics over functions, structs and enums, closures, `mod`, and
-> `@extern`.
+> `trait`/`impl Trait for T`/`dyn Trait`, `pipeline`, `comptime`, generics over
+> functions, structs and enums, closures, `mod`, and `@extern`.
+>
+> **NOT IMPLEMENTED: system parameters.** This list used to name them as real.
+> They parse and check, and then every one is bound to the integer 0 because
+> `run_systems()` dispatches with no arguments and there is no resource registry
+> to bind them from. Reading one is now `E0214` rather than a silent zero - see
+> §6.2d.
 
 ---
 
