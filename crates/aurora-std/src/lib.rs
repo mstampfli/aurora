@@ -548,38 +548,36 @@ fn timer(ticks: i64) -> Timer { Timer { w: stopwatch(), len: ticks, armed: 0 } }
 
 impl Timer {
     // Start, keeping the length it was made with.
-    fn start(self) {
-        self.w.start()
-        self.armed = 1
-    }
+    fn start(self) { self.start_for(self.len) }
 
     // Start, and set the length now - the usual call, because a duration is
     // normally chosen at the moment the thing happens.
     fn start_for(self, ticks: i64) {
         self.len = ticks
         self.w.start()
-        self.armed = 1
-    }
-
-    // Begin at the NEXT tick, for something decided BETWEEN ticks.
-    //
-    // A frame runs between ticks, so `tick_count()` read there is the last tick
-    // that COMPLETED. A timer started from a frame with `start_for` is already
-    // one tick old when the first fixed system sees it, and a budget of N ticks
-    // buys N-1 ticks of consumption.
-    //
-    // Measured, not reasoned: an input buffer converted from a counter that was
-    // decremented AFTER its retry lost exactly one retry, and a scripted duel
-    // that needed the last one stopped landing the critical a break exists for.
-    // The same class as a fight timer whose zero was decided once per frame -
-    // an origin captured on one clock and spent on another.
-    //
-    // `start_for` is still right for anything that starts ON a tick, which is
-    // most things; this is for the boundary, and it says so at the call site.
-    fn start_next(self, ticks: i64) {
-        self.len = ticks
-        self.w.start()
-        self.w.at = self.w.at + 1
+        // ARMED FROM A FRAME? THEN IT TICKS FROM THE NEXT ONE, and the caller is
+        // not asked, because the caller cannot know.
+        //
+        // A frame runs BETWEEN ticks, so `tick_count()` read there is the last
+        // tick that COMPLETED - a length armed with that origin is already one
+        // tick old when the first fixed system sees it, and an N-tick budget
+        // buys N-1 ticks of consumption. Armed INSIDE a step it is not.
+        //
+        // This was two functions for a while, `start_for` and `start_next`, and
+        // that was the wrong shape: the obvious call was the WRONG one at some
+        // sites, and the same helper is reached from a frame and from a system,
+        // so no call site can see which clock armed it. Measured cost of getting
+        // it wrong: an input buffer bought one retry fewer than the counter it
+        // replaced, and a greatsword duel stopped landing the critical a break
+        // exists for.
+        //
+        // Flipping the default the other way does not work either - always
+        // deferring would make a timer armed ON a tick start a tick late AND run
+        // a tick long, and the tick-armed case is the common one. The engine is
+        // the only thing that knows, so it is asked.
+        if in_fixed_step() == 0 {
+            self.w.at = self.w.at + 1
+        }
         self.armed = 1
     }
 
@@ -679,9 +677,9 @@ impl Timer {
         if n < 0 {
             return 0
         }
-        // Never more than its own length. A `start_next` timer reads a negative
-        // elapsed for the remainder of the frame that armed it, and "N + 1 left
-        // on an N-tick timer" is a number no caller should have to think about.
+        // Never more than its own length. A timer armed from a FRAME reads a
+        // negative elapsed for the remainder of that frame, and "N + 1 left on an
+        // N-tick timer" is a number no caller should have to think about.
         if n > self.len { self.len } else { n }
     }
 

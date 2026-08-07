@@ -1342,10 +1342,17 @@ fn main() {{
              the case a decrement-driven countdown gets wrong when the system \
              feeding it stops running."
         );
+        // ONE LESS THAN THE TICK COUNT, and that is the contract rather than a
+        // discrepancy: this timer is armed in `main`, which is a FRAME, so
+        // `start_for` defers it to the next tick. After `ticks` ticks it has been
+        // counting for `ticks - 1` of them. Asserting equality here would be
+        // asserting that the deferral does not happen.
         assert_eq!(
             after[3],
-            ticks.to_string(),
-            "dt={dt}: elapsed disagrees with the engine's tick count"
+            (ticks - 1).to_string(),
+            "dt={dt}: elapsed is not one behind the engine's tick count. A timer \
+             armed from a frame begins at the NEXT tick; if these are equal the \
+             deferral has stopped and every buffered input is a tick short."
         );
         assert_eq!(
             after[4], "0",
@@ -1379,29 +1386,46 @@ fn main() {{
     }
 }
 
-/// A timer armed BETWEEN ticks gets its whole budget.
+/// A timer gets its whole budget whichever clock armed it.
 ///
-/// A frame runs between ticks, so `tick_count()` read there is the last tick
-/// that COMPLETED. `start_for` from a frame is therefore already one tick old
-/// when the first fixed system sees it, and an N-tick budget buys N-1 ticks of
-/// consumption. `start_next` is the fix, and this is the difference stated as a
-/// count of TICKS THE SYSTEM ACTUALLY SAW it running - which is the only thing a
-/// buffered input cares about.
+/// A frame runs BETWEEN ticks, so `tick_count()` read there is the last tick that
+/// COMPLETED, and a length armed with that origin is already one tick old when
+/// the first fixed system sees it. Armed INSIDE a step it is not.
 ///
-/// Measured in a game before this existed: an input buffer converted from a
-/// counter that was decremented AFTER its retry lost exactly one retry, and a
-/// duel that needed the last one stopped landing its critical.
+/// The two cases are genuinely different and each is wrong in the other place, so
+/// there is no default to pick: always deferring would make a tick-armed timer
+/// start a tick late AND run a tick long, and tick-armed is the common case. The
+/// caller cannot decide either - `sim::hit_foe_of` in a real game is reached from
+/// a fixed system AND from a script's frame loop, so the same call site has both
+/// answers.
+///
+/// So `start_for` asks `in_fixed_step()`, which only the runtime can answer, and
+/// this asserts what the caller actually wants: FOUR ticks of running from both.
+/// It replaces a test that asserted 3 against 4 and treated the difference as a
+/// fact of life.
 #[test]
-fn a_timer_armed_between_ticks_gets_its_whole_budget() {
+fn a_timer_gets_its_whole_budget_whichever_clock_armed_it() {
     let src = r#"
-component Seen { for_: i64, next_: i64 }
+component Seen { framed: i64, ticked: i64 }
 component Arm { a: Timer, b: Timer }
+component Trigger { done: i64 }
 
-system watch() stage(FixedUpdate) {
+system arm_inside() stage(FixedUpdate) {
+    for t in query<&mut Trigger> {
+        if t.done == 0 {
+            for x in query<&mut Arm> {
+                x.b.start_for(4)
+            }
+            t.done = 1
+        }
+    }
+}
+
+system watch() stage(FixedUpdate) after(arm_inside) {
     for s in query<&mut Seen> {
-        for t in query<&Arm> {
-            if t.a.running() == 1 { s.for_ = s.for_ + 1 }
-            if t.b.running() == 1 { s.next_ = s.next_ + 1 }
+        for x in query<&Arm> {
+            if x.a.running() == 1 { s.framed = s.framed + 1 }
+            if x.b.running() == 1 { s.ticked = s.ticked + 1 }
         }
     }
 }
@@ -1409,12 +1433,11 @@ system watch() stage(FixedUpdate) {
 fn main() {
     set_tick_rate(60.0)
     set_fixed_dt(1.0 / 60.0)
-    spawn(Seen { for_: 0, next_: 0 })
-    spawn(Arm { a: timer(0), b: timer(0) })
-    // Armed HERE - outside run_systems, which is where a frame arms things.
-    for t in query<&mut Arm> {
-        t.a.start_for(4)
-        t.b.start_next(4)
+    spawn(Seen { framed: 0, ticked: 0 })
+    spawn(Arm { a: timer(4), b: timer(4) })
+    spawn(Trigger { done: 0 })
+    for x in query<&mut Arm> {
+        x.a.start_for(4)
     }
     let mut i = 0
     while i < 8 {
@@ -1422,25 +1445,21 @@ fn main() {
         i = i + 1
     }
     for s in query<&Seen> {
-        println("seen " + str(s.for_) + " " + str(s.next_))
+        println("seen " + str(s.framed) + " " + str(s.ticked))
     }
 }
 "#;
-    let out = run_ok("start_next", src);
-    let row = rows(&out).into_iter().next().expect("one row");
-    let for_: i64 = row[1].parse().expect("start_for");
-    let next_: i64 = row[2].parse().expect("start_next");
+    let out = run_ok("whole_budget", src);
+    let row = rows(&out).into_iter().next().expect("a row");
+    let framed: i64 = row[1].parse().expect("framed");
+    let ticked: i64 = row[2].parse().expect("ticked");
     assert_eq!(
-        for_, 3,
-        "a 4-tick timer armed between ticks with `start_for` was seen running on \
-         {for_} ticks; it loses one because the frame's `tick_count()` is the last \
-         tick that COMPLETED. If this is 4 the boundary has gone away and \
-         `start_next` is redundant."
+        ticked, 4,
+        "a 4-tick timer armed INSIDE a fixed step was seen running on {ticked} ticks. If this is 5, the runtime thinks no step is running and every tick-armed duration now starts late and runs long."
     );
     assert_eq!(
-        next_, 4,
-        "a 4-tick timer armed between ticks with `start_next` was seen running on \
-         {next_} ticks, not the 4 it was given. That is the whole point of it."
+        framed, 4,
+        "a 4-tick timer armed from a FRAME was seen running on {framed} ticks. If this is 3 the deferral stopped happening, and every buffered input is one tick short again."
     );
 }
 
@@ -1482,10 +1501,10 @@ fn main() {
     set_fixed_dt(1.0 / 60.0)
     spawn(Seen { p: 0, c: 0 })
     spawn(Two { paused: timer(6), cancelled: timer(6) })
-    // `start_next`, because this arms them BETWEEN ticks exactly as a frame
-    // does - with `start` the first tick is lost and the total comes to 5, which
-    // is what this test measured before it used the right one.
-    for t in query<&mut Two> { t.paused.start_next(6); t.cancelled.start_next(6) }
+    // Armed BETWEEN ticks, exactly as a frame does. `start_for` asks the engine
+    // and defers by one, which is why the totals below come out whole - this
+    // measured 5 before that existed, because elapsed 0 never happened.
+    for t in query<&mut Two> { t.paused.start_for(6); t.cancelled.start_for(6) }
     step(2)
     for t in query<&mut Two> { t.paused.pause(); t.cancelled.cancel() }
     // A long stretch with both stopped: neither may be seen running.

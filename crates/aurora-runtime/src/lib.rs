@@ -4194,6 +4194,31 @@ pub extern "C" fn aurora_trace_overflowed() -> i64 {
     i64::from(TRACE_FULL.with(|f| f.get()))
 }
 
+thread_local! {
+    /// Is a FIXED STEP running on this thread right now?
+    ///
+    /// Set around the step loop in [`aurora_run_fixed`] and read by
+    /// [`aurora_in_fixed_step`]. It exists so a duration does not have to ask
+    /// its CALLER which clock armed it - a question the call site cannot answer,
+    /// because the same function is reached from a frame and from a system.
+    static IN_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 1 while a `stage(FixedUpdate)` system is running on this thread.
+///
+/// A frame runs BETWEEN ticks, so `tick_count()` read there is the last tick
+/// that COMPLETED - and a length armed with that origin is already one tick old
+/// when the first fixed system sees it. A length armed INSIDE a step is not.
+///
+/// The two cases are genuinely different and each is wrong in the other's place,
+/// so the prelude cannot pick one default: deferring always would make a timer
+/// armed on a tick run a tick late AND a tick long. What it can do is ask, which
+/// is what this is for. The runtime is the only thing that knows.
+#[no_mangle]
+pub extern "C" fn aurora_in_fixed_step() -> i64 {
+    i64::from(IN_FIXED.with(std::cell::Cell::get))
+}
+
 /// Fixed ticks simulated since the program started.
 ///
 /// This, not a frame counter, is what game rules should be written against: it
@@ -4288,6 +4313,10 @@ pub unsafe extern "C" fn aurora_run_fixed(
     let all = unsafe { std::slice::from_raw_parts(fns, total) };
     let all_conds = unsafe { std::slice::from_raw_parts(conds, total) };
 
+    // A FIXED STEP IS RUNNING FROM HERE. Restored rather than cleared, so a
+    // nested drain - a system that somehow reached `run_systems` - cannot report
+    // the frame as being inside a step on the way out.
+    let was_in_fixed = IN_FIXED.with(|f| f.replace(true));
     for _ in 0..steps {
         // THE COUNTER ADVANCES PER STEP, NOT PER FRAME.
         //
@@ -4325,6 +4354,7 @@ pub unsafe extern "C" fn aurora_run_fixed(
             at += len;
         }
     }
+    IN_FIXED.with(|f| f.set(was_in_fixed));
     steps
 }
 

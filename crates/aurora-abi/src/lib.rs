@@ -456,6 +456,7 @@ macro_rules! for_each_builtin {
         [internal, run_fixed,                     aurora_run_fixed,                      [Ptr, Ptr, Ptr, I64, F64],                            I64, shared, none]
         [scalar,   set_tick_rate,                 aurora_set_tick_rate,                  [F64],                                           void, shared, none]
         [scalar,   tick_count,                    aurora_tick_count,                     [],                                              I64, shared, none]
+        [scalar,   in_fixed_step,                 aurora_in_fixed_step,                  [],                                              I64, shared, none]
         [scalar,   tick_rate,                     aurora_tick_rate,                      [],                                              F64, shared, none]
         [scalar,   pin_frame_to_tick,             aurora_pin_frame_to_tick,              [],                                              void, shared, none]
         [scalar,   tick_delta,                    aurora_tick_delta,                     [],                                              F64, shared, none]

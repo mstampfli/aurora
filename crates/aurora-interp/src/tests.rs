@@ -676,6 +676,13 @@ const NO_INTERPRETER_ARM: &[&str] = &[
     "image_pixel",
     "image_samples",
     "image_width",
+    // The interpreter has no fixed-step loop, so this could only ever answer 0 -
+    // and 0 is not "unknown", it is "no step is running", which is what
+    // `Timer::start_for` reads to decide whether to defer. A wrong answer there
+    // makes every duration armed under the interpreter start a tick late.
+    // Refusing the name is the truthful failure, which is why `tick_count` and
+    // its three siblings are on this list too.
+    "in_fixed_step",
     "inject_action",
     "inject_char",
     "inject_input",

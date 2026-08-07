@@ -455,6 +455,7 @@ machine only because ticks are a fixed length.
 |---|---|
 | `set_tick_rate(hz)` | ticks per second, default 60. Values outside `1..=1000` are ignored rather than allowed to produce a zero or negative step |
 | `tick_count() -> i64` | fixed ticks simulated so far; advances at the configured rate however long frames take |
+| `in_fixed_step() -> i64` | 1 while a `stage(FixedUpdate)` system is running. A frame runs BETWEEN ticks, so a length armed there is already one tick old when the first fixed system sees it; `Timer::start_for` asks this so no caller has to know which clock armed it |
 | `tick_rate() -> f64` | the rate the fixed clock is stepping at, in ticks per second. The reader for `set_tick_rate`: without it a program that needs the rate keeps the number it passed in, which is a copy of a fact the engine already holds, and the copy is what drifts |
 | `pin_frame_to_tick()` | pin `frame_dt()` to exactly one fixed step, so the frame clock and the simulation clock cannot disagree. `set_tick_rate(hz)` followed by `set_fixed_dt(1.0 / hz)` is one intention written as two calls that must agree, and every caller spelling the second half is a place they can drift apart - this states the relation once, where both clocks live |
 | `tick_delta() -> f64` | the fixed step in seconds - what a fixed-rate system integrates with, never `frame_dt()` |
@@ -1656,8 +1657,7 @@ reason nobody can find.
 |---|---|
 | `timer(ticks) -> Timer` | a timer of that length, not started - idle |
 | `Timer::start()` | start, keeping the length it was made with |
-| `Timer::start_for(ticks)` | set the length and start. The usual call |
-| `Timer::start_next(ticks)` | set the length and start it from the NEXT tick. For something decided BETWEEN ticks - a frame reads `tick_count()` as the last tick that COMPLETED, so `start_for` from a frame is already one tick old when the first fixed system sees it, and an N-tick budget buys N-1 ticks of consumption |
+| `Timer::start_for(ticks)` | set the length and start. Armed from a FRAME it ticks from the next tick, armed inside a fixed system from this one - the caller is not asked, because it cannot know |
 | `Timer::at_least(ticks)` | ensure at least `ticks` remain; extends, never shortens. What hitstop's `if n > stop { stop = n }` means |
 | `Timer::cancel()` | idle again - neither running nor done |
 | `Timer::pause()` | stop counting, staying ARMED. Neither running nor done while paused |
