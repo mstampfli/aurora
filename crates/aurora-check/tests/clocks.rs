@@ -682,3 +682,33 @@ fn a_plain_setter_is_not_a_read_modify_write() {
         r.rmw.iter().map(|(n, _, _, _)| n).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn a_harness_main_is_not_one_of_the_programs_clocks() {
+    // A check that applies a stimulus directly - "take 40 damage, now assert the
+    // flask" - is testing a rule in isolation, and it usually drives frames too.
+    // That makes it dual-clock by construction while the GAME's path is not.
+    // Marking the FUNCTION `@anyclock` would be a lie and would silence it in
+    // the game as well, so the declaration goes on the entry point.
+    let e = errors(
+        "component Foe { hp: f32 }
+         fn hurt(d: f32) { for f in query<&mut Foe> { f.hp = f.hp - d } }
+         system strike(dt: Time) stage(FixedUpdate) { hurt(1.0) }
+         @harness fn main() { hurt(2.0) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn without_the_declaration_the_same_harness_is_refused() {
+    // THE CONTROL. `@harness` is a declaration somebody makes, not a hole the
+    // rule has - the identical program without it is exactly the case E0205
+    // exists to find.
+    let e = only(
+        "component Foe { hp: f32 }
+         fn hurt(d: f32) { for f in query<&mut Foe> { f.hp = f.hp - d } }
+         system strike(dt: Time) stage(FixedUpdate) { hurt(1.0) }
+         fn main() { hurt(2.0) }",
+    );
+    assert!(e.contains("`hurt`"), "{e}");
+}

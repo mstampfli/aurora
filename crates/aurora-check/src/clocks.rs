@@ -420,7 +420,14 @@ fn build(module: &Module) -> Graph<'_> {
                         // determinism. The declaration is still checked: a
                         // `@tick main` that reaches `frame_dt()` is `E0208`,
                         // so a real frame loop cannot quietly claim this.
-                        entry: (f.name.name == "main").then(|| declared == Some("tick")),
+                        // A `@harness` main is NOT one of the program's clocks:
+                        // it drives the rules directly to test them, and it
+                        // usually runs frames as well, so colouring it would
+                        // make every stimulus it applies dual-clock while the
+                        // GAME's own path stays single-clock. Declared away
+                        // rather than argued about, and countable.
+                        entry: (f.name.name == "main" && declared != Some("harness"))
+                            .then(|| declared == Some("tick")),
                     },
                 );
             }

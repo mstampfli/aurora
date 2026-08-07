@@ -139,6 +139,7 @@ pub const KNOWN_ATTRS: &[&str] = &[
     "tick",
     "frame",
     "anyclock",
+    "harness",
 ];
 
 /// Which clock a function DECLARES it runs on.
@@ -152,13 +153,22 @@ pub const KNOWN_ATTRS: &[&str] = &[
 /// | `@tick` | reachable ONLY from fixed systems | calling it from a frame is an error, even if it is pure |
 /// | `@frame` | reachable ONLY from frame code | calling it from a fixed system is an error |
 /// | `@anyclock` | reached from both ON PURPOSE, and idempotent | nothing - it silences the dual-clock error for this one function |
+/// | `@harness` | on a `fn main`: this entry is a TEST HARNESS, not one of the program's clocks | it colours nothing, so the rule sees only the real entries |
+///
+/// `@harness` exists because a check that applies a stimulus directly - "take 40
+/// damage, now assert the flask" - is testing a rule in isolation, which is what
+/// a unit check IS, and it usually drives `frame::step` as well. That makes it
+/// dual-clock by construction while the GAME's own path stays single-clock.
+/// Marking the FUNCTIONS `@anyclock` would be a lie and would silence them in
+/// the game too, so the declaration goes on the entry point instead. Its
+/// population is visible debt: one grep says how many harnesses there are.
 ///
 /// `@tick`/`@frame` are DECLARATIONS and are checked against the call graph, so
 /// they catch what inference cannot: a pure helper that must not be called from
 /// a frame has nothing about its body to give it away, and only the author knows.
 /// `@anyclock` is the opt-out, and its population is visible debt - one grep
 /// says how much of a program has been argued out of the rule rather than fixed.
-pub const CLOCK_ATTRS: &[&str] = &["tick", "frame", "anyclock"];
+pub const CLOCK_ATTRS: &[&str] = &["tick", "frame", "anyclock", "harness"];
 
 /// The clock attribute on an item, if it carries one.
 pub fn clock_attr(attrs: &[Attr]) -> Option<&'static str> {
