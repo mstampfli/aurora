@@ -71,4 +71,4 @@ jobs:
         # integration test is its own binary and each links the whole runtime,
         # so thin LTO runs once per binary. Same opt-level, so the timing
         # suites still measure an optimized build.
-        run: cargo test --workspace --profile release-test
+        run: cargo gate

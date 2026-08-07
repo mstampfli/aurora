@@ -1320,3 +1320,111 @@ fn the_home_pin_covers_a_real_and_mixed_set() {
          for everything - it must contain at least one row that is deliberately shared"
     );
 }
+
+/// The suite is invoked ONE way, and the way is a name.
+///
+/// **The defect this prevents.** The profile the regression suite runs under was
+/// spelled out as a literal flag pair in seven places - this repo's README,
+/// CONTRIBUTING, `docs/PRIMITIVES.md`, `.claude-rules.md`, the CI workflow, a
+/// comment in the root manifest, and the game repo's gate - and nothing made
+/// them agree. They did not. The game's gate defaulted its own knob to empty,
+/// which is cargo's dev profile, and ran the engine suite in DEBUG for months
+/// while `CONTRIBUTING.md` said in as many words "not debug either". Every test
+/// binary links the whole runtime, so the debug artifact tree reached 61 GB on a
+/// 348 GB filesystem, which then hit 100% full with one megabyte unallocated.
+/// The visible symptom was the desktop stalling on I/O.
+///
+/// So the profile is a cargo alias now - `cargo gate` - and this test is what
+/// makes that a property rather than a promise. A file that spells the flags out
+/// again is a second definition, free to drift exactly as the last seven did.
+///
+/// The needle is assembled at run time from pieces, so this file cannot match
+/// itself and no exclusion has to be remembered.
+#[test]
+fn the_suite_command_is_written_down_once() {
+    use std::path::{Path, PathBuf};
+
+    // crates/aurora-abi -> crates -> <root>
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+
+    // The one file allowed to define it, relative to the root.
+    let home = "/.cargo/config.toml";
+    // Assembled, never written: "--profile" + ' ' + "release-test".
+    let needle = format!("--{} {}-{}", "profile", "release", "test");
+
+    // TRACKED files, asked of git, rather than a directory walk. The scope of
+    // this rule is "what this repository contains", and a walk answers a
+    // different question: it also reads `.fleet/`, which is gitignored scratch
+    // holding the append-only journals of past agent runs. Those journals QUOTE
+    // the old command because that is what was true when they were written, and
+    // editing them to satisfy a ratchet would be falsifying a record.
+    //
+    // If git cannot answer, this FAILS. A file-hygiene rule that quietly scans
+    // nothing when the tooling is missing is the "passes by not looking" defect,
+    // and it is the one this repo has been bitten by most.
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["ls-files", "-z"])
+        .output()
+        .expect("`git ls-files` could not run - this rule cannot verify anything without it");
+    assert!(
+        out.status.success(),
+        "`git ls-files` failed in {}: {}",
+        root.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let files: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            Path::new(s).extension().is_some_and(|x| {
+                matches!(
+                    x.to_string_lossy().as_ref(),
+                    "md" | "rs" | "sh" | "ps1" | "yml" | "yaml" | "toml"
+                )
+            })
+        })
+        .map(|s| root.join(s))
+        .collect();
+    assert!(
+        files.len() > 20,
+        "git listed only {} candidate files - the rule is not reaching the tree, so \
+         it would pass by looking at nothing",
+        files.len()
+    );
+
+    let mut offenders = Vec::new();
+    for f in &files {
+        let rel = f
+            .strip_prefix(&root)
+            .map(|r| format!("/{}", r.display()))
+            .unwrap_or_else(|_| f.display().to_string());
+        if rel.replace('\\', "/") == home {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(f) else {
+            continue;
+        };
+        for (i, line) in src.lines().enumerate() {
+            if line.contains(&needle) {
+                offenders.push(format!("{}:{}", rel.trim_start_matches('/'), i + 1));
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "{} place(s) spell the suite's profile out instead of using the `cargo gate` \
+         alias in .cargo/config.toml: {:?}\n\
+         That is a second definition of how the suite runs, and the last time there \
+         were several they disagreed - the game's gate ran the whole engine suite in \
+         debug for months. Use `cargo gate` (or `cargo t -p <crate>` for one crate).",
+        offenders.len(),
+        offenders
+    );
+}

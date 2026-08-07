@@ -1,0 +1,23 @@
+# ONE definition of how Aurora's suite is run.
+#
+# The profile the regression suite runs under was written down in three places
+# and they were free to disagree: `CONTRIBUTING.md` said `--profile release-test`
+# and "not debug either", the poly-souls gate defaulted its own knob to empty
+# (cargo's dev profile) and ran the suite in DEBUG for months, and anyone running
+# it by hand retyped whichever they remembered.
+#
+# Nothing made them agree, so they did not. The debug artifact tree that gate
+# maintained reached 61 GB - on a 348 GB filesystem that then hit 100% full with
+# 1 MiB unallocated, which is what a btrfs write stall looks like from the
+# outside. No consumer ever read those artifacts: every other caller used
+# release-test.
+#
+# So the profile is a NAME now, not a string each caller repeats. `cargo gate`
+# is the suite; change it here and the doc, the game's gate and every hand-run
+# follow. `-j` is deliberately NOT baked in: how many jobs a machine can afford
+# is a fact about the machine, and belongs with the caller that knows it.
+[alias]
+gate = ["test", "--workspace", "--profile", "release-test"]
+# The same profile for one crate's tests, so the inner loop measures what the
+# gate measures. `cargo t -p aurora-abi`.
+t = ["test", "--profile", "release-test"]

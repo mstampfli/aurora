@@ -146,7 +146,7 @@ renderer feature.
 
 ```sh
 cargo build --release --workspace                       # the toolchain (Cranelift takes a moment the first time)
-cargo test --workspace --profile release-test -j 4      # the gate. About two minutes
+cargo gate -j 4                                         # the gate. About two minutes
 cargo fmt --check                                       # also part of the gate
 ```
 
@@ -182,7 +182,7 @@ the auto-included standard library).
 ## Tests
 
 ```sh
-AURORA_TEST_FBX_DIR=/path/to/fbx cargo test --workspace --profile release-test -j 4
+AURORA_TEST_FBX_DIR=/path/to/fbx cargo gate -j 4
 ```
 
 That is the whole workspace, including the GPU and socket suites. `cargo test

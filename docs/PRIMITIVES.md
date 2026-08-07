@@ -254,7 +254,7 @@ about the wrong subsystem.
 
 ## Running the tests
 
-    cargo test --workspace --profile release-test -j 4
+    cargo gate -j 4
 
 `release-test` inherits `release` and turns LTO off. `--release` runs the same
 tests in ninety-plus minutes, almost all of it linking: every integration test

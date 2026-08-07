@@ -55,7 +55,7 @@ lto = "thin"
 # measures something like real behaviour, and has no reason to pay for
 # cross-crate inlining it will never ship.
 #
-#     cargo test --workspace --profile release-test -j 4
+#     cargo gate -j 4        # the alias in .cargo/config.toml; see CONTRIBUTING.md
 #
 # Same opt-level, so the timing-sensitive tests (frame_clock, fixed_stage) still
 # measure an optimized build. `debug-assertions` stays on because a test is

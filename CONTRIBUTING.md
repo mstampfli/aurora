@@ -7,8 +7,8 @@ to work in them. Neither restates the other.
 
 ```sh
 cargo check -p aurora-typeck                              # the inner loop. Seconds.
-cargo test --profile release-test -j 4 -p aurora-abi      # one crate's tests
-cargo test --workspace --profile release-test -j 4        # THE GATE. About two minutes.
+cargo t -j 4 -p aurora-abi                                # one crate's tests
+cargo gate -j 4                                           # THE GATE. About two minutes.
 cargo fmt --check                                         # part of the gate; run cargo fmt first
 ```
 
@@ -19,7 +19,7 @@ FBX importer - and they need `AURORA_TEST_FBX_DIR` pointing at a directory of
 them:
 
 ```sh
-AURORA_TEST_FBX_DIR=/path/to/staged/fbx cargo test --workspace --profile release-test -j 4
+AURORA_TEST_FBX_DIR=/path/to/staged/fbx cargo gate -j 4
 ```
 
 **Unset, those tests now FAIL rather than skip.** That default is deliberate and
@@ -32,12 +32,19 @@ them as passing the whole time, so the test COUNT could never reveal it either.
 If you genuinely do not have the packs, say so explicitly:
 
 ```sh
-AURORA_SKIP_FIXTURE_TESTS=1 cargo test --workspace --profile release-test -j 4
+AURORA_SKIP_FIXTURE_TESTS=1 cargo gate -j 4
 ```
 
 Having to type that is the point. A check that cannot run should be as loud as
 one that fails.
 
+
+**`cargo gate` is where the profile is written down, once.** The alias lives in
+`.cargo/config.toml` and runs the whole workspace under `release-test`. It exists because
+this profile used to be a string that every caller repeated: this file said `release-test`, and the
+game's gate defaulted its own knob to empty and ran the suite in DEBUG for months. Nothing made
+them agree. `-j` stays with the caller, because how many jobs a machine can afford is a fact about
+the machine.
 
 **`release-test`, not `release`.** It inherits `release` and turns LTO off. The suite used to be
 run with `--release` and took ninety-plus minutes, almost all of it LINKING: every integration test
