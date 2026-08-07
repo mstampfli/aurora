@@ -681,6 +681,27 @@ Reading is never constrained. Dropping an `owns` is a legitimate answer and
 means "§6.2's ordering rules apply to this component instead" — an owner is
 unique or it is not an owner.
 
+### 6.2d A system parameter is always 0
+
+`run_systems()` dispatches a system with **no arguments**. Codegen binds every
+parameter to the integer 0 and says so at the site it does it: *"params bound to
+0 - no resource providers yet"*. There is no resource registry, so there is
+nothing for a parameter to be bound to.
+
+So **reading** a system parameter is `E0214`. It is a value nobody wrote, and
+reading a FIELD of one does not compile at all - `system step(s: &mut Session) {
+s.arena = 1 }` passed `check` and then failed codegen with "invalid field access
+in JIT", which is the class §16 of `CONTRIBUTING` exists to make unspeakable.
+
+**Declaring one and not reading it is fine**, and that is deliberate rather than
+lenient: `(dt: Time)` as a marker on a system that never reads it is harmless and
+widespread. For the tick's length use `tick_delta()`; for the frame's,
+`frame_dt()`.
+
+This is not a design statement about resources - it is an accurate report that
+they are not implemented. When a provider exists, the rule narrows to parameters
+no provider supplies.
+
 ### 6.3 Structural commands
 - `spawn(c1, c2, ...)` → `Entity`. Component types must be distinct.
 - `despawn(e)` removes the entity **immediately**. Measured: a system that

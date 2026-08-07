@@ -1363,3 +1363,31 @@ fn a_binding_in_a_closed_block_does_not_hide_a_later_capture() {
         "a binding in a CLOSED block hid the capture of `s`: {errs:?}"
     );
 }
+
+// --- system parameters are always 0 (E0214) ---------------------------------
+
+#[test]
+fn reading_a_system_parameter_is_refused() {
+    // `run_systems()` dispatches with NO ARGUMENTS - codegen binds every system
+    // parameter to 0 and says so at the site. So reading one is a value nobody
+    // wrote, and reading a FIELD of one does not compile at all: `system
+    // step(s: &mut Session) { s.arena = .. }` passed `check` and then failed
+    // codegen with "invalid field access in JIT", which is rule 16 exactly.
+    let errs = check_src(
+        "struct Session { arena: i64 }
+         system step(s: &mut Session) stage(Update) { let a = s.arena }",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("always 0")),
+        "reading a system parameter must be refused while no resource provides it: {errs:?}"
+    );
+}
+
+#[test]
+fn declaring_a_system_parameter_without_reading_it_is_fine() {
+    // THE CONTROL, and the reason this refuses the USE and not the declaration:
+    // `(dt: Time)` as a marker on a system that never reads it is harmless and
+    // widespread - every system in Aurora's own tests is written that way.
+    let errs = check_src("system step(dt: Time) stage(Update) { let a = 1 }");
+    assert!(errs.is_empty(), "expected clean, got {errs:?}");
+}

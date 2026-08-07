@@ -212,8 +212,71 @@ fn check_run_condition(
     access.reads.extend(cond_access.reads);
 }
 
+/// A system parameter READ in the body - which is a value that is always zero.
+///
+/// `run_systems()` dispatches a system with NO ARGUMENTS: codegen binds every
+/// parameter to the integer 0 and says so at the site ("params bound to 0 - no
+/// resource providers yet"). So `system move(dt: Time) { ... dt ... }` compiles,
+/// runs, and reads zero, and `system step(s: &mut Session) { s.arena = .. }`
+/// passes `check` and then fails codegen with "invalid field access in JIT".
+///
+/// That is rule 16 - `check` compiles what `run` compiles - and the honest fix
+/// while resource providers do not exist is to refuse the USE rather than the
+/// declaration. `(dt: Time)` as a marker on a system that never reads it is
+/// harmless and widespread; reading one is a value nobody wrote.
+fn check_system_params(module: &Module, diags: &mut Vec<Diagnostic>) {
+    use aurora_ast::visit::{walk_expr, Visitor};
+    struct Find<'a> {
+        names: &'a [String],
+        hits: Vec<(String, Span)>,
+    }
+    impl<'ast> Visitor<'ast> for Find<'_> {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            if let aurora_ast::ExprKind::Path(p) = &e.kind {
+                if p.segments.len() == 1 {
+                    let n = &p.segments[0].ident.name;
+                    if self.names.iter().any(|c| c == n) {
+                        self.hits.push((n.clone(), e.span));
+                    }
+                }
+            }
+            walk_expr(self, e)
+        }
+    }
+    for item in &module.items {
+        let ItemKind::System(sys) = &item.kind else {
+            continue;
+        };
+        let names: Vec<String> = sys.params.iter().map(|p| p.name.name.clone()).collect();
+        if names.is_empty() {
+            continue;
+        }
+        let mut f = Find {
+            names: &names,
+            hits: Vec::new(),
+        };
+        f.visit_block(&sys.body);
+        for (name, span) in f.hits {
+            diags.push(
+                Diagnostic::error(format!(
+                    "`{name}` is a system parameter, and a system parameter is always 0"
+                ))
+                .with_code("E0214")
+                .primary(span, "no resource provides this")
+                .note(
+                    "`run_systems()` dispatches a system with no arguments, so codegen binds                      every parameter to 0 - reading one is a value nobody wrote, and reading a                      FIELD of one does not compile at all",
+                )
+                .note(
+                    "declaring `(dt: Time)` and not reading it is fine; for the tick's length                      use `tick_delta()`, and for the frame's use `frame_dt()`",
+                ),
+            );
+        }
+    }
+}
+
 pub(crate) fn check_queries_and_schedule(module: &Module, diags: &mut Vec<Diagnostic>) {
     check_every_query(module, diags);
+    check_system_params(module, diags);
     let mut systems = Vec::new();
 
     for item in &module.items {
