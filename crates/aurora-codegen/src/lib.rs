@@ -5509,7 +5509,27 @@ fn tr_call(
         // length per layer, because the accumulator loop belongs in Rust rather
         // than in emitted code and a multi-system layer must still run
         // concurrently once inside it.
-        if !env.fixed_layers.is_empty() {
+        // THE CLOCK ADVANCES BECAUSE TIME PASSES, NOT BECAUSE SOMETHING WANTS IT.
+        //
+        // This call used to be emitted only when `fixed_layers` was non-empty,
+        // which read as an obvious economy: no fixed systems, nothing to run.
+        // But `aurora_run_fixed` does not only RUN the fixed schedule, it is
+        // also the only thing that advances the fixed clock - so a program with
+        // no `stage(FixedUpdate)` system had no clock at all. `tick_count()`
+        // answered 0 forever, `tick_alpha()` 0, and both stayed callable and
+        // documented as "fixed ticks simulated since the program started".
+        //
+        // Measured, ten frames at a pinned 1/60 dt: `tick_count()` = 0 with no
+        // fixed system, 10 with one trivial one. Nothing warned; the number was
+        // simply wrong, and every rule written against it was wrong with it.
+        //
+        // The runtime already handles the empty case correctly - it advances
+        // `ticks` BEFORE returning early on `n_layers == 0`, and never reads the
+        // pointers - so an empty schedule passes nulls and costs one call.
+        let (fns, conds, lens) = if env.fixed_layers.is_empty() {
+            let null = b.ins().iconst(env.ptr_ty, 0);
+            (null, null, null)
+        } else {
             let total: usize = env.fixed_layers.iter().map(|l| l.len()).sum();
             let fns = alloc(b, env, total);
             // One condition address per system, or zero for "always runs". The
@@ -5530,13 +5550,14 @@ fn tr_call(
                     at += 1;
                 }
             }
-            let dt_f = m.declare_func_in_func(env.hosts["frame_dt"], b.func);
-            let dt_call = b.ins().call(dt_f, &[]);
-            let dt = b.inst_results(dt_call)[0];
-            let n_layers = b.ins().iconst(types::I64, env.fixed_layers.len() as i64);
-            let run_fixed = m.declare_func_in_func(env.hosts["run_fixed"], b.func);
-            b.ins().call(run_fixed, &[fns, conds, lens, n_layers, dt]);
-        }
+            (fns, conds, lens)
+        };
+        let dt_f = m.declare_func_in_func(env.hosts["frame_dt"], b.func);
+        let dt_call = b.ins().call(dt_f, &[]);
+        let dt = b.inst_results(dt_call)[0];
+        let n_layers = b.ins().iconst(types::I64, env.fixed_layers.len() as i64);
+        let run_fixed = m.declare_func_in_func(env.hosts["run_fixed"], b.func);
+        b.ins().call(run_fixed, &[fns, conds, lens, n_layers, dt]);
 
         // Then the frame schedule, layer by layer. A single-system layer is a
         // direct call; a multi-system layer is handed to `aurora_run_parallel`,

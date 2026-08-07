@@ -4233,10 +4233,17 @@ pub extern "C" fn aurora_tick_delta() -> f64 {
 /// and a layer with several systems runs them concurrently exactly as
 /// [`aurora_run_parallel`] does for the frame schedule.
 ///
+/// THE CLOCK ADVANCES FIRST, and unconditionally. A program with no fixed-stage
+/// system still has time passing in it: `run_systems()` calls this with
+/// `n_layers = 0` precisely so `tick_count()` and `tick_alpha()` answer about the
+/// world rather than about the schedule's contents. Advancing after the early
+/// return would put that back.
+///
 /// # Safety
-/// `fns` must point to the sum of `lens[0..n_layers]` initialized addresses, each
-/// a live compiled system, and `lens` to `n_layers` initialized lengths. All must
-/// stay valid for the whole call.
+/// When `n_layers > 0`, `fns` must point to the sum of `lens[0..n_layers]`
+/// initialized addresses, each a live compiled system, and `lens` to `n_layers`
+/// initialized lengths; all must stay valid for the whole call. When `n_layers`
+/// is 0 none of the three pointers is read and they may be null.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_run_fixed(
     fns: *const usize,
@@ -4264,11 +4271,16 @@ pub unsafe extern "C" fn aurora_run_fixed(
             // Debt beyond the ceiling is written off, not banked.
             f.owed = 0.0;
         }
-        f.ticks += run;
         run
     });
 
-    if n_layers == 0 || steps == 0 {
+    if steps == 0 {
+        return 0;
+    }
+    if n_layers == 0 {
+        // Nothing observes the steps individually, so the whole frame's worth
+        // lands at once. The end-of-frame value is identical either way.
+        FIXED.with(|f| f.borrow_mut().ticks += steps);
         return steps;
     }
     let lens = unsafe { std::slice::from_raw_parts(lens, n_layers) };
@@ -4277,6 +4289,24 @@ pub unsafe extern "C" fn aurora_run_fixed(
     let all_conds = unsafe { std::slice::from_raw_parts(conds, total) };
 
     for _ in 0..steps {
+        // THE COUNTER ADVANCES PER STEP, NOT PER FRAME.
+        //
+        // It used to be `f.ticks += run` once, before the loop, so every step of
+        // a frame observed the SAME `tick_count()` - and that value was the one
+        // the frame would end on. Measured at three ticks per frame, six steps
+        // read 3, 3, 3, 6, 6, 6 where they must read 1..6.
+        //
+        // That made `tick_count()` frame-quantised in the one place rules are
+        // supposed to be frame-independent. Any rule inside a fixed system that
+        // compared it against a deadline fired early or late by up to a frame's
+        // worth of ticks depending on the frame rate, and any origin captured
+        // from it - a stopwatch's zero, a cooldown's start - was quantised to a
+        // frame boundary. This engine had already been chased through exactly
+        // that defect one layer up, in a game's fight timer.
+        //
+        // Incrementing BEFORE the step means `tick_count()` is the tick being
+        // simulated right now, and the value after the frame is unchanged.
+        FIXED.with(|f| f.borrow_mut().ticks += 1);
         let mut at = 0usize;
         for &len in lens {
             let len = len.max(0) as usize;
