@@ -514,6 +514,118 @@ impl Stopwatch {
 }
 
 // ============================================================================
+// Timer - a Stopwatch WITH A LENGTH
+// ============================================================================
+//
+// The commonest thing in a game after "how long has this been going" is "for how
+// much longer", and it is hand-rolled the same way every time: a field set to a
+// duration and a system that subtracts one from it.
+//
+// That shape has a defect which is not about arithmetic at all. IT ONLY RUNS IF
+// SOMETHING RUNS IT. Measured in a game on this engine: stopping `boss_tick` for
+// corpses was correct, and it was also the only thing decrementing the guard
+// counter - so dead bodies went on deflecting the player and pinning their
+// posture bar forever. Nothing was wrong with the countdown; the system that fed
+// it had legitimately stopped, and a countdown that is not counted is frozen at
+// whatever it last held.
+//
+// A length measured against `tick_count()` cannot freeze, because nobody has to
+// tick it. The bug becomes unspeakable rather than fixed.
+//
+// Counted in the same game: 16 fields counted down by hand, 11 of them set from
+// a named duration constant - flinch, stagger, buffered input, a nav refresh, a
+// grapple. Two deliberately are NOT timers and are the reason this is a distinct
+// type rather than a pattern to apply everywhere: a flask COUNT also decrements,
+// and a guard that counts up while held and down through its recovery is a state
+// machine wearing a timer's clothes.
+//
+// Built ON `Stopwatch` rather than beside it, so there is exactly one place in
+// this prelude that derives elapsed time from the tick.
+struct Timer { w: Stopwatch, len: i64 }
+
+// A timer of `ticks` length, not yet started. Idle: neither running nor done.
+fn timer(ticks: i64) -> Timer { Timer { w: stopwatch(), len: ticks } }
+
+impl Timer {
+    // Start, keeping the length it was made with.
+    fn start(self) { self.w.start() }
+
+    // Start, and set the length now - the usual call, because a duration is
+    // normally chosen at the moment the thing happens.
+    fn start_for(self, ticks: i64) {
+        self.len = ticks
+        self.w.start()
+    }
+
+    // Ensure at least `ticks` remain, extending but never shortening.
+    //
+    // This exists because hitstop is written `if ticks > a.stop { a.stop = ticks }`
+    // in every game that has it: two hits landing together should hold for the
+    // longer of the two, not the later one. Written out at the call site that is
+    // a compare-and-assign somebody has to get the direction of right.
+    fn at_least(self, ticks: i64) {
+        if self.left() < ticks {
+            self.start_for(ticks)
+        }
+    }
+
+    // Cancel. Neither running nor done afterwards - it is idle again.
+    fn cancel(self) { self.w.stop() }
+
+    fn length(self) -> i64 { self.len }
+    fn elapsed(self) -> i64 { self.w.ticks() }
+
+    // 1 while it is counting and has not expired. This is what a hand-rolled
+    // `if x > 0` was asking.
+    fn running(self) -> i64 {
+        if self.w.running() == 0 {
+            return 0
+        }
+        if self.w.ticks() < self.len { 1 } else { 0 }
+    }
+
+    // 1 once it has expired, and only if it was ever started.
+    //
+    // `running` and `done` are NOT complements: a timer that was never started,
+    // or has been cancelled, is neither. That is deliberate - collapsing idle
+    // into "done" is how a thing fires once at startup for a reason nobody can
+    // find.
+    fn done(self) -> i64 {
+        if self.w.running() == 0 {
+            return 0
+        }
+        if self.w.ticks() >= self.len { 1 } else { 0 }
+    }
+
+    // Ticks remaining, never negative, and 0 when idle.
+    fn left(self) -> i64 {
+        if self.running() == 0 {
+            return 0
+        }
+        self.len - self.w.ticks()
+    }
+
+    // How far through, in `0..1`. A zero-length timer is finished immediately
+    // rather than dividing by zero.
+    fn fraction(self) -> f64 {
+        if self.len <= 0 {
+            return 1.0
+        }
+        let f = (self.w.ticks() as f64) / (self.len as f64)
+        if f < 0.0 {
+            return 0.0
+        }
+        if f > 1.0 {
+            return 1.0
+        }
+        f
+    }
+
+    // The remaining time in seconds, through the one conversion.
+    fn seconds_left(self) -> f64 { ticks_to_seconds(self.left()) }
+}
+
+// ============================================================================
 // Held and Impulse - carrying a value from the FRAME to the TICK
 // ============================================================================
 //

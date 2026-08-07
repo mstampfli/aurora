@@ -1244,3 +1244,137 @@ fn main() {{
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Timer
+// ---------------------------------------------------------------------------
+
+/// A `Timer` expires after its length in TICKS, and cannot freeze.
+///
+/// The point of the type is that nothing has to run for it to be right, so the
+/// case that matters is the one a hand-rolled countdown fails: NOTHING TICKS IT.
+/// The program below never runs a system that touches the timer after starting
+/// it - the clock simply advances - and the timer must still expire. A field
+/// decremented by a system that stopped running stays frozen at whatever it last
+/// held, which is how corpses went on deflecting the player forever.
+///
+/// Run at one and three ticks per frame, with expectations computed in Rust from
+/// the frame count and the pinned dt, never from another clock reading.
+#[test]
+fn a_timer_expires_on_the_tick_with_nothing_ticking_it() {
+    for (dt, frames, per_frame) in [("1.0 / 60.0", 12, 1), ("3.0 / 60.0", 4, 3)] {
+        // Length 7 of the 12 ticks, so it expires PART WAY: a timer that only
+        // passed because the run ended after it would prove nothing.
+        let src = format!(
+            r#"
+component Beat {{ n: i64 }}
+system beat() stage(FixedUpdate) {{ for b in query<&mut Beat> {{ b.n = b.n + 1 }} }}
+
+fn main() {{
+    set_tick_rate(60.0)
+    set_fixed_dt({dt})
+    spawn(Beat {{ n: 0 }})
+    let mut t = timer(7)
+    println("idle " + str(t.running()) + " " + str(t.done()) + " " + str(t.left()))
+    t.start()
+    println("started " + str(t.running()) + " " + str(t.done()) + " " + str(t.left()))
+    let mut i = 0
+    while i < {frames} {{
+        run_systems()
+        i = i + 1
+    }}
+    println("after " + str(tick_count()) + " " + str(t.running()) + " " + str(t.done())
+        + " " + str(t.elapsed()) + " " + str(t.left()))
+    t.cancel()
+    println("cancelled " + str(t.running()) + " " + str(t.done()) + " " + str(t.left()))
+    // at_least EXTENDS and never shortens.
+    // A ZERO-LENGTH timer that was never started is still IDLE. The guard in
+    // `done` is only load-bearing here: at any other length an unstarted timer
+    // reads not-done by accident, because 0 elapsed is below it.
+    let mut z = timer(0)
+    println("zero " + str(z.running()) + " " + str(z.done()) + " " + str(z.fraction()))
+    let mut h = timer(0)
+    h.start_for(4)
+    h.at_least(2)
+    let short = h.left()
+    h.at_least(9)
+    println("atleast " + str(short) + " " + str(h.left()))
+}}
+"#
+        );
+        let out = run_ok("timer", &src);
+        let mut got = std::collections::HashMap::new();
+        for r in rows(&out) {
+            got.insert(r[0].clone(), r[1..].to_vec());
+        }
+        let at = |k: &str| -> Vec<String> {
+            got.get(k)
+                .unwrap_or_else(|| panic!("dt={dt}: no `{k}` row in:\n{out}"))
+                .clone()
+        };
+
+        assert_eq!(
+            at("idle"),
+            vec!["0", "0", "0"],
+            "dt={dt}: a timer that was never started must be neither running nor \
+             done. Collapsing idle into done fires things once at startup."
+        );
+        assert_eq!(
+            at("started"),
+            vec!["1", "0", "7"],
+            "dt={dt}: a just-started timer of length 7 must be running with 7 left"
+        );
+
+        let after = at("after");
+        let ticks: i64 = after[0].parse().expect("ticks");
+        assert_eq!(
+            ticks,
+            frames * per_frame,
+            "dt={dt}: {frames} frames at {per_frame} ticks each is {} ticks",
+            frames * per_frame
+        );
+        // 12 ticks against a length of 7: expired, with NOTHING having ticked it.
+        assert_eq!(
+            (after[1].as_str(), after[2].as_str()),
+            ("0", "1"),
+            "dt={dt}: after {ticks} ticks a 7-tick timer is not done. Nothing in \
+             that program touches the timer after starting it, which is exactly \
+             the case a decrement-driven countdown gets wrong when the system \
+             feeding it stops running."
+        );
+        assert_eq!(
+            after[3],
+            ticks.to_string(),
+            "dt={dt}: elapsed disagrees with the engine's tick count"
+        );
+        assert_eq!(
+            after[4], "0",
+            "dt={dt}: an expired timer must report 0 left"
+        );
+
+        assert_eq!(
+            at("cancelled"),
+            vec!["0", "0", "0"],
+            "dt={dt}: a cancelled timer must be idle - neither running nor done"
+        );
+        // The edge the `done` guard actually exists for. At length 7 an unstarted
+        // timer reads not-done by accident (0 elapsed is below 7); at length ZERO
+        // only the guard prevents it claiming to have finished before it began.
+        assert_eq!(
+            at("zero"),
+            vec!["0", "0", "1.0"],
+            "dt={dt}: a zero-length timer that was never started reports done. It \
+             has not begun, so it cannot have finished - and something wired to \
+             its expiry would fire once at startup for no findable reason. \
+             (fraction is 1 by definition: a zero-length span is over, not a \
+             division by zero.)"
+        );
+        // 4 started, then at_least(2) must NOT shorten it; at_least(9) extends.
+        assert_eq!(
+            at("atleast"),
+            vec!["4", "9"],
+            "dt={dt}: at_least shortened a timer. Two hits landing together hold \
+             for the LONGER of the two, which is the whole reason it exists."
+        );
+    }
+}

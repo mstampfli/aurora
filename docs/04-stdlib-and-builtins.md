@@ -1628,6 +1628,38 @@ than a bug that appears at 30 fps. `Impulse` has `take`; `Held` does not.
 | `Impulse::peek() -> f64` | what is pending, without taking it |
 | `Impulse::take() -> f64` | tick side: the value, once. The next tick of the same frame gets 0 |
 
+### `Timer` - a `Stopwatch` with a length
+
+"For how much longer" is hand-rolled the same way in every game: a field set to a
+duration and a system that subtracts one from it. That shape has a defect which
+is not about arithmetic - IT ONLY RUNS IF SOMETHING RUNS IT. Measured on this
+engine: stopping a per-creature tick for corpses was correct, and it was also the
+only thing decrementing the guard counter, so dead bodies deflected the player
+forever. Nothing was wrong with the countdown; the system feeding it had
+legitimately stopped, and a countdown that is not counted freezes.
+
+A length measured against `tick_count()` cannot freeze, because nobody has to
+tick it.
+
+`running` and `done` are not complements: a timer never started, or cancelled, is
+neither. Collapsing idle into "done" is how something fires once at startup for a
+reason nobody can find.
+
+| Name | Contract |
+|---|---|
+| `timer(ticks) -> Timer` | a timer of that length, not started - idle |
+| `Timer::start()` | start, keeping the length it was made with |
+| `Timer::start_for(ticks)` | set the length and start. The usual call |
+| `Timer::at_least(ticks)` | ensure at least `ticks` remain; extends, never shortens. What hitstop's `if n > stop { stop = n }` means |
+| `Timer::cancel()` | idle again - neither running nor done |
+| `Timer::running() -> i64` | 1 while counting and not expired. What a hand-rolled `if x > 0` asked |
+| `Timer::done() -> i64` | 1 once expired, and only if it was ever started |
+| `Timer::left() -> i64` | ticks remaining, never negative, 0 when idle |
+| `Timer::elapsed() -> i64` | ticks since it started |
+| `Timer::length() -> i64` | the length it is counting to |
+| `Timer::fraction() -> f64` | how far through, in `0..1`. A zero-length timer is finished, not a division by zero |
+| `Timer::seconds_left() -> f64` | the remainder in seconds, through the one conversion |
+
 ### `List<T>` - the bounded list
 
 One implementation for every element type. `LIST_CAPACITY` is **32** and is the
