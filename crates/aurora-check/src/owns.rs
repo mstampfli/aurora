@@ -49,7 +49,7 @@ use aurora_span::Span;
 /// Two systems declared `owns` for one component.
 pub const E_TWO_OWNERS: &str = "E0209";
 /// Something that is not the owner writes an owned component.
-pub const E_FOREIGN_WRITE: &str = "E0210";
+pub const E_FOREIGN_WRITE: &str = "E0213";
 
 /// Every component field whose type is a MAILBOX - `Held` or `Impulse`.
 ///

@@ -648,6 +648,39 @@ prints them, along with the shortest **route** from each clock to every finding.
 "Reached from both" is not actionable; `main -> scene::steer -> sim::owe_step`
 names the caller to move.
 
+### 6.2c One writer per component
+
+`owns(C)` on a system declares it the **only** writer of component `C`:
+
+```
+system move() stage(FixedUpdate) owns(Motion) after(input_to_intents)
+```
+
+§6.2 proves two writers do not RACE. This says something stronger and simpler:
+there is one writer, named, and everybody else reads. Two systems declaring
+`owns` for one component is `E0209`; anything else that writes it is `E0213`.
+
+It exists because the question underneath — *may a frame write simulation
+state?* — has no answer without an owner. Inferring it needs an idempotence
+judgement, and idempotence is not decidable from the syntax. Measured on a real
+game, the inference flagged 32 frame-only writers of which 24 were correct as
+written, could not see a read-modify-write split across a getter and a setter
+(`owe(d) { set_x(get_x() + d) }` names the field in neither half), and reported
+one defect once per level of the call chain. A declaration has none of those
+failure modes.
+
+Three things are **not** writes, each for a reason rather than for convenience:
+
+| | Why |
+|---|---|
+| the owner's own helpers | ownership is about the WRITE, and a system that writes through three functions still wrote it; reachability from the owner is what tells a helper from a stranger |
+| `spawn(C { .. })` | creating a row is not mutating one. Requiring the owner to also be the spawner would force every spawn through the system that runs the thing, and "which components is this entity born with" is `A requires B`'s question |
+| a post to a `Held` or `Impulse` field | those types exist to carry a value from the frame to the tick (§`docs/04`). Writing one from the frame is the supported way to hand the owner an input, not a competing writer. Ownership constrains a component's PLAIN state |
+
+Reading is never constrained. Dropping an `owns` is a legitimate answer and
+means "§6.2's ordering rules apply to this component instead" — an owner is
+unique or it is not an owner.
+
 ### 6.3 Structural commands
 - `spawn(c1, c2, ...)` → `Entity`. Component types must be distinct.
 - `despawn(e)` removes the entity **immediately**. Measured: a system that

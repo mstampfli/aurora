@@ -285,12 +285,20 @@ mod tests {
     /// | `E04xx` | `aurora-codegen`, `aurora-runtime` |
     /// | `E0330` | `aurorac`, the driver |
     ///
-    /// The blocks are a convention; ONE CRATE PER CODE is the invariant, and it
-    /// is what this asserts. Scanning stops at `#[cfg(test)]` because a test
+    /// The blocks are a convention; ONE FILE PER CODE is the invariant, and it is
+    /// what this asserts. Scanning stops at `#[cfg(test)]` because a test
     /// rendering somebody else's diagnostic - as the one above does - is not a
     /// second definition of it.
+    ///
+    /// **Per CRATE was too weak, and it let one through the day it was written.**
+    /// `owns.rs` took `E0210` while `resolve.rs` already had it - same crate, so
+    /// the check saw nothing, and the code meant both "something that is not the
+    /// owner writes this component" and an unresolved-name error. A rule lives in
+    /// one file; two files emitting one code is two rules wearing one name, which
+    /// is the whole defect. Several sites in ONE file are fine - that is one rule
+    /// with several call sites, and `ecs.rs` has five for `E0317`.
     #[test]
-    fn an_error_code_belongs_to_one_crate() {
+    fn an_error_code_belongs_to_one_file() {
         use std::collections::BTreeMap;
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -321,16 +329,33 @@ mod tests {
                 if line.contains("#[cfg(test)]") {
                     break;
                 }
-                let Some(rest) = line.split_once("with_code(\"") else {
+                // A QUOTED CODE ANYWHERE, not just inside `with_code(..)`.
+                //
+                // Scanning only the call site made this blind to every code
+                // declared as a constant - `pub const E_FOREIGN_WRITE: &str =
+                // "E0213";` with `.with_code(E_FOREIGN_WRITE)` at the use - and
+                // that is how most of them are written now. The check reported
+                // clean against a planted collision, which is the one failure a
+                // gate may not have.
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                let Some(rest) = line.split_once("\"E0") else {
                     continue;
                 };
-                let Some((code, _)) = rest.1.split_once('"') else {
+                let Some((digits, _)) = rest.1.split_once('"') else {
                     continue;
                 };
+                if digits.len() != 3 || !digits.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let code = format!("E0{digits}");
+                let code = code.as_str();
                 owners
                     .entry(code.to_string())
                     .or_default()
-                    .entry(krate.clone())
+                    .entry(rel.clone())
                     .or_default()
                     .push(format!("{rel}:{}", i + 1));
             }
@@ -353,7 +378,7 @@ mod tests {
             .collect();
         assert!(
             clashes.is_empty(),
-            "{} error code(s) are emitted by more than one crate, so each means two \
+            "{} error code(s) are emitted from more than one FILE, so each means two \
              things and a search for one finds both:\n  {}",
             clashes.len(),
             clashes.join("\n  ")
