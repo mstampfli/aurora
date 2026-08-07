@@ -3134,7 +3134,13 @@ pub(crate) const CELL_INPUT_PREV: usize = 11;
 /// job. Without it `pad_connected` answers 0 and every stick answers 0.0 to
 /// every system in a parallel layer: legal values that every caller handles.
 pub(crate) const CELL_PADS: usize = 12;
-pub(crate) const ROUTED_CELLS: usize = 13;
+/// The write trace. Unrouted, it did exactly what the note above this list
+/// warns of: a worker "reports an empty world", so every component write made
+/// by a system in a MULTI-SYSTEM (concurrent) layer was dropped in silence.
+/// Measured on poly-souls before this: 7682 of 8487 writes discarded, including
+/// all 1329 to `sim::Body`, while the trace reported itself complete.
+pub(crate) const CELL_TRACE: usize = 13;
+pub(crate) const ROUTED_CELLS: usize = 14;
 
 /// A `*const ParWorld` that may be sent to a pool worker.
 ///
@@ -3278,7 +3284,7 @@ pub unsafe extern "C" fn aurora_store_component(e: i64, tid: i64, ptr: *const u8
     //
     // `field` is `comp_id("<row>")` - a name no identifier can collide with,
     // because the whole row moved rather than one field of it.
-    if TRACE_ON.with(|t| t.get()) {
+    if TRACE.with(|t| t.borrow().on) {
         let after = aurora_hash_bytes(ptr as i64, size);
         let before = with_world(|w| {
             match w
@@ -4061,11 +4067,52 @@ pub struct TraceRec {
 /// conversion is checked against, and a ring silently discards exactly those.
 const TRACE_CAP: usize = 1 << 20;
 
-thread_local! {
-    static TRACE: std::cell::RefCell<Vec<TraceRec>> = const { std::cell::RefCell::new(Vec::new()) };
-    static TRACE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TRACE_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Everything the write trace holds, in ONE cell so it routes as one thing.
+///
+/// Three separate cells would be three chances to route two of them.
+struct Trace {
+    recs: Vec<TraceRec>,
+    on: bool,
+    full: bool,
 }
+
+thread_local! {
+    static TRACE_OWN: RefCell<Trace> = const {
+        RefCell::new(Trace { recs: Vec::new(), on: false, full: false })
+    };
+}
+
+/// The write trace, routed to the batch owner's while this thread is a worker.
+/// See `ROUTED_CELLS`.
+///
+/// THE RECORDING WINDOW IS A PROPERTY OF THE PROGRAM, NOT OF A THREAD.
+/// `trace_begin()` runs on the main thread; a system in a concurrent layer runs
+/// on a worker, where an unrouted `on` reads its default `false` - so the write
+/// went to a buffer nobody reads, with recording nobody armed, and `trace_len()`
+/// answered honestly about a buffer that was never written. The instrument
+/// exists to answer "which system wrote this component" and it could not see
+/// the systems that run in parallel.
+struct TraceSlot;
+
+impl TraceSlot {
+    fn with<R>(&self, f: impl FnOnce(&RefCell<Trace>) -> R) -> R {
+        let batch = par_batch();
+        if batch.is_null() {
+            return TRACE_OWN.with(f);
+        }
+        // SAFETY: as for every other routed cell - the owner is blocked in
+        // `Latch::wait` until this job reports done, so its cell is alive.
+        unsafe {
+            with_par_cell(
+                batch,
+                par_cell(batch, CELL_TRACE) as *const RefCell<Trace>,
+                f,
+            )
+        }
+    }
+}
+
+const TRACE: TraceSlot = TraceSlot;
 
 /// Append one write. Emitted by codegen at a component field store, never
 /// called from Aurora source - which is why its row is `internal`.
@@ -4113,17 +4160,17 @@ pub extern "C" fn aurora_trace_write(
     before: i64,
     after: i64,
 ) {
-    if !TRACE_ON.with(|t| t.get()) {
+    if !TRACE.with(|t| t.borrow().on) {
         return;
     }
     let tick = aurora_tick_count();
     TRACE.with(|t| {
         let mut t = t.borrow_mut();
-        if t.len() >= TRACE_CAP {
-            TRACE_FULL.with(|f| f.set(true));
+        if t.recs.len() >= TRACE_CAP {
+            t.full = true;
             return;
         }
-        t.push(TraceRec {
+        t.recs.push(TraceRec {
             tick,
             system,
             component,
@@ -4138,22 +4185,44 @@ pub extern "C" fn aurora_trace_write(
 /// Start recording, and drop whatever a previous run left.
 #[no_mangle]
 pub extern "C" fn aurora_trace_begin() {
-    TRACE.with(|t| t.borrow_mut().clear());
-    TRACE_FULL.with(|f| f.set(false));
-    TRACE_ON.with(|t| t.set(true));
+    TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        t.recs.clear();
+        t.full = false;
+        t.on = true;
+    });
 }
 
-/// Stop recording. The records stay readable.
+/// Stop recording, and put the records in an order two runs can be DIFFED in.
+///
+/// Systems in one layer run concurrently, so the order their writes ARRIVE in is
+/// a property of how the threads interleaved, not of what the program did. Left
+/// alone it changes from run to run and every diff reports noise. The sort key
+/// is drawn entirely from the record's own contents, so two runs that did the
+/// same work produce the same sequence - and a real difference still shows,
+/// because it changes a field the key is built from.
+///
+/// It is a STABLE sort: writes a single thread made in order keep that order
+/// when their keys tie, which is what makes "the first divergent write" mean
+/// something within one system.
 #[no_mangle]
 pub extern "C" fn aurora_trace_end() {
-    TRACE_ON.with(|t| t.set(false));
+    TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        t.on = false;
+        t.recs.sort_by_key(|r| {
+            (
+                r.tick, r.system, r.component, r.entity, r.field, r.before, r.after,
+            )
+        });
+    });
 }
 
 /// How many records are held. The trace's own cost, in the same units the
 /// pacing sweep diffs everything else in.
 #[no_mangle]
 pub extern "C" fn aurora_trace_len() -> i64 {
-    TRACE.with(|t| t.borrow().len() as i64)
+    TRACE.with(|t| t.borrow().recs.len() as i64)
 }
 
 /// One field of one record: 0 tick, 1 system, 2 component, 3 entity, 4 before,
@@ -4167,7 +4236,7 @@ pub extern "C" fn aurora_trace_len() -> i64 {
 pub extern "C" fn aurora_trace_at(index: i64, field: i64) -> i64 {
     TRACE.with(|t| {
         let t = t.borrow();
-        let Some(r) = usize::try_from(index).ok().and_then(|i| t.get(i)) else {
+        let Some(r) = usize::try_from(index).ok().and_then(|i| t.recs.get(i)) else {
             return -1;
         };
         match field {
@@ -4191,7 +4260,7 @@ pub extern "C" fn aurora_trace_overflowed() -> i64 {
     // `i64`, not `bool`, because that is what a `Bool` ROW lowers to on this
     // side - `aurora_entity_alive` is the same shape. The Bool-ness is a fact
     // about the type the compiler gives the call, not about the ABI.
-    i64::from(TRACE_FULL.with(|f| f.get()))
+    i64::from(TRACE.with(|t| t.borrow().full))
 }
 
 thread_local! {
@@ -4379,6 +4448,7 @@ fn routed_cells() -> [*const (); ROUTED_CELLS] {
     c[CELL_INPUT_SUPPRESS] = INPUT_SUPPRESS_OWN.with(|b| b as *const _ as *const ());
     c[CELL_INPUT_PREV] = INPUT_PREV_OWN.with(|b| b as *const _ as *const ());
     c[CELL_PADS] = aurora_window::pad::own_cell();
+    c[CELL_TRACE] = TRACE_OWN.with(|t| t as *const _ as *const ());
     c
 }
 

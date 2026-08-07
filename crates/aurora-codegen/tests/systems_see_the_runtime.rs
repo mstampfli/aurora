@@ -40,6 +40,69 @@ fn run(src: &str) -> i64 {
     .expect("worker panicked")
 }
 
+/// Same, but with the WRITE TRACE switched on.
+fn run_traced(src: &str) -> i64 {
+    let src = src.to_string();
+    std::thread::spawn(move || {
+        let (module, diags) = parse_str(&src);
+        assert!(
+            !diags.iter().any(|d| d.is_error()),
+            "source failed to parse: {:?}",
+            diags.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        let opts = aurora_codegen::BuildOpts {
+            trace: true,
+            ..aurora_codegen::BuildOpts::release()
+        };
+        let jit = aurora_codegen::build_with(&module, &opts).expect("must compile natively");
+        jit.call_i64("run", &[]).expect("run")
+    })
+    .join()
+    .expect("worker panicked")
+}
+
+/// A write made by a system in a PARALLEL layer reaches the write trace.
+///
+/// The trace's state was the one routed subsystem that was not routed, so
+/// `trace_begin()` armed recording on the main thread and a system on a worker
+/// read its own `on: false` and threw the record away. `trace_len()` then
+/// answered truthfully about a buffer nothing had written, which reads exactly
+/// like "that system performed no writes".
+///
+/// Measured on poly-souls before the fix: 7682 of 8487 component writes
+/// discarded - every one made by a concurrently scheduled system, including all
+/// 1329 to `sim::Body`, whose motion the sweep was trying to explain.
+///
+/// TWO systems, because a single-system layer runs inline on the owning thread
+/// and would pass while routed to nothing.
+#[test]
+fn a_system_in_a_parallel_layer_reaches_the_write_trace() {
+    let n = run_traced("
+         component Ask { v: i64 }
+         component Other { v: i64 }
+
+         system writer() stage(Update) {
+             for a in query<&mut Ask> { a.v = 7 }
+         }
+         system alongside() stage(Update) {
+             for o in query<&mut Other> { o.v = 1 }
+         }
+
+         fn run() -> i64 {
+             spawn(Ask { v: 0 })
+             spawn(Other { v: 0 })
+             trace_begin()
+             run_systems()
+             trace_end()
+             trace_len()
+         }");
+    assert_eq!(
+        n, 2,
+        "two systems each wrote one component and the trace holds {n} records: \
+         a worker thread is recording into a buffer of its own"
+    );
+}
+
 /// A grid built on the main thread is the same grid a system searches.
 ///
 /// Four open cells in a row: a search across them is a path of four. A worker
