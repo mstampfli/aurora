@@ -1599,7 +1599,9 @@ fn compile_body(
         loops: Vec::new(),
         query_depth: 0,
         cur_entity: None,
-        system_name: String::new(),
+        // THE ENCLOSING FUNCTION, so the write trace never records an empty
+        // writer. `stage(..)` overwrites this with the system name below.
+        system_name: f.name.name.clone(),
     };
     if sret {
         // Record the caller's result slot so early returns can copy into it.
@@ -1789,7 +1791,7 @@ fn compile_lambda(
         loops: Vec::new(),
         query_depth: 0,
         cur_entity: None,
-        system_name: String::new(),
+        system_name: name.to_string(),
     };
     // Param 0 is the env pointer; load each captured value from it.
     let env_ptr = b.block_params(entry)[0];
@@ -5683,10 +5685,31 @@ fn assign(
                         let before = load_b(b, ptr, off, fcty.clif(env.ptr_ty));
                         let bbits = bitcast_to_i64(b, before, &fcty);
                         let abits = bitcast_to_i64(b, newv, &fcty);
+                        // THE WRITER'S NAME, and it may not be empty.
+                        //
+                        // `system_name` is only set inside a `stage(..)` system,
+                        // so every frame-side write - most writes in a real game
+                        // - recorded `comp_id("")`. The trace exists to answer
+                        // "which system wrote this component" and it was
+                        // answering with a number that decoded to nothing.
+                        // Falling back to the enclosing FUNCTION means the field
+                        // always names something a reader can find.
                         let sysid = b.ins().iconst(types::I64, comp_id(&l.system_name));
                         let compid = b.ins().iconst(types::I64, comp_id(sname));
+                        // WHICH FIELD. Without it a fold keyed on (component,
+                        // entity) collapses every field into whichever was
+                        // written last, and two runs that disagree about a
+                        // position read as agreeing.
+                        // `.0` on a tuple has no name, so it is recorded by
+                        // INDEX under a form no identifier can collide with.
+                        let fname = match field {
+                            aurora_ast::FieldAccess::Named(n) => n.name.clone(),
+                            aurora_ast::FieldAccess::Index(i) => format!(".{i}"),
+                        };
+                        let fieldid = b.ins().iconst(types::I64, comp_id(&fname));
                         let f = m.declare_func_in_func(env.hosts["trace_write"], b.func);
-                        b.ins().call(f, &[sysid, compid, ent, bbits, abits]);
+                        b.ins()
+                            .call(f, &[sysid, compid, fieldid, ent, bbits, abits]);
                     }
                 }
             }

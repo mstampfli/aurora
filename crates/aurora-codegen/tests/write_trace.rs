@@ -101,7 +101,8 @@ fn a_component_write_is_recorded_only_when_the_trace_is_on() {
         on >= 1,
         "no write was recorded with the trace ON - the hook is not being emitted"
     );
-    // Fields: 0 tick, 1 system, 2 component, 3 entity, 4 before, 5 after.
+    // Fields: 0 tick, 1 system, 2 component, 3 entity, 4 before, 5 after,
+    // 6 field.
     assert_eq!(
         aurora_runtime::aurora_trace_at(0, 4),
         7,
@@ -117,6 +118,45 @@ fn a_component_write_is_recorded_only_when_the_trace_is_on() {
         0,
         "the record names no system"
     );
+    // THE WRITER IS NEVER THE EMPTY STRING. It was, for every write outside a
+    // `stage(..)` system - which is most writes in a real game - and the field
+    // looked answered because it held `comp_id("")`, a number like any other.
+    const EMPTY_ID: i64 = -3750763034362895579;
+    assert_ne!(
+        aurora_runtime::aurora_trace_at(0, 1),
+        EMPTY_ID,
+        "the writer is `comp_id(\"\")` - the trace is recording an empty name, so \
+         `which system wrote this` cannot be answered for any frame-side write"
+    );
+    // THE WRITER IS THE SYSTEM THAT WROTE IT, by name.
+    //
+    // Spelled as the EXPECTED HASH rather than compared against something the
+    // compiler hands back, because a check whose expected value comes from the
+    // thing under test cannot see that thing being wrong. These are FNV-1a
+    // 64-bit over the name, offset 0xcbf29ce484222325, prime 0x100000001b3,
+    // read as a signed i64 - the same `comp_id` codegen uses, restated here
+    // rather than shared, so a change to that function has to be deliberate.
+    const BUMP: i64 = -14119258795989899; // comp_id("bump")
+    const V: i64 = -5808540380479486455; // comp_id("v")
+    assert_eq!(
+        aurora_runtime::aurora_trace_at(0, 1),
+        BUMP,
+        "the writer is not the system `bump` that made the write"
+    );
+    // AND IT NAMES THE FIELD. Without this a fold keyed on (component, entity)
+    // collapses every field into whichever was written last, and two runs that
+    // disagree about a position read as agreeing - which is exactly the false
+    // result this field was added to prevent.
+    assert_eq!(
+        aurora_runtime::aurora_trace_at(0, 6),
+        V,
+        "the record does not name field `v` as the one that moved"
+    );
+    // NOT a second record: `run_systems` drains however many ticks the
+    // accumulator owes, so how many records exist is a fact about PACING. The
+    // first version of this assertion compared record 0 against record 1 and
+    // failed because only one existed - the same mistake this file's own
+    // comment on the COUNT warns about.
     assert_eq!(
         aurora_runtime::aurora_trace_at(9999, 0),
         -1,

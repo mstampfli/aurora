@@ -3955,7 +3955,7 @@ pub extern "C" fn aurora_set_tick_rate(hz: f64) {
 
 /// THE WRITE TRACE: every component field write, by system, in schedule order.
 ///
-/// Six `i64`s per record and not one string. Aurora interns one buffer per
+/// Seven `i64`s per record and not one string. Aurora interns one buffer per
 /// DISTINCT string and keeps it for the life of the process, and a trace line
 /// carries a tick number, so every line would be distinct - one formatted string
 /// per write, at hundreds of writes a tick and sixty ticks a second, is an
@@ -3971,8 +3971,17 @@ pub extern "C" fn aurora_set_tick_rate(hz: f64) {
 #[derive(Clone, Copy)]
 pub struct TraceRec {
     pub tick: i64,
+    /// The SYSTEM, or the enclosing FUNCTION when the write did not happen in
+    /// one. It was the system alone at first, and every frame-side write - which
+    /// is most of them in a real game - recorded `comp_id("")`, the empty
+    /// string. The field looked answered because it held a number.
     pub system: i64,
     pub component: i64,
+    /// WHICH FIELD of that component. Without it the record cannot say whether
+    /// two runs disagree about a position or about a timer, and a fold keyed on
+    /// (component, entity) silently collapses every field into whichever one was
+    /// written last - which is exactly the false "they agree" this cost once.
+    pub field: i64,
     pub entity: i64,
     pub before: i64,
     pub after: i64,
@@ -4000,6 +4009,7 @@ thread_local! {
 pub extern "C" fn aurora_trace_write(
     system: i64,
     component: i64,
+    field: i64,
     entity: i64,
     before: i64,
     after: i64,
@@ -4018,6 +4028,7 @@ pub extern "C" fn aurora_trace_write(
             tick,
             system,
             component,
+            field,
             entity,
             before,
             after,
@@ -4067,6 +4078,7 @@ pub extern "C" fn aurora_trace_at(index: i64, field: i64) -> i64 {
             3 => r.entity,
             4 => r.before,
             5 => r.after,
+            6 => r.field,
             _ => -1,
         }
     })

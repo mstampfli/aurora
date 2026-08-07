@@ -202,12 +202,19 @@ with `after`/`before` is transitive and independent of declaration order (Â§6.
 `trace_at(index, field) -> i64` / `trace_overflowed() -> bool`.
 
 `trace_at`'s fields are 0 tick, 1 system, 2 component, 3 entity, 4 before,
-5 after, and `-1` for an index or field that does not exist. Six integers rather
-than a formatted line, so the caller decides what to render and when - nothing
-is built during the fixed step.
+5 after, 6 field, and `-1` for an index or field that does not exist. Integers
+rather than a formatted line, so the caller decides what to render and when -
+nothing is built during the fixed step.
+
+`system` is the enclosing SYSTEM, or the enclosing FUNCTION when the write did
+not happen in one; it is never empty. `field` says WHICH field of the component
+moved - without it a fold keyed on component and entity collapses every field
+into whichever was written last, and two runs that disagree about a position
+read as agreeing.
 
 Between `trace_begin` and `trace_end`, every write to a COMPONENT field is
-recorded as six integers - tick, system, component, entity, before, after -
+recorded as seven integers - tick, system, component, field, entity, before,
+after -
 by code the compiler emits at the store. Plain struct fields are not traced;
 only components, because the question the trace answers is which system wrote
 which component when.
