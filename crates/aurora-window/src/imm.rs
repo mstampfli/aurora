@@ -1704,6 +1704,19 @@ pub fn r3d_anim_speed(handle: i64) -> f64 {
     })
 }
 
+/// The parsed model behind `handle`, shared rather than copied.
+///
+/// The one way clip data leaves the frontend. See [`aurora_render3d::Scene::model_of`]
+/// for why it must: the travel a clip covers between two times is a fact about
+/// an asset, and the simulation cannot ask a question whose only answer lives
+/// behind a thread-local the simulation's threads cannot reach.
+pub fn r3d_model_of(handle: i64) -> Option<std::sync::Arc<aurora_render3d::model::Model>> {
+    with_gfx(None, |gf| {
+        let (_, _, s) = gf.scene_mut();
+        s.model_arc(handle)
+    })
+}
+
 /// Root motion: how far the last `r3d_anim_update` moved the character, in the
 /// model's own space. One axis each, so game code reads the component it needs.
 pub fn r3d_root_dx(handle: i64) -> f64 {

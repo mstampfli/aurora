@@ -57,6 +57,7 @@ pub const fn asan_visible() -> bool {
 
 // 3D physics (Rapier 3D) and 3D pathfinding (voxel grid + navmesh) builtins.
 mod nav3d;
+mod clips;
 mod phys3d;
 pub use nav3d::*;
 pub use phys3d::*;
@@ -3140,7 +3141,10 @@ pub(crate) const CELL_PADS: usize = 12;
 /// Measured on poly-souls before this: 7682 of 8487 writes discarded, including
 /// all 1329 to `sim::Body`, while the trace reported itself complete.
 pub(crate) const CELL_TRACE: usize = 13;
-pub(crate) const ROUTED_CELLS: usize = 14;
+/// The clip store. Asset data the SIMULATION asks about - see `clips.rs` for
+/// why it may not live behind the frontend's thread-local.
+pub(crate) const CELL_CLIPS: usize = 14;
+pub(crate) const ROUTED_CELLS: usize = 15;
 
 /// A `*const ParWorld` that may be sent to a pool worker.
 ///
@@ -4485,6 +4489,7 @@ fn routed_cells() -> [*const (); ROUTED_CELLS] {
     c[CELL_INPUT_PREV] = INPUT_PREV_OWN.with(|b| b as *const _ as *const ());
     c[CELL_PADS] = aurora_window::pad::own_cell();
     c[CELL_TRACE] = TRACE_OWN.with(|t| t as *const _ as *const ());
+    c[CELL_CLIPS] = crate::clips::own_cell();
     c
 }
 
@@ -5230,7 +5235,24 @@ pub extern "C" fn aurora_mouse_down() -> i64 {
 pub unsafe extern "C" fn aurora_r3d_load_model(ptr: *const u8, len: i64) -> i64 {
     let s = unsafe { std::slice::from_raw_parts(ptr, len.max(0) as usize) };
     let path = String::from_utf8_lossy(s);
-    aurora_window::imm_r3d_load_model(&path)
+    keep_clips(aurora_window::imm_r3d_load_model(&path))
+}
+
+/// Keep the clips of whatever just loaded, and hand the handle straight back.
+///
+/// EVERY path that mints a model handle goes through this. There are three -
+/// `r3d_load_model`, `r3d_load_character` and `r3d_load_assembly` - and a store
+/// filled by only one of them is worse than no store at all: `r3d_clip_duration`
+/// now answers from it, so a character loaded by a path that forgot to fill it
+/// would report every clip as zero seconds long. Zero is a legal duration, so
+/// nothing would have complained.
+///
+/// Same `Arc` the scene keeps, so this is a refcount rather than a second parse.
+fn keep_clips(h: i64) -> i64 {
+    if let Some(m) = aurora_window::imm_r3d_model_of(h) {
+        crate::clips::remember(h, m);
+    }
+    h
 }
 
 /// Borrow an Aurora string argument as a `&str`.
@@ -5291,7 +5313,9 @@ pub unsafe extern "C" fn aurora_r3d_clip_root(ptr: *const u8, len: i64) {
 /// `ptr` must point to `len` initialized bytes.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_r3d_load_character(ptr: *const u8, len: i64) -> i64 {
-    aurora_window::imm_r3d_load_character(&unsafe { arg_str(ptr, len) })
+    keep_clips(aurora_window::imm_r3d_load_character(&unsafe {
+        arg_str(ptr, len)
+    }))
 }
 
 /// Load a mesh as a part of `host`'s body, rebound onto its skeleton; -1 if it
@@ -5317,7 +5341,7 @@ pub unsafe extern "C" fn aurora_r3d_part_add(ptr: *const u8, len: i64) {
 /// -1 if they do not share one. Clears the gathered recipe.
 #[no_mangle]
 pub extern "C" fn aurora_r3d_load_assembly() -> i64 {
-    aurora_window::imm_r3d_load_assembly()
+    keep_clips(aurora_window::imm_r3d_load_assembly())
 }
 
 /// Attach a texture to every mesh whose material is named `material` and that
@@ -5968,9 +5992,14 @@ pub unsafe extern "C" fn aurora_r3d_material_name(out: *mut i64, h: i64, i: i64)
 /// play everything at 1.0 and let each clip drift out of sync with its own frame
 /// data, or to guess a speed per clip by eye - which is how a jump attack ends
 /// up indistinguishable from a heavy.
+///
+/// ANSWERED FROM THE CLIP STORE, not from the window. A clip's length is a fact
+/// about an asset - the same answer from any thread, at any time - and routing
+/// it through `with_gfx` made it `owner`, so no system could ask how long the
+/// move it is running actually lasts. See `clips.rs`.
 #[no_mangle]
 pub extern "C" fn aurora_r3d_clip_duration(h: i64, i: i64) -> f64 {
-    aurora_window::imm_r3d_clip_duration(h, i)
+    crate::clips::duration(h, i)
 }
 /// `r3d_anim_done(h) -> i64`: 1 once the current one-shot clip has played out.
 ///
@@ -6026,6 +6055,30 @@ pub extern "C" fn aurora_r3d_anim_speed(h: i64) -> f64 {
 pub extern "C" fn aurora_r3d_root_dx(h: i64) -> f64 {
     aurora_window::imm_r3d_root_dx(h)
 }
+/// `r3d_clip_root_dx(model, clip, t0, t1) -> f64`: how far that clip's root
+/// carries the body along X between two clip times.
+///
+/// ASKED OF THE ASSET, so a SYSTEM may ask it. `r3d_root_dx` answers "how far
+/// did the last `r3d_anim_update` move me", which is a fact about the renderer's
+/// last call and is therefore `owner` - unreachable from a tick, and destroyed
+/// by the next update. This is a fact about a clip and two times: it is the same
+/// answer from anywhere, it does not expire, and the tick can ask it for exactly
+/// the interval that tick covered.
+#[no_mangle]
+pub extern "C" fn aurora_r3d_clip_root_dx(model: i64, clip: i64, t0: f64, t1: f64) -> f64 {
+    crate::clips::root_between(model, clip, t0, t1)[0]
+}
+/// `r3d_clip_root_dy(model, clip, t0, t1) -> f64`: the vertical part.
+#[no_mangle]
+pub extern "C" fn aurora_r3d_clip_root_dy(model: i64, clip: i64, t0: f64, t1: f64) -> f64 {
+    crate::clips::root_between(model, clip, t0, t1)[1]
+}
+/// `r3d_clip_root_dz(model, clip, t0, t1) -> f64`: the forward part.
+#[no_mangle]
+pub extern "C" fn aurora_r3d_clip_root_dz(model: i64, clip: i64, t0: f64, t1: f64) -> f64 {
+    crate::clips::root_between(model, clip, t0, t1)[2]
+}
+
 /// `r3d_root_dy(h) -> f64`: the vertical part of the same delta.
 #[no_mangle]
 pub extern "C" fn aurora_r3d_root_dy(h: i64) -> f64 {

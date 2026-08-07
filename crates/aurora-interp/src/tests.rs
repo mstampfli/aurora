@@ -1027,6 +1027,14 @@ const NO_INTERPRETER_ARM: &[&str] = &[
     "r3d_clip_count",
     "r3d_clip_duration",
     "r3d_clip_index",
+    // The three below join their whole family: every `r3d_clip_*` row is already
+    // here, `r3d_clip_duration` included. This crate depends on neither the
+    // runtime nor the asset crate, so an arm would mean a new dependency edge or
+    // a second copy of the clip maths - and a second copy is exactly the drift
+    // this list exists to measure rather than to hide.
+    "r3d_clip_root_dx",
+    "r3d_clip_root_dy",
+    "r3d_clip_root_dz",
     "r3d_clip_joint_basis",
     "r3d_clip_joint_ok",
     "r3d_clip_joint_world",

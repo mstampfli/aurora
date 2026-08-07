@@ -1505,6 +1505,24 @@ impl Scene {
     ///
     /// Zero before the first update, zero for a clip authored in place (every
     /// locomotion loop is), and zero for a stale handle.
+    /// The parsed model behind `handle` - skeleton and CLIPS - or `None`.
+    ///
+    /// THE CLIPS ARE SIMULATION DATA THAT HAPPENS TO BE STORED IN A RENDER
+    /// OBJECT. How far a clip's root travels between two times is a question
+    /// about an asset, not about a frame: `Clip::root_pos` answers it from
+    /// nothing but the track. But the only copy lived behind `with_gfx`, which
+    /// is thread-local and answers with a DEFAULT off the frontend thread, so
+    /// every animation builtin had to be declared `owner` and no system could
+    /// ask. That is why the game advanced its animation clock from the FRAME,
+    /// read one "how far did the last update move me" value per frame, and threw
+    /// away the travel of every tick but the last.
+    ///
+    /// Handing the `Arc` out costs a refcount and no parse: the scene already
+    /// shares one `Model` between every handle that loaded the same file.
+    pub fn model_arc(&self, handle: i64) -> Option<Arc<Model>> {
+        self.item(handle).and_then(|r| r.asset.model.clone())
+    }
+
     pub fn root_delta(&self, handle: i64) -> [f32; 3] {
         self.item(handle)
             .map(|r| r.player.root_delta().into())

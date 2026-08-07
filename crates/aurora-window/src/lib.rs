@@ -74,7 +74,7 @@ pub use imm::{
     r3d_model_mesh as imm_r3d_model_mesh, r3d_part_add as imm_r3d_part_add,
     r3d_point_light as imm_r3d_point_light, r3d_point_shadows as imm_r3d_point_shadows,
     r3d_pose_bone as imm_r3d_pose_bone, r3d_present as imm_r3d_present,
-    r3d_recipe_clear as imm_r3d_recipe_clear, r3d_root_dx as imm_r3d_root_dx,
+    r3d_recipe_clear as imm_r3d_recipe_clear, r3d_model_of as imm_r3d_model_of, r3d_root_dx as imm_r3d_root_dx,
     r3d_root_dy as imm_r3d_root_dy, r3d_root_dz as imm_r3d_root_dz,
     r3d_screen_ok as imm_r3d_screen_ok, r3d_shadows as imm_r3d_shadows,
     r3d_show_joints as imm_r3d_show_joints, r3d_sky as imm_r3d_sky, r3d_ssao as imm_r3d_ssao,
