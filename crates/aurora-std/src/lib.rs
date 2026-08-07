@@ -381,6 +381,139 @@ impl Vec3 {
 }
 
 // ============================================================================
+// Time - reading the simulation clock, and the ONE tick/second conversion
+// ============================================================================
+//
+// The tick builtins (`tick_count`, `tick_delta`, `tick_rate`, `tick_alpha`) are
+// the raw clock. What they never had was a home for the CONVERSION, so every
+// caller wrote it out, and "every caller wrote it out" is never one way of
+// writing it. Counted in one game on this engine: 44 sites across 20 files, in
+// six spellings of the same arithmetic -
+//
+//     (t as f64) / TICK_RATE          (t as f64) / sim::TICK_RATE
+//     (t as f64) * scene::TICK        (t as f64) / 60.0
+//     s * 60.0                        s / scene::TICK
+//
+// and they do not all agree. `seconds_to_ticks` is the sharp one: written the
+// obvious way as `(s * rate) as i64` it TRUNCATES, so 0.7 seconds at 60 Hz is 41
+// ticks rather than 42, and a window specified in seconds comes out one tick
+// short about half the time. One caller had already found that and hand-rolled
+// `((d * 60.0) + 0.5) as i64` beside four neighbours that had not.
+//
+// So the conversion is a function, it rounds to NEAREST, and it is the only one.
+fn ticks_to_seconds(ticks: i64) -> f64 { (ticks as f64) / tick_rate() }
+fn seconds_to_ticks(seconds: f64) -> i64 { round(seconds * tick_rate()) as i64 }
+
+// A reading of the clock, taken once.
+//
+// A SNAPSHOT rather than live accessors, so every number a caller uses in one
+// place came from the same instant and cannot be mixed from two.
+struct Time { at: i64, step: f64, frac: f64 }
+
+fn time() -> Time {
+    Time { at: tick_count(), step: tick_delta(), frac: tick_alpha() }
+}
+
+impl Time {
+    // Ticks since the program started. What rules should be written against.
+    fn ticks(self) -> i64 { self.at }
+    // The same instant in seconds. Goes through the one conversion above.
+    fn seconds(self) -> f64 { ticks_to_seconds(self.at) }
+    // The fixed step, in seconds - what a tick is worth. NOT the frame time.
+    fn delta(self) -> f64 { self.step }
+    // Ticks per second.
+    fn rate(self) -> f64 { tick_rate() }
+    // How far this frame sits between the last tick and the next, in `0..1`.
+    // For interpolating what is DRAWN; a rule that reads it is frame-coupled.
+    fn alpha(self) -> f64 { self.frac }
+    // Ticks elapsed since `tick`. The primitive `Stopwatch` is built from, and
+    // the answer to "how long ago" without anyone keeping a counter.
+    fn since(self, tick: i64) -> i64 { self.at - tick }
+    fn seconds_since(self, tick: i64) -> f64 { ticks_to_seconds(self.at - tick) }
+}
+
+// ============================================================================
+// Stopwatch - an interval in TICKS, DERIVED from the tick and never counted
+// ============================================================================
+//
+// "How long has this been going" is the most re-implemented thing in a game, and
+// every hand-rolled version is the same shape: a counter on a component, and a
+// system that adds one to it. That shape has a defect built in, and it is not a
+// mistake anybody makes at the keyboard - it is a mistake about WHERE THE ZERO IS.
+//
+// Measured, in a real fight timer: the counting was already tick-native, a
+// fixed-stage system doing `r.ticks = r.ticks + 1`. The START was decided once
+// per FRAME. So a frame that drained two ticks began the count a tick late and
+// every reading after it was short - 59 ticks at one tick per frame, 58 at two,
+// 57 at three, all at the same tick 60. That timer fed best-time records, which
+// means it was a speedrun clock that ran differently on a slower machine.
+//
+// A counter can drift from the tick because it is a SECOND copy of a number the
+// engine already has. This one cannot, because it does not store a count at all:
+// it stores the tick it began on and subtracts. There is no per-tick system, no
+// ordering constraint against one, and no way to miss an increment.
+//
+// It is a VALUE, not a handle, and that is deliberate. Stored in a component it
+// is part of the world: it hashes, it saves, it replicates, and two runs at
+// different frame rates produce identical bytes. A runtime object behind a handle
+// would have none of that.
+struct Stopwatch { at: i64, held: i64, on: i64 }
+
+// A stopwatch that has never run. Reads 0 until something starts it.
+fn stopwatch() -> Stopwatch { Stopwatch { at: 0, held: 0, on: 0 } }
+
+impl Stopwatch {
+    // Begin at THIS tick, discarding whatever was measured before.
+    fn start(self) {
+        self.at = tick_count()
+        self.held = 0
+        self.on = 1
+    }
+
+    // Freeze at the current reading, and keep reading that forever.
+    //
+    // Stopping an already-stopped watch is a NO-OP, not a re-freeze. Without the
+    // guard, `stop()` on a stopped watch would recompute `tick_count() - at`
+    // against a stale `at` and the reading would start climbing again, which is
+    // the opposite of what stopping means and would only show up whenever some
+    // caller stopped it twice.
+    fn stop(self) {
+        if self.on == 1 {
+            self.held = tick_count() - self.at
+            self.on = 0
+        }
+    }
+
+    // Continue from the frozen reading, as a pause ends. Time spent stopped is
+    // not counted: the origin is moved forward instead, which is the same trick
+    // `ticks` relies on and keeps this a pure function of the tick.
+    fn resume(self) {
+        if self.on == 0 {
+            self.at = tick_count() - self.held
+            self.on = 1
+        }
+    }
+
+    // 1 while it is running.
+    fn running(self) -> i64 { self.on }
+
+    // The reading, in ticks. Frame rate cannot reach it.
+    fn ticks(self) -> i64 {
+        if self.on == 1 { tick_count() - self.at } else { self.held }
+    }
+
+    // The reading in seconds, at the simulation's rate rather than the display's.
+    // Through `ticks_to_seconds`, so there is one conversion in the prelude and
+    // not one per type that happens to hold a tick count.
+    fn seconds(self) -> f64 { ticks_to_seconds(self.ticks()) }
+
+    // 1 once `n` ticks have elapsed. Named because `>=` and `>` are a coin flip
+    // every caller has to get right on their own otherwise, and a cooldown that
+    // is one tick long in one place and two in another is invisible.
+    fn reached(self, n: i64) -> i64 { if self.ticks() >= n { 1 } else { 0 } }
+}
+
+// ============================================================================
 // A bounded list — ONE implementation for every element type
 // ============================================================================
 //

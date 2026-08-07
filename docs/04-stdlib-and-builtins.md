@@ -1539,6 +1539,62 @@ vector types: `v.x`, `v.y`, `v.z`. There are no swizzles.
 | `Vec3::length() -> f64` | `len3d` of its components |
 | `Vec3::normalize() -> Vec3` | unit length, or the vector unchanged if it is zero - never a division by zero |
 
+### `Time` - reading the clock, and the one tick/second conversion
+
+The tick builtins are the raw clock. What they lacked was a home for the
+CONVERSION, so every caller wrote it out - counted in one game on this engine, 44
+sites across 20 files in six spellings of the same arithmetic, which is six
+chances to disagree.
+
+`seconds_to_ticks` is the sharp one. Written the obvious way as `(s * rate) as
+i64` it TRUNCATES: 0.7 seconds at 60 Hz is 41 ticks rather than 42, so a window
+specified in seconds comes out a tick short about half the time. It rounds to
+NEAREST here, once, for everybody.
+
+`time()` is a SNAPSHOT rather than live accessors, so every number a caller uses
+in one place came from the same instant.
+
+| Name | Contract |
+|---|---|
+| `ticks_to_seconds(ticks) -> f64` | ticks at `tick_rate()`. The only conversion |
+| `seconds_to_ticks(seconds) -> i64` | seconds at `tick_rate()`, rounded to NEAREST - not truncated |
+| `time() -> Time` | a reading of the clock, taken once |
+| `Time::ticks() -> i64` | ticks since the program started; what rules should be written against |
+| `Time::seconds() -> f64` | the same instant in seconds |
+| `Time::delta() -> f64` | the fixed step in seconds - what one tick is worth, never the frame time |
+| `Time::rate() -> f64` | ticks per second |
+| `Time::alpha() -> f64` | how far this frame sits between the last tick and the next, in `0..1`. For interpolating what is DRAWN; a rule that reads it is frame-coupled |
+| `Time::since(tick) -> i64` | ticks elapsed since `tick`, without anyone keeping a counter |
+| `Time::seconds_since(tick) -> f64` | the same, in seconds |
+
+### `Stopwatch` - an interval in ticks
+
+Measures elapsed simulation time. It stores the tick it began on and subtracts,
+so the reading is DERIVED from `tick_count()` rather than counted alongside it.
+
+That distinction is the whole point. The usual shape - a counter on a component
+and a system that increments it - has a defect built into it, and it is not a
+typo, it is a mistake about where the ZERO is. A real fight timer counted on the
+fixed tick but was STARTED once per frame, so a frame draining two ticks began
+the count a tick late: 59 ticks at one tick per frame, 58 at two, 57 at three,
+all read at the same tick 60. Nothing here can drift from the tick, because
+nothing here is a second copy of it.
+
+It is a value, so a `Stopwatch` inside a component is part of the world: it
+hashes, saves and replicates, and two runs at different frame rates produce
+identical bytes.
+
+| Name | Contract |
+|---|---|
+| `stopwatch() -> Stopwatch` | a stopwatch that has never run; reads 0 |
+| `Stopwatch::start()` | begin at this tick, discarding any earlier reading |
+| `Stopwatch::stop()` | freeze at the current reading. A no-op when already stopped, so stopping twice cannot restart the reading |
+| `Stopwatch::resume()` | continue from the frozen reading; time spent stopped is not counted. A no-op when already running |
+| `Stopwatch::running() -> i64` | 1 while it is running |
+| `Stopwatch::ticks() -> i64` | the reading in ticks; independent of the frame rate |
+| `Stopwatch::seconds() -> f64` | the reading in seconds at `tick_rate()`, the simulation's rate rather than the display's |
+| `Stopwatch::reached(n) -> i64` | 1 once `n` ticks have elapsed. Named so `>=` versus `>` is decided once rather than by every caller |
+
 ### `List<T>` - the bounded list
 
 One implementation for every element type. `LIST_CAPACITY` is **32** and is the

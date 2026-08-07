@@ -884,3 +884,274 @@ fn main() {
     // tau is 2*pi to the last bit, because it IS 2*pi now and not a second literal.
     assert_eq!(t[9][0], t[9][1], "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// Stopwatch
+// ---------------------------------------------------------------------------
+
+/// A `Stopwatch` reading is the ENGINE's elapsed tick count, at any pacing.
+///
+/// Every claim below is stated against `tick_count()`, which the prelude does not
+/// own, rather than against another stopwatch reading. Asking a stopwatch whether
+/// a stopwatch is right is the check that cannot see the bug - this repo has paid
+/// for that shape before, with a gate that pressed the dodge key by reading back
+/// the number the game itself had bound.
+///
+/// It runs at three fixed frame times, so a frame drains one, two or three fixed
+/// ticks. That is the defect class this type exists to make unspeakable: a fight
+/// timer that counted on the tick but was STARTED once per frame read 59 ticks at
+/// one tick per frame, 58 at two and 57 at three, all at the same tick 60.
+///
+/// The loops advance to a TICK, never a frame count. A loop bounded by frames
+/// runs two or three times the simulation when re-paced, which would make this
+/// test measure the machine instead of the prelude.
+#[test]
+fn a_stopwatch_reads_elapsed_ticks_at_every_pacing() {
+    for dt in ["1.0 / 60.0", "1.0 / 30.0", "1.0 / 20.0"] {
+        let src = format!(
+            r#"
+// Advance to at least `target`, and refuse to spin forever if the clock is not
+// moving - a hang is the one failure a test cannot report.
+fn to_tick(target: i64) {{
+    let mut spins = 0
+    while tick_count() < target {{
+        run_systems()
+        spins = spins + 1
+        if spins > 100000 {{ fatal("the tick is not advancing") }}
+    }}
+}}
+
+fn main() {{
+    set_fixed_dt({dt})
+    let mut w = stopwatch()
+    println("fresh " + str(w.ticks()) + " " + str(w.running()))
+
+    to_tick(10)
+    let a = tick_count()
+    w.start()
+    to_tick(a + 60)
+    println("running " + str(w.ticks()) + " " + str(tick_count() - a) + " " + str(w.running()))
+
+    w.stop()
+    let frozen = w.ticks()
+    to_tick(tick_count() + 40)
+    let after_wait = w.ticks()
+    w.stop()
+    println("frozen " + str(frozen) + " " + str(after_wait) + " " + str(w.ticks()) + " " + str(w.running()))
+
+    w.resume()
+    let b = tick_count()
+    to_tick(b + 25)
+    println("resumed " + str(w.ticks()) + " " + str(frozen + (tick_count() - b)))
+
+    let n = w.ticks()
+    println("reached " + str(w.reached(n - 1)) + " " + str(w.reached(n)) + " " + str(w.reached(n + 1)))
+    println("seconds " + str(w.seconds()) + " " + str((n as f64) / tick_rate()))
+}}
+"#
+        );
+        let out = run_ok("stopwatch", &src);
+        let mut got = std::collections::HashMap::new();
+        for r in rows(&out) {
+            got.insert(r[0].clone(), r[1..].to_vec());
+        }
+        let at = |k: &str| -> Vec<String> {
+            got.get(k)
+                .unwrap_or_else(|| panic!("dt={dt}: no `{k}` row in:\n{out}"))
+                .clone()
+        };
+
+        let fresh = at("fresh");
+        assert_eq!(
+            (fresh[0].as_str(), fresh[1].as_str()),
+            ("0", "0"),
+            "dt={dt}: a fresh stopwatch must read 0 and not be running, got {fresh:?}"
+        );
+
+        let running = at("running");
+        assert_eq!(
+            running[0], running[1],
+            "dt={dt}: the reading ({}) is not the engine's elapsed ticks ({}). A \
+             reading that disagrees with tick_count() is counting something else - \
+             frames, or its own increments.",
+            running[0], running[1]
+        );
+        assert_eq!(
+            running[2], "1",
+            "dt={dt}: a started stopwatch is not running"
+        );
+
+        // The frozen reading must survive 40 further ticks AND a second `stop()`.
+        // Without the guard in `stop`, the second call recomputes against a stale
+        // origin and the reading starts climbing again after being stopped.
+        let frozen = at("frozen");
+        assert_eq!(
+            frozen[0], frozen[1],
+            "dt={dt}: the reading moved from {} to {} after the watch was stopped",
+            frozen[0], frozen[1]
+        );
+        assert_eq!(
+            frozen[0], frozen[2],
+            "dt={dt}: stopping an already-stopped watch changed the reading from {} \
+             to {} - `stop` is re-freezing against a stale origin",
+            frozen[0], frozen[2]
+        );
+        assert_eq!(
+            frozen[3], "0",
+            "dt={dt}: a stopped stopwatch reports running"
+        );
+
+        // Resuming continues from the frozen reading. Time spent stopped is not
+        // counted, which is what makes this a pause rather than a restart.
+        let resumed = at("resumed");
+        assert_eq!(
+            resumed[0], resumed[1],
+            "dt={dt}: after resume the reading is {} where the frozen reading plus \
+             the ticks since resume is {} - the paused interval is being counted",
+            resumed[0], resumed[1]
+        );
+
+        let reached = at("reached");
+        assert_eq!(
+            (
+                reached[0].as_str(),
+                reached[1].as_str(),
+                reached[2].as_str()
+            ),
+            ("1", "1", "0"),
+            "dt={dt}: `reached(n)` is not `ticks() >= n` - got {reached:?} for \
+             (n-1, n, n+1)"
+        );
+
+        let seconds = at("seconds");
+        assert_eq!(
+            seconds[0], seconds[1],
+            "dt={dt}: seconds() is not ticks()/tick_rate()"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time, and the one tick/second conversion
+// ---------------------------------------------------------------------------
+
+/// `seconds_to_ticks(s)` is the NEAREST tick count, never the truncated one.
+///
+/// The spec is stated in Rust, over a literal table, as "the integer nearest to
+/// `s * rate`" - never by asking `ticks_to_seconds` to check its own inverse,
+/// which would agree with a truncating implementation on every input where both
+/// were wrong the same way.
+///
+/// The table is chosen around the failures truncation actually produces. At 60 Hz
+/// `0.7 * 60.0` is 41.999999999999993 in binary floating point, so the obvious
+/// `(s * rate) as i64` answers 41 for a value that is exactly 42 ticks. A window
+/// written as "0.7 seconds" then comes out one tick short, and one caller in a
+/// real game had already found this and hand-rolled `+ 0.5` beside four
+/// neighbours that had not.
+#[test]
+fn seconds_to_ticks_rounds_to_nearest() {
+    let cases: &[f64] = &[0.0, 0.1, 0.7, 1.0, 1.5, 2.0, 0.05, 0.25, 3.3, 10.0];
+    let calls: String = cases
+        .iter()
+        .map(|s| format!("    probe({s:?})\n"))
+        .collect();
+    let src = format!(
+        r#"
+fn probe(s: f64) {{
+    println(str(s) + " " + str(seconds_to_ticks(s)) + " " + str(ticks_to_seconds(seconds_to_ticks(s))))
+}}
+fn main() {{
+    set_tick_rate(60.0)
+{calls}}}
+"#
+    );
+    let out = run_ok("seconds_to_ticks", &src);
+    let table = rows(&out);
+    assert_eq!(table.len(), cases.len(), "every row must answer:\n{out}");
+    for r in &table {
+        let s: f64 = r[0].parse().expect("s");
+        let got: i64 = r[1].parse().expect("ticks");
+        let back: f64 = r[2].parse().expect("seconds");
+        let want = (s * 60.0).round() as i64;
+        assert_eq!(
+            got, want,
+            "seconds_to_ticks({s}) = {got}, but the nearest tick count to \
+             {s} * 60 is {want}. Truncation is one tick short on any input whose \
+             product lands just under an integer."
+        );
+        // The inverse lands back within half a tick, which is all a rounded
+        // conversion can promise and all a caller may rely on.
+        assert!(
+            (back - s).abs() <= 0.5 / 60.0 + 1e-12,
+            "ticks_to_seconds(seconds_to_ticks({s})) = {back}, further than half a \
+             tick from where it started"
+        );
+    }
+}
+
+/// `time()` reports the engine's clock, and reports it consistently.
+///
+/// Every field is checked against the builtin it is a reading of, so a snapshot
+/// that quietly returned a stale or defaulted value fails. `since` is checked
+/// against a tick captured in the program and subtracted in RUST.
+#[test]
+fn time_reads_the_engine_clock() {
+    let src = r#"
+component Beat { n: i64 }
+system beat() stage(FixedUpdate) { for b in query<&mut Beat> { b.n = b.n + 1 } }
+
+fn main() {
+    set_tick_rate(60.0)
+    set_fixed_dt(1.0 / 60.0)
+    spawn(Beat { n: 0 })
+    let mark = tick_count()
+    let mut i = 0
+    while i < 45 {
+        run_systems()
+        i = i + 1
+    }
+    let t = time()
+    println("ticks " + str(t.ticks()) + " " + str(tick_count()))
+    println("seconds " + str(t.seconds()) + " " + str(ticks_to_seconds(tick_count())))
+    println("delta " + str(t.delta()) + " " + str(tick_delta()))
+    println("rate " + str(t.rate()) + " " + str(tick_rate()))
+    println("since " + str(t.since(mark)) + " " + str(mark))
+    println("secsince " + str(t.seconds_since(mark)) + " " + str(ticks_to_seconds(t.since(mark))))
+}
+"#;
+    let out = run_ok("time_reads", src);
+    let mut got = std::collections::HashMap::new();
+    for r in rows(&out) {
+        got.insert(r[0].clone(), r[1..].to_vec());
+    }
+    let at = |k: &str| -> Vec<String> {
+        got.get(k)
+            .unwrap_or_else(|| panic!("no `{k}` row in:\n{out}"))
+            .clone()
+    };
+
+    let ticks = at("ticks");
+    assert_eq!(
+        ticks[0], ticks[1],
+        "time().ticks() is {} where tick_count() is {}",
+        ticks[0], ticks[1]
+    );
+    let n: i64 = ticks[0].parse().expect("ticks");
+    assert_eq!(
+        n, 45,
+        "45 frames at a pinned one-step dt advanced the clock {n} ticks"
+    );
+
+    for k in ["seconds", "delta", "rate", "secsince"] {
+        let v = at(k);
+        assert_eq!(v[0], v[1], "time().{k} disagrees with the builtin: {v:?}");
+    }
+
+    let since = at("since");
+    let mark: i64 = since[1].parse().expect("mark");
+    assert_eq!(
+        since[0].parse::<i64>().expect("since"),
+        n - mark,
+        "time().since(mark) is not the elapsed tick count"
+    );
+}
