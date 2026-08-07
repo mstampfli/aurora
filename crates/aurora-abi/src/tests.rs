@@ -1428,3 +1428,62 @@ fn the_suite_command_is_written_down_once() {
         offenders
     );
 }
+
+/// Every name [`clock_of`] and [`frequency_sensitive`] classify must be a real
+/// row in the table.
+///
+/// The failure this exists to make impossible: a classification keyed by name
+/// that quietly stops matching anything. Rename `frame_dt` in the table and the
+/// clock check would go on compiling, answer "no frame-only builtin here" for
+/// every program, and read as the code being clean - which is exactly how
+/// `aurora-codegen`'s second list of builtin names failed, and why there is only
+/// one table.
+#[test]
+fn clock_names_are_real_builtins() {
+    let classified = [
+        "frame_dt",
+        "tick_alpha",
+        "tick_count",
+        "in_fixed_step",
+        "now_ms",
+        "music_now",
+        "rand",
+        "sleep_ms",
+        "play_sound_at",
+        "play_sound_handle",
+        "play_sound_handle_at",
+        "play_music",
+    ];
+    let missing: Vec<&str> = classified
+        .iter()
+        .copied()
+        .filter(|n| !is_builtin(n))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "clock_of/frequency_sensitive classify {missing:?}, which are not builtins - \
+         the classification has drifted off the table and now answers `Any` for them"
+    );
+    // And the classification must actually SAY something about them, or the
+    // list above is decoration.
+    for n in ["frame_dt", "tick_alpha"] {
+        assert_eq!(clock_of(n), Clock::Frame, "{n}");
+    }
+    for n in ["tick_count", "in_fixed_step", "now_ms", "music_now"] {
+        assert_eq!(clock_of(n), Clock::Reads, "{n}");
+    }
+    // The name this test caught on its FIRST real run: `now` is not a builtin
+    // and never was - it came from a grep that matched a substring of the file
+    // rather than a row of the table, and `clock_of` was quietly classifying a
+    // name nothing could ever call.
+    assert!(!is_builtin("now"), "`now` is not a builtin - `now_ms` is");
+    // MEASURED AGAINST THE RUNTIME, and the reason this assertion is here: both
+    // return a configured constant (`FIXED.step` and `1.0 / step`), so they are
+    // the same answer from any caller. Calling them tick-only would refuse
+    // correct code, and this is the line that says so out loud.
+    for n in ["tick_delta", "tick_rate"] {
+        assert_eq!(clock_of(n), Clock::Any, "{n}");
+    }
+    assert!(frequency_sensitive("rand").is_some());
+    assert!(frequency_sensitive("tick_count").is_none());
+}

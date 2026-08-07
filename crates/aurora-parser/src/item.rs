@@ -2,9 +2,9 @@
 //! impls, pipelines, consts, modules, and `use` (grammar spec §3, §4).
 
 use aurora_ast::{
-    AssocItem, Attr, AttrArg, ConstDecl, EnumDecl, ExprKind, Field, FnDecl, Ident, Item, ItemKind,
-    Param, Path, PathSeg, PipelineDecl, PipelineField, StructBody, StructDecl, SysParam, SysSched,
-    SystemDecl, TraitDecl, TypeKind, UseDecl, UseKind, Variant, VariantData, Vis,
+    AssocItem, AssocKind, Attr, AttrArg, ConstDecl, EnumDecl, ExprKind, Field, FnDecl, Ident, Item,
+    ItemKind, Param, Path, PathSeg, PipelineDecl, PipelineField, StructBody, StructDecl, SysParam,
+    SysSched, SystemDecl, TraitDecl, TypeKind, UseDecl, UseKind, Variant, VariantData, Vis,
 };
 use aurora_lexer::{Keyword, TokenKind};
 
@@ -481,6 +481,12 @@ impl Parser {
                 let p = self.parse_path();
                 self.expect(&TokenKind::RParen);
                 schedule.push(SysSched::RunIf(p));
+            } else if self.at_ctx("owns") {
+                self.bump();
+                self.expect(&TokenKind::LParen);
+                let p = self.parse_path();
+                self.expect(&TokenKind::RParen);
+                schedule.push(SysSched::Owns(p));
             } else {
                 break;
             }
@@ -565,16 +571,28 @@ impl Parser {
         let mut items = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.is_eof() {
             let before = self.pos;
-            // Attributes/visibility on associated items are accepted but not yet
-            // threaded onto FnDecl/ConstDecl (tracked for a later phase).
-            let _attrs = self.parse_attrs();
-            let _vis = self.eat_kw(Keyword::Pub);
-            if self.at_kw(Keyword::Fn) {
-                items.push(AssocItem::Fn(self.parse_fn(false)));
+            let start = self.cur_span();
+            let attrs = self.parse_attrs();
+            let vis = if self.eat_kw(Keyword::Pub) {
+                Vis::Pub
+            } else {
+                Vis::Private
+            };
+            let kind = if self.at_kw(Keyword::Fn) {
+                Some(AssocKind::Fn(self.parse_fn(false)))
             } else if self.at_kw(Keyword::Const) {
-                items.push(AssocItem::Const(self.parse_const()));
+                Some(AssocKind::Const(self.parse_const()))
             } else {
                 self.err_expected("an associated `fn` or `const`");
+                None
+            };
+            if let Some(kind) = kind {
+                items.push(AssocItem {
+                    attrs,
+                    vis,
+                    kind,
+                    span: self.finish(start),
+                });
             }
             if self.pos == before {
                 self.bump();

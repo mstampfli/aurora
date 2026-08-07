@@ -13,6 +13,7 @@ aurora-asset.workspace = true
 aurora-span.workspace = true
 aurora-diag.workspace = true
 aurora-lexer.workspace = true
+aurora-ast.workspace = true
 aurora-parser.workspace = true
 aurora-check.workspace = true
 aurora-typeck.workspace = true

@@ -17,7 +17,7 @@
 //! a `#perm` expression is not flagged. Region-free code is never affected.
 
 use aurora_ast::{
-    forwarded_values, AssocItem, Block, Expr, ExprKind, FnDecl, ItemKind, Module, PatKind,
+    forwarded_values, AssocKind, Block, Expr, ExprKind, FnDecl, ItemKind, Module, PatKind,
     RegionKind, Stmt, Type, TypeKind,
 };
 use aurora_diag::Diagnostic;
@@ -140,7 +140,7 @@ pub(crate) fn check_regions(module: &Module, diags: &mut Vec<Diagnostic>) {
             }
             ItemKind::Impl(i) => {
                 for it in &i.items {
-                    if let AssocItem::Fn(f) = it {
+                    if let AssocKind::Fn(f) = &it.kind {
                         // Only fixed-region returns for methods (arg alignment of
                         // a region-polymorphic `self`/params is out of scope).
                         if let Some(r @ RetRegion::Fixed(_)) = fn_return_spec(f) {
@@ -166,7 +166,7 @@ pub(crate) fn check_regions(module: &Module, diags: &mut Vec<Diagnostic>) {
             ItemKind::Const(c) => chk.expr(&c.value, None),
             ItemKind::Impl(i) => {
                 for it in &i.items {
-                    if let AssocItem::Fn(f) = it {
+                    if let AssocKind::Fn(f) = &it.kind {
                         chk.fn_body(f);
                     }
                 }

@@ -598,6 +598,56 @@ commands above, the compiler proves the absence of data races *without* a borrow
 checker over component storage. This is the "safe where it's free" payoff:
 parallelism is the default and it's sound.
 
+### 6.2b Which clock a function runs on
+
+A system declares its clock with its stage: `stage(FixedUpdate)` runs on the
+simulation **tick**, anything else runs on the **frame**. A plain `fn` inherits
+nothing, so the same helper can be reached from a fixed system and from a frame,
+and until this rule existed nothing said so.
+
+That matters because a frame runs *between* ticks and happens zero, one or
+several times per tick depending on the frame rate. `tick_count()` read from a
+frame is the last tick that **completed**, so a duration armed there is already
+one tick old when the first fixed system sees it — and a function that
+accumulates (`b.owed_x = b.owed_x + ox`) run once per frame instead of once per
+tick returns a different number, with no clock anywhere in it.
+
+**Inferred.** A function reached from both clocks that also **touches the world**
+— writes a component, spawns, attaches, or calls a builtin that does — is refused
+(`E0205`). A pure helper reached from both is not, and this is a soundness
+argument rather than a judgement about whether the write matters: a function that
+neither touches the world nor asks the time computes from its arguments alone, so
+the caller's clock cannot change its answer. Measured on a real game: refusing
+every dual-clock function flags 78, of which ~70 are getters and arithmetic;
+refusing the world-touching ones flags 8.
+
+**Declared.** Three attributes state a clock outright, and a declaration is
+checked against the call graph rather than inferred from it:
+
+| attribute | meaning | violation |
+|---|---|---|
+| `@tick` | reachable only from fixed systems | the frame reaches it (`E0206`) |
+| `@frame` | reachable only from frame code | the tick reaches it (`E0206`) |
+| `@anyclock` | reached from both on purpose, and idempotent | silences `E0205` for this function |
+
+`@tick`/`@frame` are the only mechanism that catches a **pure** helper called
+from the wrong clock, because there is nothing in such a body to give it away.
+A declaration is a wall: colouring stops there, so the author gets one error at
+the boundary they drew rather than one for everything behind it.
+
+`@anyclock` is the opt-out and its population is visible debt — one grep says how
+much of a program was argued out of the rule rather than fixed by it. It is
+checked where it can be: `@anyclock` on a function that reads the clock is a
+contradiction (`E0207`), as are two clock attributes at once and a clock
+attribute on a system (whose stage already says).
+
+**Reported, never refused.** Between the two sits an *ambiguous* tier: reached
+from both clocks, touches nothing, but reads the clock or accumulates. Neither is
+provably wrong — the HUD reads the clock to draw — so `aurorac clocks <file>`
+prints them, along with the shortest **route** from each clock to every finding.
+"Reached from both" is not actionable; `main -> scene::steer -> sim::owe_step`
+names the caller to move.
+
 ### 6.3 Structural commands
 - `spawn(c1, c2, ...)` → `Entity`. Component types must be distinct.
 - `despawn(e)` removes the entity **immediately**. Measured: a system that
@@ -729,7 +779,7 @@ and `&mut x` at the call, so both ends say so.
 
 **`&T` / `&mut T` is a PARAMETER form, and only that.** The four rows above that
 share are a `&`/`&mut` parameter, a `let` bound directly to `&x` / `&mut x`, and
-a method's `self`. Anywhere else the marker is refused with **`E0323`** — a
+a method's `self`. Anywhere else the marker is refused with **`E0223`** — a
 return type, a struct/component field, an enum variant's field, an array or
 tuple element, a `fn(..) -> &T` type, or a `const`. There is nothing behind it
 in those positions: the generated code gives `&T` the same representation as
@@ -738,10 +788,10 @@ and a `&mut T` field is an inline nested aggregate. The signature would promise
 sharing while the machine performed copying:
 
 ```aurora
-fn passthru(p: &mut P) -> &mut P { p }      // E0323
+fn passthru(p: &mut P) -> &mut P { p }      // E0223
 let r = passthru(&mut b); r.x = 99          // ..b.x would still be 1
 
-struct Holder { p: &mut P }                 // E0323
+struct Holder { p: &mut P }                 // E0223
 h.p.x = 99                                  // ..a.x would still be 1
 ```
 
@@ -869,10 +919,10 @@ storage that dies first:
 
 | Refusal | What it removes |
 |---|---|
-| `E0320` | a capturing closure that escapes its frame |
-| `E0321` | a slice stored where the array it borrows cannot follow (§8.5) |
-| `E0322` | a slice returned out of the frame that owns its bytes (§8.5) |
-| `E0323` | `&T`/`&mut T` outside a parameter or `self` (§8.0) |
+| `E0220` | a capturing closure that escapes its frame |
+| `E0221` | a slice stored where the array it borrows cannot follow (§8.5) |
+| `E0222` | a slice returned out of the frame that owns its bytes (§8.5) |
+| `E0223` | `&T`/`&mut T` outside a parameter or `self` (§8.0) |
 
 The remaining pointer-carrying value shapes are accounted for: `str` interns its
 bytes, so it may be stored and returned freely; an aggregate is copied at every
@@ -906,12 +956,12 @@ parameter. Everywhere else is refused:
 
 | Written | |
 |---|---|
-| `struct S { xs: [i64] }` | `E0321` — a field is storage the array cannot follow |
-| `enum E { A([i64]) }` | `E0321` |
-| `[[i64]; 4]`, `([i64], i64)` | `E0321` — an element of an aggregate is the same |
-| `const C: [i64]` | `E0321` |
-| `fn f() -> [i64] { let a = [1,2]; a }` | `E0322` — the array dies at the return |
-| `fn f(a: [i64; 3]) -> [i64] { a }` | `E0322` — see below |
+| `struct S { xs: [i64] }` | `E0221` — a field is storage the array cannot follow |
+| `enum E { A([i64]) }` | `E0221` |
+| `[[i64]; 4]`, `([i64], i64)` | `E0221` — an element of an aggregate is the same |
+| `const C: [i64]` | `E0221` |
+| `fn f() -> [i64] { let a = [1,2]; a }` | `E0222` — the array dies at the return |
+| `fn f(a: [i64; 3]) -> [i64] { a }` | `E0222` — see below |
 
 That last row is the one that surprises. A by-value `[T; N]` **parameter** is no
 safer than a local: a parameter is a value (§8.0), so the callee copies the array
@@ -928,7 +978,7 @@ The refusals look through everything that merely forwards a value — `(xs)`,
 arm of a `match`, `#frame xs`, `xs?` — so no wrapper switches them off. Both
 branches of an `if` must be safe, not one: the value is whichever branch ran.
 
-**IMPLEMENTED: the static rules above (`E0321`, `E0322`) and the array-to-slice
+**IMPLEMENTED: the static rules above (`E0221`, `E0222`) and the array-to-slice
 coercion in the type checker. NOT YET IMPLEMENTED: the runtime representation.**
 A slice still lowers to a zero-length array in the backend, so `len(xs)` answers
 `0`, `for x in xs` runs no iterations and `xs[0]` aborts against a bound of `0`.

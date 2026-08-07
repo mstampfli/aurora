@@ -33,7 +33,7 @@
 //! returns a reference or declares one as a field (248 files scanned).
 
 use aurora_ast::{
-    visit, AssocItem, FnDecl, ItemKind, Module, StructBody, Type, TypeKind, VariantData, Visitor,
+    visit, AssocKind, FnDecl, ItemKind, Module, StructBody, Type, TypeKind, VariantData, Visitor,
 };
 use aurora_diag::Diagnostic;
 use aurora_span::Span;
@@ -65,14 +65,14 @@ pub(crate) fn check_reference_positions(module: &Module, diags: &mut Vec<Diagnos
             ItemKind::Fn(f) => ret_of(f, diags),
             ItemKind::Impl(im) => {
                 for it in &im.items {
-                    if let AssocItem::Fn(f) = it {
+                    if let AssocKind::Fn(f) = &it.kind {
                         ret_of(f, diags);
                     }
                 }
             }
             ItemKind::Trait(tr) => {
                 for it in &tr.items {
-                    if let AssocItem::Fn(f) = it {
+                    if let AssocKind::Fn(f) = &it.kind {
                         ret_of(f, diags);
                     }
                 }
@@ -131,7 +131,7 @@ fn report(span: Option<Span>, what: &str, diags: &mut Vec<Diagnostic>) {
 
 fn refused(span: Span, what: &str) -> Diagnostic {
     Diagnostic::error(format!("`&T` / `&mut T` cannot be {what}"))
-        .with_code("E0323")
+        .with_code("E0223")
         .primary(span, "a reference is a parameter form")
         .note(
             "outside a parameter or `self`, a reference silently means \"T, by copy\": \

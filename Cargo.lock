@@ -429,6 +429,7 @@ name = "aurorac"
 version = "0.1.0"
 dependencies = [
  "aurora-asset",
+ "aurora-ast",
  "aurora-audio",
  "aurora-check",
  "aurora-codegen",

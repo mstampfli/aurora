@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use aurora_ast::{
-    forwarded_values, AssocItem, Block, Expr, ExprKind, FnDecl, ItemKind, Module, Param, Stmt,
+    forwarded_values, AssocKind, Block, Expr, ExprKind, FnDecl, ItemKind, Module, Param, Stmt,
     TypeKind, UnOp,
 };
 use aurora_diag::Diagnostic;
@@ -47,7 +47,7 @@ pub(crate) fn check_moves(module: &Module, diags: &mut Vec<Diagnostic>) {
             }
             ItemKind::Impl(i) => {
                 for it in &i.items {
-                    if let AssocItem::Fn(f) = it {
+                    if let AssocKind::Fn(f) = &it.kind {
                         check_fn(f, diags);
                     }
                 }

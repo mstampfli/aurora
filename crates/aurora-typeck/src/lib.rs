@@ -29,7 +29,7 @@ mod exhaustive;
 use std::collections::HashMap;
 
 use aurora_ast::{
-    AssocItem, BinOp, Block, Expr, ExprKind, ItemKind, Module, Param, Pat, PatKind, QTerm,
+    AssocKind, BinOp, Block, Expr, ExprKind, ItemKind, Module, Param, Pat, PatKind, QTerm,
     QueryExpr, Stmt, UnOp,
 };
 use aurora_diag::Diagnostic;
@@ -445,7 +445,7 @@ impl Typeck {
         let prev_self = self.cur_self_ty.take();
         self.cur_self_ty = Some(self.to_ty(&i.self_ty));
         for it in &i.items {
-            let AssocItem::Fn(f) = it else { continue };
+            let AssocKind::Fn(f) = &it.kind else { continue };
             let fn_gens: Vec<String> = f.generics.iter().map(|g| g.name.name.clone()).collect();
             let inner = self.enter_generics(fn_gens.iter().cloned());
             let takes_self = f
@@ -610,7 +610,13 @@ impl Typeck {
                     let prev_self = self.cur_self_ty.take();
                     self.cur_self_ty = Some(self.to_ty(&i.self_ty));
                     for it in &i.items {
-                        if let AssocItem::Fn(f) = it {
+                        // AND ITS ATTRIBUTES. They used to be dropped by the
+                        // parser, so `@vertex fn` inside an `impl` was accepted
+                        // and ignored - and a typo in a real one was as silent
+                        // as an invented one. This is the check that ends that
+                        // for associated items; see `AssocItem`.
+                        self.check_attrs(&it.attrs);
+                        if let AssocKind::Fn(f) = &it.kind {
                             self.check_fn(f);
                         }
                     }

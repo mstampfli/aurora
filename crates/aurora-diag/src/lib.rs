@@ -262,4 +262,124 @@ mod tests {
         assert!(rendered.contains("^ not valid here"));
         assert!(rendered.contains("= note: attributes attach to items"));
     }
+
+    /// AN ERROR CODE MEANS ONE THING.
+    ///
+    /// A code is the stable identifier somebody searches for, so the same one
+    /// emitted by two crates for two unrelated rules makes every search
+    /// ambiguous and every doc entry a coin flip. That is not hypothetical: four
+    /// codes meant two things each - `E0320`-`E0323` were escaping closures,
+    /// slices and reference positions in `aurora-check` AND pattern errors in
+    /// `aurora-typeck` - and `docs/01` documented both meanings in two separate
+    /// tables without either noticing the other. A fifth was nearly shipped when
+    /// a new rule reached for `E0330`, which `aurorac` already used for an
+    /// undeclared module dependency.
+    ///
+    /// Blocks, so a new code has an obvious home:
+    ///
+    /// | range | crate |
+    /// |---|---|
+    /// | `E0001`, `E01xx` | `aurora-lexer`, `aurora-parser` |
+    /// | `E02xx` | `aurora-check` |
+    /// | `E03xx` | `aurora-typeck` |
+    /// | `E04xx` | `aurora-codegen`, `aurora-runtime` |
+    /// | `E0330` | `aurorac`, the driver |
+    ///
+    /// The blocks are a convention; ONE CRATE PER CODE is the invariant, and it
+    /// is what this asserts. Scanning stops at `#[cfg(test)]` because a test
+    /// rendering somebody else's diagnostic - as the one above does - is not a
+    /// second definition of it.
+    #[test]
+    fn an_error_code_belongs_to_one_crate() {
+        use std::collections::BTreeMap;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .to_path_buf();
+        let mut owners: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        let mut files = Vec::new();
+        collect_rs(&root, &mut files);
+        assert!(
+            files.len() > 20,
+            "found only {} source files under {} - this test would pass by seeing nothing",
+            files.len(),
+            root.display()
+        );
+        for f in &files {
+            let Ok(src) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            let rel = f
+                .strip_prefix(&root)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .to_string();
+            let krate = rel.split('/').next().unwrap_or("?").to_string();
+            for (i, line) in src.lines().enumerate() {
+                // Test code may legitimately quote another crate's code.
+                if line.contains("#[cfg(test)]") {
+                    break;
+                }
+                let Some(rest) = line.split_once("with_code(\"") else {
+                    continue;
+                };
+                let Some((code, _)) = rest.1.split_once('"') else {
+                    continue;
+                };
+                owners
+                    .entry(code.to_string())
+                    .or_default()
+                    .entry(krate.clone())
+                    .or_default()
+                    .push(format!("{rel}:{}", i + 1));
+            }
+        }
+        assert!(
+            !owners.is_empty(),
+            "no `with_code(\"E....\")` found at all - the scan is broken, not the tree"
+        );
+        let clashes: Vec<String> = owners
+            .iter()
+            .filter(|(_, by)| by.len() > 1)
+            .map(|(code, by)| {
+                let where_ = by
+                    .iter()
+                    .map(|(k, sites)| format!("{k} ({})", sites.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join(" vs ");
+                format!("{code}: {where_}")
+            })
+            .collect();
+        assert!(
+            clashes.is_empty(),
+            "{} error code(s) are emitted by more than one crate, so each means two \
+             things and a search for one finds both:\n  {}",
+            clashes.len(),
+            clashes.join("\n  ")
+        );
+    }
+
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                // `target/` is build output, and `tests/` is test code.
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if name == "target" || name == "tests" {
+                    continue;
+                }
+                collect_rs(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
 }

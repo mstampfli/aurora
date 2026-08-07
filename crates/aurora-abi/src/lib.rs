@@ -1098,6 +1098,75 @@ pub fn world_access(name: &str) -> WorldAccess {
     lookup(name).map_or(WorldAccess::None, |b| b.world)
 }
 
+/// What a builtin says about the clock its caller is running on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Clock {
+    /// Says nothing. Almost every builtin.
+    Any,
+    /// Only meaningful on a FRAME: calling it from a fixed system is a defect on
+    /// its own, with no second caller required.
+    Frame,
+    /// Reads the clock without belonging to one - the ANSWER depends on when you
+    /// asked, but either caller may legitimately ask.
+    Reads,
+}
+
+/// Which clock a builtin proves its caller is on.
+///
+/// MEASURED against the runtime rather than guessed from the names, because the
+/// guess was wrong: `tick_delta()` looks tick-only and returns `FIXED.step`, a
+/// configured constant that is the same answer from anywhere, and `tick_rate()`
+/// is `1.0 / step`. Classifying either as tick-only would have manufactured
+/// errors for correct code.
+///
+/// What is left is small and certain:
+///
+/// | builtin | what it returns | why |
+/// |---|---|---|
+/// | `frame_dt` | how long THIS FRAME was, cached per frame | scaling a simulation by it is the bug that made one game's player step frame-sized while the boss used the tick's |
+/// | `tick_alpha` | `owed / step`, the interpolation factor for RENDERING between ticks | inside a fixed step it is the leftover, and means nothing |
+/// | `tick_count`, `in_fixed_step` | a reading of the simulation clock | the answer differs by when you asked |
+/// | `now_ms`, `music_now` | real elapsed milliseconds, and the music playback position | not even quantised to the simulation: a rule steered by either is wall-clock dependent |
+///
+/// This is a property function, not a second name table: it classifies seven
+/// rows and answers `Any` for everything else, it lives in the crate that owns
+/// the table, and `clock_names_are_real_builtins` fails if any name here stops
+/// being a row. The failure [`KNOWN_ATTRS`]-style duplication causes - a name
+/// the compiler cannot find because the second list drifted - is what that test
+/// exists to make impossible.
+pub fn clock_of(name: &str) -> Clock {
+    match name {
+        "frame_dt" | "tick_alpha" => Clock::Frame,
+        "tick_count" | "in_fixed_step" | "now_ms" | "music_now" => Clock::Reads,
+        _ => Clock::Any,
+    }
+}
+
+/// Why calling this MORE OFTEN changes the result, if it does.
+///
+/// The set a component-write filter cannot see, because none of it is a
+/// component. `rand()` advances a shared stream, so drawing three times per tick
+/// instead of once gives every later draw a different number - the same failure
+/// mode as spawning three entities instead of one, with nothing in the access
+/// set to show for it.
+pub fn frequency_sensitive(name: &str) -> Option<&'static str> {
+    match name {
+        "rand" => Some(
+            "it draws from `rand()`, a SHARED STREAM - drawing three times per tick instead \
+             of once changes every later number, and no component write shows it",
+        ),
+        "sleep_ms" => Some("it sleeps, so how often it runs is how long it sleeps for"),
+        // A SOUND IS AN EFFECT NO WRITE SET RECORDS. Played three times in a
+        // tick instead of once, three copies overlap - audibly, and with no
+        // component anywhere to show for it.
+        "play_sound_at" | "play_sound_handle" | "play_sound_handle_at" | "play_music" => Some(
+            "it PLAYS A SOUND, so running three times per tick instead of once starts three \
+             overlapping copies - an effect no component write records",
+        ),
+        _ => None,
+    }
+}
+
 /// Every builtin name Aurora source may call, in table order.
 pub fn builtin_names() -> &'static [&'static str] {
     static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();

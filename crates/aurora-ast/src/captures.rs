@@ -62,7 +62,7 @@ pub fn closure_captures(body: &Expr, params: &[String], exclude: &HashSet<String
 /// the reads afterwards - so a binding ANYWHERE silenced the capture of the
 /// outer name it shadows, and a missed capture is a false ACCEPT: the escaping
 /// closure is allowed and keeps a pointer into a frame that is gone. Both of
-/// these checked clean and are now E0320:
+/// these checked clean and are now E0220:
 ///
 /// ```text
 /// fn make(s: i64) -> fn() -> i64 { || { let s = s

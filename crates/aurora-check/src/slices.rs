@@ -2,7 +2,7 @@
 //!
 //! A slice is a two-slot `[data_ptr, len]` descriptor that BORROWS: the bytes
 //! live in somebody else's array. That makes it the third member of a family
-//! this codebase has already paid for twice - the escaping closure (E0320) and
+//! this codebase has already paid for twice - the escaping closure (E0220) and
 //! the `dyn Trait` fat pointer - where a value that fits in a register names
 //! storage with a shorter life than itself.
 //!
@@ -24,12 +24,12 @@
 //! fn head(xs: [i64]) -> [i64]         returned, from a param  OK
 //! fn head(xs: &[i64; 4]) -> [i64]     returned, from a &param OK
 //!
-//! struct S { xs: [i64] }              stored                  E0321
-//! ([i64], i64) / [[i64]; 2]           element of an aggregate E0321
-//! const C: [i64] = ..                 stored                  E0321
-//! fn make() -> [i64] { let a = [1,2]; a }   from a local      E0322
+//! struct S { xs: [i64] }              stored                  E0221
+//! ([i64], i64) / [[i64]; 2]           element of an aggregate E0221
+//! const C: [i64] = ..                 stored                  E0221
+//! fn make() -> [i64] { let a = [1,2]; a }   from a local      E0222
 //! fn make(a: [i64; 3]) -> [i64] { a }       from a BY-VALUE
-//!                                            array parameter  E0322
+//!                                            array parameter  E0222
 //! ```
 //!
 //! **Why a whole pass and not one rule at the return.** Because "derived from"
@@ -37,7 +37,7 @@
 //! `{ xs }`, `unsafe { xs }`, `arena t { xs }`, both branches of an `if` and
 //! every arm of a `match` are the same slice with the same lifetime, and a
 //! matcher that recognises a SHAPE and stops at the first wrapper is not a
-//! check - E0320 was defeated by one pair of parentheses for exactly this
+//! check - E0220 was defeated by one pair of parentheses for exactly this
 //! reason. This pass asks [`aurora_ast::forwarded_values`] instead of keeping
 //! its own list, so a new forwarding form is picked up here for free.
 //!
@@ -47,7 +47,7 @@
 use std::collections::{HashMap, HashSet};
 
 use aurora_ast::{
-    forwarded_values, visit, AssocItem, Block, Expr, ExprKind, FnDecl, ItemKind, Module, Param,
+    forwarded_values, visit, AssocKind, Block, Expr, ExprKind, FnDecl, ItemKind, Module, Param,
     PatKind, Stmt, Type, TypeKind, UnOp, Visitor,
 };
 use aurora_diag::Diagnostic;
@@ -121,7 +121,7 @@ fn nested_slices(t: &Type, out: &mut Vec<Span>) {
 
 fn stored(span: Span, what: &str) -> Diagnostic {
     Diagnostic::error(format!("a slice `[T]` cannot be {what}"))
-        .with_code("E0321")
+        .with_code("E0221")
         .primary(span, "a slice borrows an array it does not own")
         .note(
             "a slice is a `[pointer, length]` pair into somebody else's array; \
@@ -282,7 +282,7 @@ fn fns_of(module: &Module) -> Vec<&FnDecl> {
             ItemKind::Fn(f) if f.body.is_some() => out.push(f),
             ItemKind::Impl(im) => {
                 for it in &im.items {
-                    if let AssocItem::Fn(f) = it {
+                    if let AssocKind::Fn(f) = &it.kind {
                         if f.body.is_some() {
                             out.push(f);
                         }
@@ -413,7 +413,7 @@ fn bind_lets(b: &Block, safe: &Safe, sigs: &HashMap<String, Sig>) -> Safe {
 
 fn escaping(span: Span) -> Diagnostic {
     Diagnostic::error("a returned slice must borrow the caller's array")
-        .with_code("E0322")
+        .with_code("E0222")
         .primary(span, "this slice points into the frame that is about to end")
         .note(
             "a `[T; N]` parameter is COPIED into this function's own frame, so a \

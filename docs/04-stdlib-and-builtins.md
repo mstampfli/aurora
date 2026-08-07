@@ -1622,13 +1622,54 @@ than a bug that appears at 30 fps. `Impulse` has `take`; `Held` does not.
 
 | Name | Contract |
 |---|---|
-| `held(v) -> Held` | a held value, initially `v` |
+| `held(v) -> Held<T>` | a held value, initially `v` |
 | `Held::set(v)` | frame side: what is being asked for now |
-| `Held::get() -> f64` | tick side: the value, unconsumed. Every tick of a frame reads the same one |
-| `impulse() -> Impulse` | an empty impulse |
+| `Held::get() -> T` | tick side: the value, unconsumed. Every tick of a frame reads the same one |
+| `impulse() -> Impulse` | an empty impulse. `f64` only - an impulse is ADDED, and that needs arithmetic |
 | `Impulse::add(d)` | frame side: ACCUMULATES, so a shove survives a frame that drained no ticks |
 | `Impulse::peek() -> f64` | what is pending, without taking it |
 | `Impulse::take() -> f64` | tick side: the value, once. The next tick of the same frame gets 0 |
+
+**`Held` is generic because "true until restated" is a property of the CARRY, not
+of the number carried.** A stick position is a `Held<f64>`; which physics capsule
+a body is bound to is a `Held<i64>`, restated when a room loads and read by every
+tick after - the same contract exactly. Held as an `f64` an id would be a row of
+the world storing an integer as a float.
+
+### `Asks` - a PRESS carried from the frame to the tick, exactly once
+
+The third member of the family above, and the one every action game rediscovers.
+`Held` carries a LEVEL and `Impulse` a SUM; an ask carries an EVENT: the player
+pressed something, and exactly one tick must act on it.
+
+A bool the frame sets and the tick clears fails in both directions. Set it on a
+frame that drains no tick and the next frame overwrites it - the press is gone.
+Clear it on the tick and a frame that ran twice sets it twice - the press lands
+twice. Both were live defects in a game on this engine.
+
+So an ask is a `Timer`: armed by the frame, spent by the tick, and it EXPIRES.
+Expiry is the design, not an implementation detail - a press that fires half a
+second late is one the player has decided against.
+
+**One slot per kind, deliberately not a ring.** A queue holding several presses
+of the same kind is input storage wearing a feature's name: press attack five
+times during a long swing and get five swings. One slot means the newest press
+replaces the older, which is what pressing again means.
+
+**WHICH kinds exist is the game's business.** A game declares its own
+`const ASK_SWING: i64 = 0` and indexes with it; the prelude knows only that there
+are `ASK_SLOTS` of them. An index outside `0..ASK_SLOTS` is out of bounds and
+aborts, like any array.
+
+| Name | Contract |
+|---|---|
+| `ASK_SLOTS` | how many distinct asks a single `Asks` can hold: **16** |
+| `Asks` | the table itself. A value, so it lives in a component and hashes, saves and replicates like anything else |
+| `asks() -> Asks` | an empty table: no ask live in any slot |
+| `Asks::ask(kind, ticks)` | frame side: bank a press, live for `ticks` ticks. Armed between ticks it begins at the NEXT one, so it gets its whole budget. Re-arming a live slot replaces it |
+| `Asks::live(kind) -> i64` | 1 if an ask is waiting. Reading does NOT spend it |
+| `Asks::take(kind) -> i64` | tick side: 1 if one was waiting, and it is spent. The next tick of the same frame gets 0 - this is what makes one press one action |
+| `Asks::drop_ask(kind)` | withdraw an ask that has been superseded rather than acted on |
 
 ### `Timer` - a `Stopwatch` with a length
 

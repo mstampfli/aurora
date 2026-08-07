@@ -887,7 +887,7 @@ fn a_helper_touching_another_component_is_not_a_conflict() {
     assert!(errs.is_empty(), "P and Q are independent: {errs:?}");
 }
 
-// --- escaping closures (E0320) ---------------------------------------------
+// --- escaping closures (E0220) ---------------------------------------------
 //
 // A closure's captured environment is allocated with the lifetime of the CALL
 // that made it. Every other aggregate in Aurora is a value that copies - arrays,
@@ -992,7 +992,7 @@ fn a_capturing_closure_may_be_called_where_it_is_made() {
 /// the frame it captures dies at the same moment; only the syntax around it
 /// differed - and a safety pass a wrapper can switch off is not a safety pass.
 ///
-/// The bare and `return` forms are here as the control: if E0320 stopped firing
+/// The bare and `return` forms are here as the control: if E0220 stopped firing
 /// for an unrelated reason, testing only the wrapped shapes would pass by not
 /// looking.
 #[test]
@@ -1036,7 +1036,7 @@ fn wrappers_do_not_refuse_a_non_capturing_closure() {
 }
 
 // ---------------------------------------------------------------------------
-// E0320 through every wrapper, on every escape route
+// E0220 through every wrapper, on every escape route
 // ---------------------------------------------------------------------------
 //
 // `no_wrapper_lets_a_capturing_closure_escape` above covered ONE route -
@@ -1046,9 +1046,9 @@ fn wrappers_do_not_refuse_a_non_capturing_closure() {
 // this pass was written for: `net_sim` keeps the closure for a whole match and
 // calls it on another thread. Measured before the traversal was fixed:
 //
-//     net_sim(|| s)                   E0320       (net_sim(|| s))                 accepted
-//     Holder { f: || s }              E0320       match k { _ => Holder { .. } }  accepted
-//     [|| s, || s]                    E0320       [|| s; 4]                       accepted
+//     net_sim(|| s)                   E0220       (net_sim(|| s))                 accepted
+//     Holder { f: || s }              E0220       match k { _ => Holder { .. } }  accepted
+//     [|| s, || s]                    E0220       [|| s; 4]                       accepted
 //
 // Each test below carries BOTH halves - the control that already errored and the
 // wrapped forms that must error too - so none of them can pass by not looking.
@@ -1102,7 +1102,7 @@ fn no_wrapper_hides_a_closure_stored_in_an_aggregate() {
 
 /// A variable reachable ONLY through a form the capture collector used to drop.
 ///
-/// `closure_captures` is the single source of truth that E0320 and the codegen
+/// `closure_captures` is the single source of truth that E0220 and the codegen
 /// environment layout BOTH read, so a name it misses is neither refused here nor
 /// placed in the environment. Measured: `|| arena t { s }` checked clean and then
 /// died in codegen with "unknown variable `secret` in JIT" - accepted by the
@@ -1329,7 +1329,7 @@ fn a_system_may_still_reach_what_the_batch_really_shares() {
     }
 }
 
-/// A closure that escapes its frame is E0320. The capture analysis behind it
+/// A closure that escapes its frame is E0220. The capture analysis behind it
 /// filtered every name the body READS against a FLAT set of every name the body
 /// BINDS, so a binding anywhere silenced the capture of the outer name it
 /// shadows - and a missed capture is a false ACCEPT, which is the unsafe

@@ -142,6 +142,13 @@ fn run_cli() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("clocks") => match args.get(1) {
+            Some(path) => cmd_clocks(path),
+            None => {
+                eprintln!("usage: aurorac clocks <file>");
+                ExitCode::from(2)
+            }
+        },
         Some("lower") => match args.get(1) {
             Some(path) => cmd_lower(path),
             None => {
@@ -280,6 +287,9 @@ fn run_cli() -> ExitCode {
             println!("  aurorac lex <file>      tokenize a source file");
             println!("  aurorac parse <file>    parse a source file to an AST");
             println!("  aurorac check <file>    parse and run static checks");
+            println!(
+                "  aurorac clocks <file>   which clock each function runs on, and the route there"
+            );
             println!(
                 "  aurorac lower <file>    check, then LOWER it - fails on a stubbed function"
             );
@@ -1759,22 +1769,58 @@ fn cmd_lower(path: &str) -> ExitCode {
     }
 }
 
-fn cmd_check(path: &str) -> ExitCode {
-    let Some(src) = read_program(path) else {
-        return ExitCode::FAILURE;
-    };
-    // Check exactly the program `run` and `build` compile: the user's source,
-    // its dependencies, and the standard prelude. Checking a different program
-    // than the one that runs is how `check` could pass a call to `lerp` in one
-    // command and reject it in another.
+/// Exactly the program `run` and `build` compile: the user's source, its
+/// dependencies, and the standard prelude.
+///
+/// ONE assembly, because checking a different program than the one that runs is
+/// how `check` could pass a call to `lerp` in one command and reject it in
+/// another - and a REPORTING command that assembled its own would be free to
+/// disagree with the compiler about the very thing somebody ran it to
+/// understand.
+struct Program {
+    file: SourceFile,
+    module: aurora_ast::Module,
+    diags: Vec<aurora_diag::Diagnostic>,
+    /// The prelude is appended after the user's source, so an item starting
+    /// beyond this belongs to the standard library.
+    boundary: u32,
+    /// Errors from the PARSE alone, kept apart because a tool that analyses the
+    /// AST has nothing to analyse when this is non-zero, and an empty report is
+    /// indistinguishable from a clean one.
+    parse_errors: usize,
+}
+
+fn assemble_program(path: &str) -> Option<Program> {
+    let src = read_program(path)?;
     let (dep_src, declared) = collect_deps();
     let user_src = format!("{src}{dep_src}");
     let boundary = user_src.len() as u32;
     let file = SourceFile::new(path, aurora_std::with_std(&user_src));
     let (module, mut diags) = aurora_parser::parse_str(&file.src);
+    let parse_errors = diags.iter().filter(|d| d.is_error()).count();
     diags.extend(aurora_check::check(&module));
     diags.extend(aurora_typeck::check_types(&module));
     diags.extend(undeclared_module_uses(&module, &declared));
+    Some(Program {
+        file,
+        module,
+        diags,
+        boundary,
+        parse_errors,
+    })
+}
+
+fn cmd_check(path: &str) -> ExitCode {
+    let Some(Program {
+        file,
+        module,
+        diags,
+        boundary,
+        ..
+    }) = assemble_program(path)
+    else {
+        return ExitCode::FAILURE;
+    };
 
     let errors = diags.iter().filter(|d| d.is_error()).count();
     for d in &diags {
@@ -1811,6 +1857,245 @@ fn cmd_check(path: &str) -> ExitCode {
         eprintln!("{errors} error(s)");
         ExitCode::FAILURE
     }
+}
+
+/// WHICH CLOCK EVERY FUNCTION RUNS ON, as a report rather than a verdict.
+///
+/// `check` refuses the cases a rule can decide. This prints the ones it cannot:
+/// the AMBIGUOUS tier - reached from both clocks, touches nothing, but reads the
+/// clock or accumulates - which is exactly the set a person has to look at,
+/// because refusing them would flag seventy getters in a real game and refusing
+/// nothing leaves a real defect unlisted.
+///
+/// It also prints the ROUTE from each clock to every finding. "Reached from
+/// both" is not something anybody can act on; `main -> scene::steer ->
+/// sim::owe_step` names the caller to move.
+///
+/// Reads the same `Report` the diagnostics are emitted from. A tool that
+/// recomputed its own would be free to disagree with the compiler about the
+/// thing somebody ran it to understand.
+fn cmd_clocks(path: &str) -> ExitCode {
+    let Some(p) = assemble_program(path) else {
+        return ExitCode::FAILURE;
+    };
+    // A REPORT ABOUT A PROGRAM THAT DOES NOT PARSE IS A REPORT ABOUT NOTHING,
+    // and it prints as a clean bill of health. Loud instead.
+    if p.parse_errors > 0 {
+        for d in p.diags.iter().filter(|d| d.is_error()) {
+            eprintln!("{}", d.render(&p.file));
+        }
+        eprintln!(
+            "error: `{path}` does not parse, so there is no call graph to colour - \
+             an empty clock report here would mean `nothing was checked`, not `nothing is wrong`"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let r = aurora_check::clocks::report(&p.module);
+    let boundary = p.boundary;
+    // The prelude is appended after the user's source, so anything starting
+    // beyond the boundary is the standard library. Report the user's program:
+    // a list dominated by `Timer::start_for` is one nobody reads to the end.
+    let mine = |lo: u32| lo < boundary;
+
+    let route = |v: &[String]| v.join(" -> ");
+    let mut shown = 0usize;
+
+    let refused: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|f| f.verdict == aurora_check::clocks::Verdict::Refused && mine(f.span.lo))
+        .collect();
+    if !refused.is_empty() {
+        println!(
+            "REFUSED ({}) - reached from both clocks and touches the world",
+            aurora_check::clocks::E_DUAL_CLOCK
+        );
+        for f in &refused {
+            println!("  {}   {}", f.name, f.touches);
+            println!("      tick:  {}", route(&f.tick_path));
+            println!("      frame: {}", route(&f.frame_path));
+            if let Some(w) = f.why {
+                println!("      why:   {w}");
+            }
+        }
+        shown += refused.len();
+        println!();
+    }
+
+    let violated: Vec<_> = r.violations.iter().filter(|v| mine(v.span.lo)).collect();
+    if !violated.is_empty() {
+        println!(
+            "DECLARATION VIOLATED ({}) - the other clock reaches it anyway",
+            aurora_check::clocks::E_DECLARED_CLOCK
+        );
+        for v in &violated {
+            println!("  {}   declared @{}", v.name, v.declared);
+            println!("      reached by: {}", route(&v.path));
+        }
+        shown += violated.len();
+        println!();
+    }
+
+    let driven: Vec<_> = r
+        .frame_driven_sim
+        .iter()
+        .filter(|(_, _, _, s)| mine(s.lo))
+        .collect();
+    if !driven.is_empty() {
+        println!(
+            "FRAME-DRIVEN SIMULATION - only the frame reaches these, and they write state a \
+             fixed system owns"
+        );
+        for (name, comps, path, _) in &driven {
+            println!("  {}   writes {}", name, comps.join(", "));
+            println!("      frame: {}", route(path));
+        }
+        shown += driven.len();
+        println!();
+    }
+
+    let rmw: Vec<_> = r.rmw.iter().filter(|(_, _, _, s)| mine(s.lo)).collect();
+    if !rmw.is_empty() {
+        println!(
+            "READ-MODIFY-WRITE ACROSS FUNCTIONS - the field never appears, so nothing above \
+             could decide these"
+        );
+        for (name, comp, path, _) in &rmw {
+            println!("  {name}   reads and writes {comp}");
+            println!("      frame: {}", route(path));
+        }
+        println!();
+    }
+
+    let ambiguous: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|f| {
+            matches!(f.verdict, aurora_check::clocks::Verdict::Ambiguous(_)) && mine(f.span.lo)
+        })
+        .collect();
+    if !ambiguous.is_empty() {
+        println!("AMBIGUOUS - not refused, because the rule cannot decide these. YOU decide.");
+        for f in &ambiguous {
+            println!("  {}", f.name);
+            println!("      tick:  {}", route(&f.tick_path));
+            println!("      frame: {}", route(&f.frame_path));
+            if let Some(w) = f.why {
+                println!("      why:   {w}");
+            }
+        }
+        shown += ambiguous.len();
+        println!();
+    }
+
+    let excused: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|f| f.verdict == aurora_check::clocks::Verdict::Excused && mine(f.span.lo))
+        .collect();
+    if !excused.is_empty() {
+        // VISIBLE DEBT. Every entry is a place somebody asserted "either clock
+        // gives the same world" and the compiler took their word for it.
+        println!("EXCUSED (@anyclock) - argued out of the rule, not fixed by it");
+        for f in &excused {
+            println!("  {}   {}", f.name, f.touches);
+        }
+        shown += excused.len();
+        println!();
+    }
+
+    let idle: Vec<_> = r.idle_marks.iter().filter(|(_, s)| mine(s.lo)).collect();
+    if !idle.is_empty() {
+        println!("IDLE @anyclock - silences nothing today, so it is debt already paid or a mark in the wrong place");
+        for (n, _) in &idle {
+            println!("  {n}");
+        }
+        println!();
+    }
+
+    // THE BLIND SPOT, printed before the census so it cannot be mistaken for a
+    // footnote: every conclusion above was drawn from a call graph with these
+    // holes in it.
+    let opaque: Vec<_> = r.opaque.iter().filter(|(_, _, s)| mine(s.lo)).collect();
+    if !opaque.is_empty() {
+        println!("CALLS THIS PASS CANNOT FOLLOW - the graph stops here, so anything behind them is unchecked");
+        for (name, callee, _) in &opaque {
+            println!("  {name}   calls `{callee}(..)`, which is a value rather than a function");
+        }
+        println!();
+    }
+
+    let both = r.tick.keys().filter(|k| r.frame.contains_key(*k)).count();
+    println!("CENSUS (whole program, prelude included)");
+    println!("  {:>5} reachable from the tick", r.tick.len());
+    println!("  {:>5} reachable from the frame", r.frame.len());
+    println!("  {both:>5} reachable from BOTH - what refusing every dual-clock name would flag");
+    // REFUSED AND EXCUSED COUNTED APART. One line saying "what is actually
+    // refused" over the sum of both said 3 for a program `check` reports zero
+    // errors for - every one of the three was an `@anyclock`. A census that
+    // disagrees with the compiler is worse than no census.
+    println!(
+        "  {:>5} of those are REFUSED - the compiler errors on these",
+        r.findings
+            .iter()
+            .filter(|f| f.verdict == aurora_check::clocks::Verdict::Refused)
+            .count()
+    );
+    println!(
+        "  {:>5} excused by `@anyclock` - argued out of the rule, not fixed by it",
+        r.findings
+            .iter()
+            .filter(|f| f.verdict == aurora_check::clocks::Verdict::Excused)
+            .count()
+    );
+    println!(
+        "  {:>5} ambiguous - reported above, never refused",
+        r.findings
+            .iter()
+            .filter(|f| matches!(f.verdict, aurora_check::clocks::Verdict::Ambiguous(_)))
+            .count()
+    );
+    // THE BLIND SPOT, stated rather than left to be inferred from silence. A
+    // name no entry point reaches is a name this rule has no opinion about.
+    //
+    // Split, because the two halves mean opposite things: hundreds of unreached
+    // PRELUDE functions is what a standard library is, while an unreached
+    // function of your own is dead code or an entry point nothing declares.
+    let my_unreached: Vec<&String> = r
+        .unreached
+        .iter()
+        .filter(|(_, s)| mine(s.lo))
+        .map(|(n, _)| n)
+        .collect();
+    println!(
+        "  {:>5} reached by NEITHER clock - the set this rule cannot see ({} of them yours)",
+        r.unreached.len(),
+        my_unreached.len()
+    );
+    // THE TWO HONEST LIMITS, as numbers rather than as prose somebody has to
+    // remember. A conclusion drawn over an incomplete graph is not the same as a
+    // clean one, and a coarse tier is not the same as a decided one.
+    println!(
+        "  {:>5} calls this pass cannot follow - conclusions behind them are provisional",
+        r.opaque.len()
+    );
+    println!(
+        "  {:>5} read-modify-write across functions - too coarse to decide, listed for a person",
+        r.rmw.len()
+    );
+    if !my_unreached.is_empty() {
+        println!(
+            "\nYOURS, REACHED BY NEITHER CLOCK - dead code, or an entry point nothing declares"
+        );
+        for n in &my_unreached {
+            println!("  {n}");
+        }
+    }
+    if shown == 0 {
+        println!("\nnothing to report in `{path}`");
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_parse(path: &str) -> ExitCode {

@@ -1184,7 +1184,7 @@ fn held_reaches_every_tick_and_an_impulse_reaches_one() {
     for (dt, frames, per_frame) in [("1.0 / 60.0", 12, 1), ("3.0 / 60.0", 4, 3)] {
         let src = format!(
             r#"
-component Bag {{ hold: Held, kick: Impulse, sum_h: f64, sum_k: f64, n: i64 }}
+component Bag {{ hold: Held<f64>, kick: Impulse, sum_h: f64, sum_k: f64, n: i64 }}
 
 system drain() stage(FixedUpdate) {{
     for b in query<&mut Bag> {{
@@ -1561,5 +1561,185 @@ fn held_c() -> i64 {
         "a CANCELLED timer was seen running on {} ticks after cancellation, not \
          the 2 it managed before. `resume` must not revive a cancelled timer.",
         seen[1]
+    );
+}
+
+/// AN ASK IS SPENT EXACTLY ONCE, and expires rather than firing late.
+///
+/// The mechanism every action game rediscovers: a press happens at a frame
+/// instant, a frame runs zero, one or several times per tick, and the press must
+/// reach exactly one tick. A bool set by the frame and cleared by the tick fails
+/// in both directions - a frame that drained no tick loses it when the next
+/// frame overwrites, and a frame that ran twice applies it twice.
+///
+/// This lived in a game first, where a jump had no buffer at all and a swing
+/// applied immediately when the body was free and through a queue when it was
+/// busy, so which CLOCK threw it depended on what the body was doing. It is not
+/// a fact about that game, so it is here.
+#[test]
+fn an_ask_is_spent_exactly_once_and_then_expires() {
+    let src = r#"
+const ASK_SWING: i64 = 0
+const ASK_DRINK: i64 = 1
+
+component Player { asks: Asks, swings: i64 }
+
+system drain() stage(FixedUpdate) {
+    for p in query<&mut Player> {
+        if p.asks.take(ASK_SWING) == 1 { p.swings = p.swings + 1 }
+    }
+}
+
+fn step(n: i64) {
+    let mut i = 0
+    while i < n { run_systems(); i = i + 1 }
+}
+
+fn swings() -> i64 {
+    let mut v = 0
+    for p in query<&Player> { v = p.swings }
+    v
+}
+
+fn main() {
+    set_tick_rate(60.0)
+    set_fixed_dt(1.0 / 60.0)
+    spawn(Player { asks: asks(), swings: 0 })
+
+    // Armed BETWEEN ticks, exactly as a frame does.
+    for p in query<&mut Player> { p.asks.ask(ASK_SWING, 6) }
+    println("armed " + str(live(ASK_SWING)) + " " + str(swings()))
+
+    // ONE tick takes it, and only one - the second must not see it again.
+    step(1)
+    println("taken " + str(swings()) + " " + str(live(ASK_SWING)))
+    step(4)
+    println("still " + str(swings()))
+
+    // A DIFFERENT slot is untouched by all of that.
+    println("other " + str(live(ASK_DRINK)))
+
+    // AND IT EXPIRES rather than firing late: asked for, never drained inside
+    // its window, then gone.
+    for p in query<&mut Player> { p.asks.ask(ASK_DRINK, 3) }
+    step(9)
+    println("expired " + str(live(ASK_DRINK)))
+}
+
+fn live(k: i64) -> i64 {
+    let mut v = 0
+    for p in query<&Player> { v = p.asks.live(k) }
+    v
+}
+"#;
+    let out = run_ok("asks", src);
+    let mut got = std::collections::HashMap::new();
+    for r in rows(&out) {
+        got.insert(r[0].clone(), r[1..].to_vec());
+    }
+    let armed = got.get("armed").expect("armed row");
+    assert_eq!(
+        (armed[0].as_str(), armed[1].as_str()),
+        ("1", "0"),
+        "an ask armed from a frame must be LIVE and must not have fired yet (got {armed:?})"
+    );
+    let taken = got.get("taken").expect("taken row");
+    assert_eq!(
+        (taken[0].as_str(), taken[1].as_str()),
+        ("1", "0"),
+        "one tick must spend the ask exactly once and leave it dead (got {taken:?})"
+    );
+    assert_eq!(
+        got.get("still").expect("still row")[0],
+        "1",
+        "four more ticks must not re-take a spent ask - that is the double-apply \
+         this exists to prevent"
+    );
+    assert_eq!(
+        got.get("other").expect("other row")[0],
+        "0",
+        "slots are independent: arming one ask must not arm another"
+    );
+    assert_eq!(
+        got.get("expired").expect("expired row")[0],
+        "0",
+        "an ask nobody drained inside its window must EXPIRE - a press that fires \
+         half a second late is a press the player has decided against"
+    );
+}
+
+/// A GENERIC STRUCT REACHING A COMPONENT, at two instantiations, built by a
+/// generic function, from a const and from a negative literal.
+///
+/// One program, four monomorphizer defects - every one of which let a program
+/// pass `aurorac check` and then fail to compile, which is rule 16's exact
+/// failure mode:
+///
+/// 1. `infer_struct_args` was handed an EMPTY variable map, so `held<T>(v: T) ->
+///    Held<T> { Held { v: v } }` could not infer `T` from its own parameter. The
+///    literal kept its generic name: "unknown struct `Held` in JIT".
+/// 2. `rewrite_item` rewrote types in `Fn`, `Const` and `Impl` and NOT in
+///    `Struct`/`Component`, so a field declared `Held<f64>` kept that spelling
+///    and `b.face.set(v)` looked for `Held::set` - a method on a type that is
+///    never compiled, because what IS compiled is `Held$f64`.
+/// 3. `guess_type` had no arm for binary arithmetic. Aurora has NO UNARY MINUS,
+///    so every negative literal in a real tree is `0 - 1` - the generic resolved
+///    for `held(7)` and failed for `held(0 - 1)`.
+/// 4. `guess_type` resolved a bare identifier through the LOCALS only, and a
+///    module `const` is not one, so `held(HEADING)` inferred nothing while
+///    `held(0.0)` beside it worked.
+///
+/// Each was found by the next one hiding behind it, which is why they are one
+/// test: fix any three and this program still refuses to run.
+#[test]
+fn a_generic_struct_reaches_a_component_at_two_instantiations() {
+    let src = r#"
+const HEADING: f64 = 0.25
+
+component Carcass { face: Held<f64>, handle: Held<i64> }
+
+system settle() stage(FixedUpdate) {
+    for c in query<&mut Carcass> { c.handle.set(c.handle.get() + 1) }
+}
+
+fn main() {
+    set_tick_rate(60.0)
+    set_fixed_dt(1.0 / 60.0)
+    // A const and a NEGATIVE literal, through the same generic constructor.
+    spawn(Carcass { face: held(HEADING), handle: held(0 - 1) })
+    let mut f = 0.0
+    let mut h = 0
+    for c in query<&Carcass> { f = c.face.get(); h = c.handle.get() }
+    println("born " + str(f) + " " + str(h))
+    run_systems()
+    for c in query<&Carcass> { h = c.handle.get() }
+    // The METHOD on the second instantiation, called from a system.
+    println("ticked " + str(h))
+    for c in query<&mut Carcass> { c.face.set(1.5) }
+    for c in query<&Carcass> { f = c.face.get() }
+    println("restated " + str(f))
+}
+"#;
+    let out = run_ok("generic_component", src);
+    let mut got = std::collections::HashMap::new();
+    for r in rows(&out) {
+        got.insert(r[0].clone(), r[1..].to_vec());
+    }
+    let born = got.get("born").expect("born row");
+    assert_eq!(
+        (born[0].as_str(), born[1].as_str()),
+        ("0.25", "-1"),
+        "a generic constructor must take a const AND a negative literal (got {born:?})"
+    );
+    assert_eq!(
+        got.get("ticked").expect("ticked row")[0],
+        "0",
+        "a method on the i64 instantiation, called from a fixed system, must run - \
+         this is the arm that failed with `method Held::set not compiled`"
+    );
+    assert_eq!(
+        got.get("restated").expect("restated row")[0],
+        "1.5",
+        "and the f64 instantiation in the SAME component must be independent of it"
     );
 }

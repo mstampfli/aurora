@@ -161,8 +161,26 @@ impl Access {
 /// checker and the layerer build the same set from the same walk.
 pub fn access_of_body(module: &Module, body: &Block) -> Access {
     let found = reachable(module, body);
+    assemble(&found.queries, &found.calls, &found.structural)
+}
+
+/// The access a body performs ITSELF, not counting what its callees do.
+///
+/// [`access_of_body`] is transitive, which is what Â§6.2 needs - a system that
+/// calls a helper which writes has written. A rule that wants to name the ONE
+/// function responsible needs the opposite: with transitive access, every caller
+/// on the path is reported alongside the writer and the deepest frame is the
+/// only actionable one. Both are assembled by `assemble`, from the same walk,
+/// so they cannot disagree about what counts as a write.
+pub fn direct_access(body: &Block) -> Access {
+    let found = calls_of(body);
+    assemble(&found.queries, &found.calls, &found.attaches)
+}
+
+/// Turn a walk's findings into an access set. THE one definition of what counts.
+fn assemble(queries: &[&QueryExpr], calls: &[String], structural: &[String]) -> Access {
     let mut a = Access::default();
-    for q in &found.queries {
+    for q in queries {
         a.add_query(q);
     }
     // AND THE BUILTINS THAT TOUCH STORAGE THEY DO NOT NAME.
@@ -172,7 +190,7 @@ pub fn access_of_body(module: &Module, body: &Block) -> Access {
     // what a builtin does, and a list beside the analysis is a second one that
     // drifts. A name that is not a builtin answers `None` and is attributed by
     // walking its body, which `reachable` has already done.
-    for call in &found.calls {
+    for call in calls {
         a.reaches(call, aurora_abi::world_access(call));
     }
     // AND STRUCTURAL ACCESS, which no query declares.
@@ -180,8 +198,8 @@ pub fn access_of_body(module: &Module, body: &Block) -> Access {
     // A WRITE, and for all three: `attach` overwrites a row a system running
     // beside this one may be iterating, `detach` removes one out from under it,
     // and `spawn` creates one that changes what the other's query matches.
-    for c in found.structural {
-        a.writes.insert(c);
+    for c in structural {
+        a.writes.insert(c.clone());
     }
     a
 }
@@ -332,6 +350,21 @@ pub fn run_condition(sys: &SystemDecl) -> Option<String> {
     })
 }
 
+/// The components a system declares it OWNS, with the span that declared each.
+///
+/// Joined to the mangled name module flattening gives a type, so `owns(sim::Body)`
+/// and a write to `sim::Body` name the same string - a collision between two
+/// modules' `Body` would otherwise fuse two owners into one.
+pub fn owned_components(sys: &SystemDecl) -> Vec<(String, crate::Span)> {
+    sys.schedule
+        .iter()
+        .filter_map(|s| match s {
+            SysSched::Owns(p) => Some((joined(p), p.span)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Layers containing only the systems in `stage`.
 ///
 /// Indices still address the module's full declaration-ordered system list, so a
@@ -451,6 +484,53 @@ pub struct Collected<'a> {
     /// one's match set this frame or the next. Which system observes the other's
     /// write is exactly what Â§6.2 exists to make a property of the program.
     pub attaches: Vec<String>,
+    /// Methods called here, by BARE NAME - `t.start_for(6)` records `start_for`.
+    ///
+    /// Separate from `calls` because it cannot be resolved the same way. A
+    /// method call is `Call { callee: Field { .. } }` and picking the right body
+    /// out of every impl needs the TYPE of the receiver, which lives above this
+    /// crate. So the name is recorded here and whoever follows it decides how:
+    /// [`reachable`] follows EVERY method of that name, which over-approximates
+    /// across two types sharing one, and over-approximating is the safe
+    /// direction for both consumers - a scheduler that refuses too much and a
+    /// clock check that flags too much.
+    ///
+    /// Collected in the same walk as `calls` rather than by a second visitor,
+    /// because a walker that learned a new expression form for one and not the
+    /// other is precisely the drift `walker_census` exists to catch.
+    pub methods: Vec<String>,
+}
+
+/// The calls, queries and structural access made DIRECTLY by one body.
+///
+/// The shallow half of [`reachable`], for callers that need the call GRAPH
+/// rather than its transitive closure - `aurora-check`'s clock colouring walks
+/// edges so it can report the PATH from a caller to a callee, and a closure has
+/// no paths in it.
+pub fn calls_of(body: &Block) -> Collected<'_> {
+    let mut out = Collected::default();
+    walk_block(body, &mut out);
+    out
+}
+
+/// Every impl method in the module, indexed by BARE NAME.
+///
+/// One name maps to several bodies whenever two types share a method name, and
+/// every consumer here follows all of them; see [`Collected::methods`].
+pub fn methods_by_name(module: &Module) -> std::collections::BTreeMap<&str, Vec<&Block>> {
+    let mut out: std::collections::BTreeMap<&str, Vec<&Block>> = std::collections::BTreeMap::new();
+    for item in &module.items {
+        if let ItemKind::Impl(im) = &item.kind {
+            for it in &im.items {
+                if let crate::AssocKind::Fn(f) = &it.kind {
+                    if let Some(b) = &f.body {
+                        out.entry(f.name.name.as_str()).or_default().push(b);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Every query a system can reach, including through the functions it calls.
@@ -516,6 +596,10 @@ pub fn reachable<'a>(module: &'a Module, body: &'a Block) -> Reach<'a> {
         }
     }
 
+    // Every impl method, by bare name - the receiver's type is not knowable
+    // here, so a call to `start_for` follows every `start_for` there is.
+    let methods = methods_by_name(module);
+
     let mut out = Reach {
         queries: Vec::new(),
         structural: Vec::new(),
@@ -536,6 +620,19 @@ pub fn reachable<'a>(module: &'a Module, body: &'a Block) -> Reach<'a> {
                 queue.push(next);
             }
             out.calls.push(name);
+        }
+        // Method bodies are walked exactly like function bodies; only the way a
+        // name maps to a body differs. The `.` prefix keeps a method `step` from
+        // being confused with a function `step` in the visited set - a bare name
+        // would let one silently stand in for the other.
+        for name in found.methods {
+            let key = format!(".{name}");
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Some(bodies) = methods.get(name.as_str()) {
+                queue.extend(bodies.iter().copied());
+            }
         }
     }
     out
@@ -597,6 +694,15 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Collected<'a>) {
                     }
                 }
                 out.calls.push(name);
+            } else if let ExprKind::Field { field, .. } = &callee.kind {
+                // A METHOD. `callee_name` answers `None` for it because the name
+                // alone does not identify a body, so it used to fall off the
+                // graph entirely: a query written inside an impl was invisible
+                // to Â§6.2, and a duration armed inside one was invisible to the
+                // clock check. Recorded by name; see `Collected::methods`.
+                if let crate::FieldAccess::Named(id) = field {
+                    out.methods.push(id.name.clone());
+                }
             }
             walk_expr(callee, out);
             for arg in args {

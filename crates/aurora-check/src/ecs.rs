@@ -35,7 +35,7 @@ fn check_every_query(module: &Module, diags: &mut Vec<Diagnostic>) {
                 ItemKind::Comptime(b) => out.push(b),
                 ItemKind::Impl(i) => {
                     for it in &i.items {
-                        let aurora_ast::AssocItem::Fn(f) = it else {
+                        let aurora_ast::AssocKind::Fn(f) = &it.kind else {
                             continue;
                         };
                         out.extend(f.body.as_ref());
@@ -43,7 +43,7 @@ fn check_every_query(module: &Module, diags: &mut Vec<Diagnostic>) {
                 }
                 ItemKind::Trait(t) => {
                     for it in &t.items {
-                        let aurora_ast::AssocItem::Fn(f) = it else {
+                        let aurora_ast::AssocKind::Fn(f) = &it.kind else {
                             continue;
                         };
                         out.extend(f.body.as_ref());

@@ -719,6 +719,66 @@ impl Timer {
 }
 
 // ============================================================================
+// Asks - a PRESS carried from the frame to the tick, once
+// ============================================================================
+//
+// The other half of the frame/tick boundary, and the half every action game
+// rediscovers. `Held` and `Impulse` below carry a LEVEL and a SUM; this carries
+// an EVENT: the player pressed something, and exactly one tick must act on it.
+//
+// Why it cannot be a bool the frame sets and the tick clears. A frame runs
+// between ticks, zero, one or several times per tick. Set a flag on a frame that
+// drains no tick and the next frame overwrites it - the press is gone. Clear it
+// on the tick and a frame that ran twice sets it twice - the press lands twice.
+// Both were live defects in a game on this engine: a jump read from the frame had
+// no buffer at all, and a swing applied immediately when the body was free and
+// through a queue when it was busy, so WHICH CLOCK threw it depended on what the
+// body happened to be doing.
+//
+// So an ask is a Timer: armed by the frame, spent by the tick, and it EXPIRES.
+// Expiry is not an implementation detail - it is the design. A press that fires
+// half a second after you made it is a press thrown into whatever the world is
+// doing by then, and the player has long since decided against it.
+//
+// ONE SLOT PER KIND, deliberately not a ring. A queue that holds several presses
+// of the same kind is an input-storage bug wearing a feature's name: press
+// attack five times during a long swing and get five swings. One slot means the
+// newest press replaces the older one, which is what a player means by pressing
+// again.
+//
+// WHAT THE KINDS ARE is the game's business, not this file's. A game names its
+// own `const ASK_SWING: i64 = 0` and indexes with it; the mechanism here knows
+// only that there are `ASK_SLOTS` of them.
+const ASK_SLOTS: i64 = 16
+
+struct Asks { slots: [Timer; ASK_SLOTS] }
+
+fn asks() -> Asks { Asks { slots: [timer(0); ASK_SLOTS] } }
+
+impl Asks {
+    // BANK A PRESS, from the frame. `start_for` decides the zero point by asking
+    // the engine which clock is running, so an ask armed between ticks begins at
+    // the next one rather than being a tick old before anything sees it.
+    fn ask(self, kind: i64, ticks: i64) {
+        self.slots[kind].start_for(ticks)
+    }
+
+    // Is one waiting? Reading does not spend it.
+    fn live(self, kind: i64) -> i64 { self.slots[kind].running() }
+
+    // TAKE it, spending it. The tick's call, and the one that makes "one press,
+    // one action" true: it is spent whether or not another tick runs this frame.
+    fn take(self, kind: i64) -> i64 {
+        let n = self.slots[kind].running()
+        if n == 1 { self.slots[kind].cancel() }
+        n
+    }
+
+    // Withdraw an ask that has been superseded rather than acted on.
+    fn drop_ask(self, kind: i64) { self.slots[kind].cancel() }
+}
+
+// ============================================================================
 // Held and Impulse - carrying a value from the FRAME to the TICK
 // ============================================================================
 //
@@ -754,17 +814,24 @@ impl Timer {
 // hash, save and replicate like anything else.
 
 /// A value the frame states and every tick reads. True until restated.
-struct Held { v: f64 }
+///
+/// GENERIC, because "true until restated" is a property of the CARRY and not of
+/// the number carried. A stick position is an `f64`; which physics capsule this
+/// body is bound to is an `i64` handle, restated when a room loads and read by
+/// every tick after - the same contract exactly. Held as an `f64` it would be a
+/// row of the world where an id is stored as a float, and `Held<i64>` says what
+/// is true instead.
+struct Held<T> { v: T }
 
-fn held(v: f64) -> Held { Held { v: v } }
+fn held<T>(v: T) -> Held<T> { Held { v: v } }
 
-impl Held {
+impl<T> Held<T> {
     // FRAME side: this is what is being asked for now.
-    fn set(self, v: f64) { self.v = v }
+    fn set(self, v: T) { self.v = v }
     // TICK side. Deliberately NOT consuming: every tick of a frame that drained
     // three must read the same thing, or the same input means less on a slower
     // machine.
-    fn get(self) -> f64 { self.v }
+    fn get(self) -> T { self.v }
 }
 
 /// A one-off handed from the frame to exactly one tick.

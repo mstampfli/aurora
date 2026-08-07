@@ -39,10 +39,10 @@
 //! branch snapshots) overrides the node it cares about instead.
 
 use crate::{
-    Arg, AssocItem, AttrArg, Block, ConstDecl, EnumDecl, Expr, ExprKind, Field, FieldInit,
-    FieldPat, FnDecl, IfExpr, Item, ItemKind, MatchArm, Module, Param, Pat, PatKind, Path,
-    PipelineDecl, QTerm, QueryExpr, Stmt, StructBody, StructDecl, SystemDecl, TraitDecl, Type,
-    TypeKind, Variant, VariantData,
+    Arg, AssocItem, AssocKind, AttrArg, Block, ConstDecl, EnumDecl, Expr, ExprKind, Field,
+    FieldInit, FieldPat, FnDecl, IfExpr, Item, ItemKind, MatchArm, Module, Param, Pat, PatKind,
+    Path, PipelineDecl, QTerm, QueryExpr, Stmt, StructBody, StructDecl, SystemDecl, TraitDecl,
+    Type, TypeKind, Variant, VariantData,
 };
 
 // ---------------------------------------------------------------------------
@@ -59,7 +59,7 @@ use crate::{
 ///
 /// A pass that recognises a SHAPE (a closure, a fresh allocation, an lvalue, a
 /// literal) must therefore ask this before giving up, or a wrapper switches it
-/// off. Measured, before this existed: `net_sim(|| s)` was refused with E0320 and
+/// off. Measured, before this existed: `net_sim(|| s)` was refused with E0220 and
 /// `(net_sim(|| s))`, `{ net_sim(|| s) }` and `match k { _ => net_sim(|| s) }`
 /// were all accepted.
 ///
@@ -291,9 +291,9 @@ macro_rules! define_walkers {
         }
 
         pub fn walk_assoc_item<$($lt,)? V: $Tr$(<$lt>)? + ?Sized>(v: &mut V, it: &$($lt)? $($mutbl)? AssocItem) {
-            match it {
-                AssocItem::Fn(f) => v.visit_fn(f),
-                AssocItem::Const(c) => walk_const_decl(v, c),
+            match &$($mutbl)? it.kind {
+                AssocKind::Fn(f) => v.visit_fn(f),
+                AssocKind::Const(c) => walk_const_decl(v, c),
             }
         }
 

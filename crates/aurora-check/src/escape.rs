@@ -194,7 +194,7 @@ impl Walk<'_> {
             Diagnostic::error(format!(
                 "a closure that captures `{names}` cannot {how}"
             ))
-            .with_code("E0320")
+            .with_code("E0220")
             .primary(span, "this closure captures its enclosing frame")
             .note(
                 "a closure's captured environment lives only as long as the call that built it, \
@@ -221,7 +221,7 @@ impl Walk<'_> {
 ///
 /// Hand-rolled it named 17 of 40 variants and ended in `_ => {}`. It never
 /// recursed into `(e)`, a `match` arm, `[x; N]`, `#region e`, a closure body, a
-/// cast, a pipe, `e?`, a range or a query filter, so E0320 - the check that
+/// cast, a pipe, `e?`, a range or a query filter, so E0220 - the check that
 /// exists because `fn make(s) -> fn()->i64 { || s }` read a dead stack frame -
 /// was switched off by ONE pair of parentheses on the exact `net_sim(|| s)` shape
 /// it was written for. Only the arms that ACT are written here now; where to look

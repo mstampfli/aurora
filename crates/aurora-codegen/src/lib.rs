@@ -1470,7 +1470,7 @@ fn lower(
                     Cty::Struct(recv.clone())
                 };
                 for it in &im.items {
-                    let aurora_ast::AssocItem::Fn(f) = it else {
+                    let aurora_ast::AssocKind::Fn(f) = &it.kind else {
                         continue;
                     };
                     if !matches!(f.params.first(), Some(aurora_ast::Param::SelfParam { .. }))
@@ -1534,7 +1534,7 @@ fn lower(
             }
             ItemKind::Impl(im) => {
                 for it in &im.items {
-                    if let aurora_ast::AssocItem::Fn(f) = it {
+                    if let aurora_ast::AssocKind::Fn(f) = &it.kind {
                         if let Some(body) = &f.body {
                             collect_closures(body, &mut found);
                         }

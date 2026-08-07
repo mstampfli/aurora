@@ -16,7 +16,19 @@
 //!    returned out of the frame that owns its bytes (`slices`). And `&T`/`&mut T`
 //!    outside a parameter or `self` is refused outright, because there the
 //!    machine silently copies while the signature says it shares (`refs`).
-//! 6. **`@extern` re-declaring a runtime function** — the JIT is handed every
+//! 6. **Which clock a function runs on** (`clocks`) — a system declares its
+//!    clock with its stage and a plain `fn` inherits nothing, so the same
+//!    helper can be reached from a fixed system AND from a frame. One that
+//!    touches the world off both is refused, because a frame happens zero, one
+//!    or several times per tick and the call then means different things.
+//!    `@tick`/`@frame` declare a clock and are checked against the call graph;
+//!    `@anyclock` is the opt-out for genuinely idempotent ones.
+//! 7. **One writer per component** (`owns`) — `owns(C)` on a system declares it
+//!    the only writer of `C`, and anything else that writes it is refused.
+//!    Â§6.2 proves two writers do not RACE; this says there are not two. It is
+//!    what makes "a frame may not write what the simulation owns" a declaration
+//!    rather than an idempotence judgement nothing can decide.
+//! 8. **`@extern` re-declaring a runtime function** — the JIT is handed every
 //!    builtin's symbol, so a bodiless `@extern("aurora_load_settings") fn
 //!    poke(addr: i64, n: i64)` re-typed an integer as the pointer the runtime
 //!    writes through: an arbitrary write from source with no `unsafe` and no
@@ -29,10 +41,16 @@
 //!
 //! **Never.** Never needs inference. Anything that needs a type belongs in `aurora-typeck`.
 
+/// Public because `aurorac clocks` renders the same [`clocks::Report`] the
+/// diagnostics are emitted from. A tool that recomputed its own would be free to
+/// disagree with the compiler about what is refused, and it is the thing people
+/// consult first when they get an E0330.
+pub mod clocks;
 mod ecs;
 mod escape;
 mod externs;
 mod moves;
+mod owns;
 mod refs;
 mod regions;
 mod resolve;
@@ -49,6 +67,8 @@ pub fn check(module: &Module) -> Vec<Diagnostic> {
     symbols::check_duplicates(module, &mut diags);
     resolve::resolve(module, &mut diags);
     ecs::check_queries_and_schedule(module, &mut diags);
+    clocks::check_clocks(module, &mut diags);
+    owns::check_owners(module, &mut diags);
     moves::check_moves(module, &mut diags);
     regions::check_regions(module, &mut diags);
     escape::check_escapes(module, &mut diags);

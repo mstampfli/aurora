@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::visit::forwarded_values;
 use crate::{
-    AssocItem, Block, Expr, ExprKind, FnDecl, ImplDecl, Item, ItemKind, MatchArm, Pat, PatKind,
+    AssocKind, Block, Expr, ExprKind, FnDecl, ImplDecl, Item, ItemKind, MatchArm, Pat, PatKind,
     Stmt, StructBody, StructDecl, Type, TypeKind, Vis,
 };
 
@@ -26,6 +26,14 @@ struct Gen {
     fns: HashMap<String, FnDecl>,
     structs: HashMap<String, StructDecl>,
     impls: HashMap<String, Vec<ImplDecl>>, // struct name -> impls on it
+    /// Module consts, by name, with their type head.
+    ///
+    /// `guess_type` resolves a bare identifier through the LOCALS, and a const
+    /// is not one - so `held(HEADING_START)` inferred nothing and the call kept
+    /// its generic name, while `held(0.0)` beside it resolved. Every gap found
+    /// in this pass has been the same shape: an environment that could not name
+    /// something the program plainly names.
+    consts: HashMap<String, String>,
 }
 
 /// Instantiations discovered during rewriting.
@@ -40,6 +48,7 @@ pub fn monomorphize(items: Vec<Item>) -> Result<Vec<Item>, String> {
         fns: HashMap::new(),
         structs: HashMap::new(),
         impls: HashMap::new(),
+        consts: HashMap::new(),
     };
     for it in &items {
         match &it.kind {
@@ -62,6 +71,29 @@ pub fn monomorphize(items: Vec<Item>) -> Result<Vec<Item>, String> {
             }
         }
     }
+    // MODULE CONSTS, so `guess_type` can resolve `held(HEADING_START)` - a bare
+    // identifier that is not a local. Collected AFTER the maps above because the
+    // type is read by `guess_type` itself rather than by a second little matcher
+    // beside it: an unannotated `const N = 3` is exactly the inference that
+    // function already does, and a copy of it here would be one more thing to
+    // keep in step - and one more blind `match` over `ExprKind`, which the
+    // walker census refuses.
+    {
+        let mut found: HashMap<String, String> = HashMap::new();
+        for it in &items {
+            if let ItemKind::Const(c) = &it.kind {
+                if let Some(t) =
+                    c.ty.as_ref()
+                        .and_then(type_head)
+                        .or_else(|| guess_type(&c.value, &gen, &HashMap::new()))
+                {
+                    found.insert(c.name.name.clone(), t);
+                }
+            }
+        }
+        gen.consts = found;
+    }
+
     if gen.fns.is_empty() && gen.structs.is_empty() {
         // No generic fns/structs, but there may still be generic enums.
         return monomorphize_enums(items);
@@ -350,6 +382,7 @@ fn infer_inst_from_construction(
         fns: HashMap::new(),
         structs: HashMap::new(),
         impls: HashMap::new(),
+        consts: HashMap::new(),
     };
     if let VariantData::Tuple(tys) = &var.data {
         for (ty, arg) in tys.iter().zip(args.iter()) {
@@ -383,7 +416,7 @@ impl CtorCollect<'_> {
             ItemKind::Fn(f) => f.body.as_ref(),
             ItemKind::Impl(im) => {
                 for ai in &im.items {
-                    if let AssocItem::Fn(f) = ai {
+                    if let AssocKind::Fn(f) = &ai.kind {
                         if let Some(b) = &f.body {
                             self.var_ty.clear();
                             self.bind_params(&f.params);
@@ -432,6 +465,7 @@ impl CtorCollect<'_> {
                             fns: HashMap::new(),
                             structs: HashMap::new(),
                             impls: HashMap::new(),
+                            consts: HashMap::new(),
                         };
                         let t = l.ty.as_ref().and_then(type_head).or_else(|| {
                             l.init
@@ -616,7 +650,7 @@ fn build_tables(
             ItemKind::Fn(f) => add(f),
             ItemKind::Impl(im) => {
                 for ai in &im.items {
-                    if let AssocItem::Fn(f) = ai {
+                    if let AssocKind::Fn(f) = &ai.kind {
                         add(f);
                     }
                 }
@@ -645,7 +679,7 @@ impl Resolver<'_> {
             ItemKind::Fn(f) => self.resolve_fn(f),
             ItemKind::Impl(im) => {
                 for ai in &mut im.items {
-                    if let AssocItem::Fn(f) = ai {
+                    if let AssocKind::Fn(f) = &mut ai.kind {
                         self.resolve_fn(f);
                     }
                 }
@@ -1043,7 +1077,7 @@ fn walk_item_types_mut(it: &mut Item, f: &mut impl FnMut(&mut Type)) {
         ItemKind::Fn(fd) => walk_fn_types_mut(fd, f),
         ItemKind::Impl(im) => {
             for ai in &mut im.items {
-                if let AssocItem::Fn(fd) = ai {
+                if let AssocKind::Fn(fd) = &mut ai.kind {
                     walk_fn_types_mut(fd, f);
                 }
             }
@@ -1236,7 +1270,7 @@ fn collect_enum_insts_item(
         }
         ItemKind::Impl(im) => {
             for it in &im.items {
-                if let AssocItem::Fn(f) = it {
+                if let AssocKind::Fn(f) = &it.kind {
                     fn_types(f, &mut on_type);
                 }
             }
@@ -1299,7 +1333,7 @@ fn remap_item_enums(it: &mut Item, remap: &HashMap<String, (String, Vec<String>)
         ItemKind::Const(c) => remap_expr_enums(&mut c.value, remap),
         ItemKind::Impl(im) => {
             for it in &mut im.items {
-                if let AssocItem::Fn(f) = it {
+                if let AssocKind::Fn(f) = &mut it.kind {
                     remap_fn_enums(f, remap);
                 }
             }
@@ -1528,15 +1562,24 @@ fn guess_type(e: &Expr, gen: &Gen, vars: &HashMap<String, String>) -> Option<Str
         ExprKind::Float(..) => Some("f64".to_string()),
         ExprKind::Str(_) => Some("str".to_string()),
         ExprKind::Cast(_, ty) => type_head(ty),
+        // ARITHMETIC HAS ITS OPERANDS' TYPE, and this matters more here than it
+        // looks: Aurora has no unary minus, so every negative literal in the
+        // tree is written `0 - 1`. Without this arm `held(0 - 1)` inferred
+        // nothing and the call kept its generic name, while `held(7)` resolved -
+        // a generic that worked for positive numbers and not negative ones.
+        ExprKind::Binary(_, a, b) => guess_type(a, gen, vars).or_else(|| guess_type(b, gen, vars)),
         // A variable whose type we've tracked (parameter / `let`).
-        ExprKind::Path(p) if p.segments.len() == 1 => vars.get(&p.segments[0].ident.name).cloned(),
+        ExprKind::Path(p) if p.segments.len() == 1 => vars
+            .get(&p.segments[0].ident.name)
+            .or_else(|| gen.consts.get(&p.segments[0].ident.name))
+            .cloned(),
         ExprKind::Struct { path, fields, .. } => {
             let name = path.segments.last()?.ident.name.clone();
             // A *generic* struct construction's type is its specialized name,
             // recursively (so `Box<Box<i64>>` → `Box$Box$i64` and the inner
             // `Box$i64` instantiation is what the outer field is typed as).
             if let Some(sd) = gen.structs.get(&name) {
-                let targs = infer_struct_args(sd, fields, gen)?;
+                let targs = infer_struct_args(sd, fields, gen, vars)?;
                 Some(mangle(&name, &targs))
             } else {
                 Some(name)
@@ -1630,7 +1673,7 @@ fn specialize_struct(
                 span,
             };
             for it in &mut spec.items {
-                if let AssocItem::Fn(f) = it {
+                if let AssocKind::Fn(f) = &mut it.kind {
                     subst_fn(f, &isubst);
                 }
             }
@@ -1881,15 +1924,31 @@ fn rewrite_item(item: &mut Item, gen: &Gen, w: &mut Wanted) {
                 rewrite_type(t, gen, w);
             }
             if let Some(b) = &mut f.body {
-                rewrite_block(b, gen, w);
+                let vars = param_types(&f.params);
+                rewrite_block(b, gen, w, &vars);
             }
         }
-        ItemKind::Const(c) => rewrite_expr(&mut c.value, gen, w),
+        ItemKind::Const(c) => rewrite_expr(&mut c.value, gen, w, &HashMap::new()),
+        // A FIELD'S TYPE, which is how a generic reaches a component at all.
+        //
+        // Without this a `component Body { face: Held<f64> }` kept the generic
+        // spelling, so `b.face.set(v)` looked for `Held::set` - a method on a
+        // type that is never compiled, because what IS compiled is `Held$f64`.
+        // The struct and its impls were being specialized correctly the whole
+        // time; nothing had rewritten the field that names them.
+        ItemKind::Struct(sd) | ItemKind::Component(sd) => {
+            if let StructBody::Named(fields) = &mut sd.body {
+                for f in fields {
+                    rewrite_type(&mut f.ty, gen, w);
+                }
+            }
+        }
         ItemKind::Impl(im) => {
             for it in &mut im.items {
-                if let AssocItem::Fn(f) = it {
+                if let AssocKind::Fn(f) = &mut it.kind {
                     if let Some(b) = &mut f.body {
-                        rewrite_block(b, gen, w);
+                        let vars = param_types(&f.params);
+                        rewrite_block(b, gen, w, &vars);
                     }
                 }
             }
@@ -1918,7 +1977,29 @@ fn rewrite_type(t: &mut Type, gen: &Gen, w: &mut Wanted) {
     }
 }
 
-fn rewrite_block(b: &mut Block, gen: &Gen, w: &mut Wanted) {
+/// A specialized function's parameters, by name, with their now-CONCRETE types.
+///
+/// `held<T>(v: T) -> Held<T> { Held { v: v } }` specialized to `f64` has a `v`
+/// of type `f64`, and that is the only place the struct literal's `T` can be
+/// read from - the literal's field value is a bare identifier. Without it
+/// `infer_struct_args` inferred nothing, the literal kept its generic name, and
+/// codegen failed with "unknown struct `Held` in JIT" on a program that checks
+/// clean.
+fn param_types(params: &[crate::Param]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for p in params {
+        if let crate::Param::Normal { name, ty, .. } = p {
+            if let TypeKind::Path(path) = &ty.kind {
+                if path.segments.len() == 1 && path.segments[0].args.is_empty() {
+                    out.insert(name.name.clone(), path.segments[0].ident.name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn rewrite_block(b: &mut Block, gen: &Gen, w: &mut Wanted, vars: &HashMap<String, String>) {
     for stmt in &mut b.stmts {
         match stmt {
             Stmt::Let(l) => {
@@ -1926,18 +2007,18 @@ fn rewrite_block(b: &mut Block, gen: &Gen, w: &mut Wanted) {
                     rewrite_type(t, gen, w);
                 }
                 if let Some(e) = &mut l.init {
-                    rewrite_expr(e, gen, w);
+                    rewrite_expr(e, gen, w, vars);
                 }
             }
-            Stmt::Defer(e) | Stmt::Expr(e) => rewrite_expr(e, gen, w),
+            Stmt::Defer(e) | Stmt::Expr(e) => rewrite_expr(e, gen, w, vars),
         }
     }
     if let Some(t) = &mut b.tail {
-        rewrite_expr(t, gen, w);
+        rewrite_expr(t, gen, w, vars);
     }
 }
 
-fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted) {
+fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted, vars: &HashMap<String, String>) {
     // Rewrite a generic function call.
     if let ExprKind::Call { callee, args, .. } = &mut e.kind {
         if let Some((name, targs)) = resolve_fn_call(callee, args, gen) {
@@ -1952,7 +2033,7 @@ fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted) {
         if path.segments.len() == 1 {
             let name = path.segments[0].ident.name.clone();
             if let Some(sd) = gen.structs.get(&name) {
-                if let Some(targs) = infer_struct_args(sd, fields, gen) {
+                if let Some(targs) = infer_struct_args(sd, fields, gen, vars) {
                     path.segments[0].ident.name = mangle(&name, &targs);
                     w.structs.insert((name, targs));
                 }
@@ -1966,97 +2047,99 @@ fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted) {
         | ExprKind::Despawn(x)
         | ExprKind::Region { value: x, .. }
         | ExprKind::Try(x)
-        | ExprKind::Cast(x, _) => rewrite_expr(x, gen, w),
+        | ExprKind::Cast(x, _) => rewrite_expr(x, gen, w, vars),
         ExprKind::Binary(_, a, c)
         | ExprKind::Assign(_, a, c)
         | ExprKind::Index { base: a, index: c } => {
-            rewrite_expr(a, gen, w);
-            rewrite_expr(c, gen, w);
+            rewrite_expr(a, gen, w, vars);
+            rewrite_expr(c, gen, w, vars);
         }
         ExprKind::Pipe { value, func } => {
-            rewrite_expr(value, gen, w);
-            rewrite_expr(func, gen, w);
+            rewrite_expr(value, gen, w, vars);
+            rewrite_expr(func, gen, w, vars);
         }
         ExprKind::Call { callee, args, .. } => {
-            rewrite_expr(callee, gen, w);
+            rewrite_expr(callee, gen, w, vars);
             for a in args {
-                rewrite_expr(&mut a.value, gen, w);
+                rewrite_expr(&mut a.value, gen, w, vars);
             }
         }
-        ExprKind::Field { base, .. } => rewrite_expr(base, gen, w),
+        ExprKind::Field { base, .. } => rewrite_expr(base, gen, w, vars),
         ExprKind::Struct { fields, base, .. } => {
             for fd in fields {
                 if let Some(v) = &mut fd.value {
-                    rewrite_expr(v, gen, w);
+                    rewrite_expr(v, gen, w, vars);
                 }
             }
             if let Some(b) = base {
-                rewrite_expr(b, gen, w);
+                rewrite_expr(b, gen, w, vars);
             }
         }
         ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
             for x in xs {
-                rewrite_expr(x, gen, w);
+                rewrite_expr(x, gen, w, vars);
             }
         }
         ExprKind::ArrayRepeat { value, count } => {
-            rewrite_expr(value, gen, w);
-            rewrite_expr(count, gen, w);
+            rewrite_expr(value, gen, w, vars);
+            rewrite_expr(count, gen, w, vars);
         }
         ExprKind::If(ifx) => {
-            rewrite_expr(&mut ifx.cond, gen, w);
-            rewrite_block(&mut ifx.then_branch, gen, w);
+            rewrite_expr(&mut ifx.cond, gen, w, vars);
+            rewrite_block(&mut ifx.then_branch, gen, w, vars);
             if let Some(el) = &mut ifx.else_branch {
-                rewrite_expr(el, gen, w);
+                rewrite_expr(el, gen, w, vars);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            rewrite_expr(scrutinee, gen, w);
+            rewrite_expr(scrutinee, gen, w, vars);
             for arm in arms {
                 if let Some(g) = &mut arm.guard {
-                    rewrite_expr(g, gen, w);
+                    rewrite_expr(g, gen, w, vars);
                 }
-                rewrite_expr(&mut arm.body, gen, w);
+                rewrite_expr(&mut arm.body, gen, w, vars);
             }
         }
         ExprKind::For { iter, body, .. } => {
-            rewrite_expr(iter, gen, w);
-            rewrite_block(body, gen, w);
+            rewrite_expr(iter, gen, w, vars);
+            rewrite_block(body, gen, w, vars);
         }
         ExprKind::While { cond, body } => {
-            rewrite_expr(cond, gen, w);
-            rewrite_block(body, gen, w);
+            rewrite_expr(cond, gen, w, vars);
+            rewrite_block(body, gen, w, vars);
         }
-        ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => rewrite_block(b, gen, w),
+        ExprKind::Loop(b) | ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+            rewrite_block(b, gen, w, vars)
+        }
         // AN ARENA BLOCK IS A BLOCK. Without this arm monomorphisation
         // stopped dead at `arena t {`: `fn half(n) -> Opt<f64> { .. }` ran
         // and printed 3.5, and the identical body wrapped in `arena t { }`
         // failed with "cannot find function `Opt::Some`".
-        ExprKind::Arena { body, .. } => rewrite_block(body, gen, w),
-        ExprKind::Closure { body, .. } => rewrite_expr(body, gen, w),
+        ExprKind::Arena { body, .. } => rewrite_block(body, gen, w, vars),
+        ExprKind::Closure { body, .. } => rewrite_expr(body, gen, w, vars),
         ExprKind::Return(o) | ExprKind::Break(o) => {
             if let Some(x) = o {
-                rewrite_expr(x, gen, w);
+                rewrite_expr(x, gen, w, vars);
             }
         }
         // A range's ends are ordinary expressions.
         ExprKind::Range { start, end, .. } => {
             if let Some(x) = start {
-                rewrite_expr(x, gen, w);
+                rewrite_expr(x, gen, w, vars);
             }
             if let Some(x) = end {
-                rewrite_expr(x, gen, w);
+                rewrite_expr(x, gen, w, vars);
             }
         }
         // A `where` FILTER IS AN EXPRESSION and it reaches the same names the rest of the body does.
         ExprKind::Query(q) => {
             if let Some(x) = &mut q.filter {
-                rewrite_expr(x, gen, w);
+                rewrite_expr(x, gen, w, vars);
             }
         }
         ExprKind::Spawn(args) => {
             for a in args {
-                rewrite_expr(&mut a.value, gen, w);
+                rewrite_expr(&mut a.value, gen, w, vars);
             }
         }
         ExprKind::Path(_)
@@ -2112,6 +2195,7 @@ fn infer_struct_args(
     sd: &StructDecl,
     fields: &[crate::FieldInit],
     gen: &Gen,
+    vars: &HashMap<String, String>,
 ) -> Option<Vec<String>> {
     let StructBody::Named(decl_fields) = &sd.body else {
         return None;
@@ -2121,7 +2205,7 @@ fn infer_struct_args(
     for df in decl_fields {
         if let Some(fi) = fields.iter().find(|f| f.name.name == df.name.name) {
             if let Some(val) = &fi.value {
-                bind_generics(&df.ty, val, &gnames, &mut map, gen, &HashMap::new());
+                bind_generics(&df.ty, val, &gnames, &mut map, gen, vars);
             }
         }
     }

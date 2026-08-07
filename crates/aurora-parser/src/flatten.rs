@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 
 use aurora_ast::{
-    AssocItem, Block, Expr, ExprKind, Item, ItemKind, MatchArm, Param, Pat, PatKind, Stmt, Type,
+    AssocKind, Block, Expr, ExprKind, Item, ItemKind, MatchArm, Param, Pat, PatKind, Stmt, Type,
     TypeKind,
 };
 use aurora_span::Span;
@@ -289,6 +289,11 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
                     // exactly as an `after`/`before` path is. The stage is not:
                     // it names a schedule the runtime owns.
                     aurora_ast::SysSched::RunIf(p) => rewrite_path(p, cx),
+                    // A COMPONENT of this module, and it has to be prefixed for
+                    // the same reason a write to it is: `owns(Body)` and
+                    // `query<&mut Body>` must produce the same mangled name, or
+                    // two modules' `Body` fuse into one owner.
+                    aurora_ast::SysSched::Owns(p) => rewrite_path(p, cx),
                     aurora_ast::SysSched::Stage(_) => {}
                 }
             }
@@ -300,7 +305,7 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
                 rewrite_path(t, cx);
             }
             for it in &mut im.items {
-                if let AssocItem::Fn(f) = it {
+                if let AssocKind::Fn(f) = &mut it.kind {
                     rewrite_fn_signature(f, cx);
                     let mut names = param_names(&f.params);
                     names.push("self".into());
@@ -318,7 +323,7 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
                 rewrite_path(p, cx);
             }
             for it in &mut t.items {
-                if let AssocItem::Fn(f) = it {
+                if let AssocKind::Fn(f) = &mut it.kind {
                     rewrite_fn_signature(f, cx);
                     let mut names = param_names(&f.params);
                     names.push("self".into());

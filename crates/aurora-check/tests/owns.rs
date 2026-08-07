@@ -1,0 +1,207 @@
+//! ONE WRITER PER COMPONENT (`owns`, E0209/E0210).
+//!
+//! Every RED case is paired with a CONTROL that differs in one property. The
+//! point of the declaration is that it replaces a judgement nothing could make,
+//! so the tests that matter most are the ones the judgement got wrong.
+
+use aurora_check::check;
+use aurora_parser::parse_str;
+
+fn errors(src: &str) -> Vec<String> {
+    let (module, pdiags) = parse_str(src);
+    assert!(
+        !pdiags.iter().any(|d| d.is_error()),
+        "source failed to parse: {:?}",
+        pdiags.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
+    check(&module)
+        .into_iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.message)
+        .collect()
+}
+
+#[test]
+fn the_frame_may_not_write_what_the_simulation_owns() {
+    let e = errors(
+        "component Body { x: i64 }
+         fn shove(d: i64) { for b in query<&mut Body> { b.x = d } }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         fn main() { shove(2) }",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`shove` writes `Body`"), "{}", e[0]);
+    assert!(e[0].contains("`physics` owns"), "{}", e[0]);
+}
+
+#[test]
+fn the_owners_own_helpers_may_write_it() {
+    // CONTROL. Ownership is about the WRITE, and a system that writes through
+    // three functions still wrote it - reachability from the owner is what
+    // tells its helpers apart from a stranger.
+    let e = errors(
+        "component Body { x: i64 }
+         fn place(d: i64) { for b in query<&mut Body> { b.x = d } }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) { place(1) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn a_read_modify_write_across_functions_is_refused_without_any_judgement() {
+    // THE CASE THE HEURISTIC STRUCTURALLY COULD NOT SEE. `owe` never names the
+    // field and performs no write; `set_x` writes but is a plain setter; `get_x`
+    // only reads. Idempotence analysis had nothing to bite on. Ownership does
+    // not care: `set_x` is not the owner, so the write is refused, and no
+    // judgement about what the value MEANS is required.
+    let e = errors(
+        "component B { x: i64 }
+         fn get_x() -> i64 { let mut v = 0; for b in query<&B> { v = b.x } v }
+         fn set_x(v: i64) { for b in query<&mut B> { b.x = v } }
+         fn owe(d: i64) { set_x(get_x() + d) }
+         system rules(dt: Time) stage(FixedUpdate) owns(B) { for b in query<&mut B> { b.x = 0 } }
+         fn main() { owe(2) }",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`set_x` writes `B`"), "{}", e[0]);
+}
+
+#[test]
+fn one_defect_is_reported_once_not_once_per_caller() {
+    // The heuristic reported a read-modify-write against every ancestor on the
+    // path, because "reads and writes the same component" is true of all of
+    // them. Only the function that DIRECTLY writes is named here.
+    let e = errors(
+        "component B { x: i64 }
+         fn deep(d: i64) { for b in query<&mut B> { b.x = d } }
+         fn middle(d: i64) { deep(d) }
+         fn outer(d: i64) { middle(d) }
+         system rules(dt: Time) stage(FixedUpdate) owns(B) { for b in query<&mut B> { b.x = 0 } }
+         fn main() { outer(2) }",
+    );
+    assert_eq!(e.len(), 1, "expected exactly one, got {e:?}");
+    assert!(e[0].contains("`deep`"), "{}", e[0]);
+}
+
+#[test]
+fn another_system_may_not_write_it_either() {
+    // Not a frame rule - an OWNERSHIP rule. Â§6.2 would let these two coexist
+    // with an ordering declared; `owns` says there is one writer.
+    let e = errors(
+        "component B { x: i64 }
+         system a(dt: Time) stage(FixedUpdate) owns(B) { for b in query<&mut B> { b.x = 0 } }
+         system b(dt: Time) stage(FixedUpdate) after(a) { for b in query<&mut B> { b.x = 1 } }",
+    );
+    assert!(e.iter().any(|m| m.contains("`b` writes `B`")), "{e:?}");
+}
+
+#[test]
+fn two_owners_are_refused() {
+    let e = errors(
+        "component B { x: i64 }
+         system a(dt: Time) stage(FixedUpdate) owns(B) { for b in query<&mut B> { b.x = 0 } }
+         system c(dt: Time) stage(FixedUpdate) owns(B) after(a) { for b in query<&mut B> { b.x = 1 } }",
+    );
+    assert!(e.iter().any(|m| m.contains("owned by both")), "{e:?}");
+}
+
+#[test]
+fn a_reader_is_never_refused() {
+    // CONTROL: ownership constrains WRITES. Everybody may read.
+    let e = errors(
+        "component B { x: i64 }
+         fn peek() -> i64 { let mut v = 0; for b in query<&B> { v = b.x } v }
+         system rules(dt: Time) stage(FixedUpdate) owns(B) { for b in query<&mut B> { b.x = 0 } }
+         fn main() { let v = peek() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn declaring_nothing_changes_nothing() {
+    // CONTROL: the rule is opt-in per component. A program with no `owns` is
+    // governed by Â§6.2 exactly as before.
+    let e = errors(
+        "component B { x: i64 }
+         fn shove(d: i64) { for b in query<&mut B> { b.x = d } }
+         system rules(dt: Time) stage(FixedUpdate) { for b in query<&mut B> { b.x = 0 } }
+         fn main() { shove(2) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn spawning_a_component_is_not_writing_it() {
+    // CREATING a row is not mutating one. Requiring the owner to also be the
+    // spawner would force every spawn through the system that runs the thing -
+    // and "which components is this entity born with" is `A requires B`'s
+    // question, not ownership's. Measured on a real game: this is the difference
+    // between a 5-item worklist and a 4-item one, and the dropped entry was
+    // `spawn_player`, which is correct as written.
+    let e = errors(
+        "component B { x: i64 }
+         fn make() { spawn(B { x: 0 }) }
+         system rules(dt: Time) stage(FixedUpdate) owns(B) { for b in query<&mut B> { b.x = 1 } }
+         fn main() { make() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn spawning_does_not_excuse_a_later_write() {
+    // THE CONTROL for the exemption: a function may create the row AND still be
+    // refused for mutating one, otherwise "spawn it, then write it" would be the
+    // way around ownership.
+    let e = errors(
+        "component B { x: i64 }
+         fn make() {
+             spawn(B { x: 0 })
+             for b in query<&mut B> { b.x = 9 }
+         }
+         system rules(dt: Time) stage(FixedUpdate) owns(B) { for b in query<&mut B> { b.x = 1 } }
+         fn main() { make() }",
+    );
+    assert!(e.iter().any(|m| m.contains("`make` writes `B`")), "{e:?}");
+}
+
+#[test]
+fn posting_to_a_held_or_impulse_is_not_writing_the_component() {
+    // `Held` and `Impulse` exist to carry a value from the FRAME to the TICK -
+    // the prelude's own words: a Held is "true until restated ... never
+    // consumed", an Impulse "must reach EXACTLY ONE tick". Writing one from the
+    // frame is the supported way to hand the owner an input, not a second writer
+    // competing with it.
+    //
+    // Measured: without this, `owns(Body)` refused `steer_body` (`want_x.set`)
+    // and `shove` (`shove_x.add`) in a real game - two false errors out of four,
+    // and "fixing" them would have meant deleting the mechanism the prelude
+    // provides for exactly this.
+    let e = errors(
+        "component Body { x: f64, want: Held<f64>, push: Impulse }
+         fn steer(v: f64) { for b in query<&mut Body> { b.want.set(v) } }
+         fn shove(d: f64) { for b in query<&mut Body> { b.push.add(d) } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = b.want.get() }
+         }
+         fn main() { steer(1.0); shove(2.0) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn a_plain_field_beside_a_mailbox_is_still_owned() {
+    // THE CONTROL, and the one that keeps the exemption honest: a component with
+    // a mailbox field does not become writable everywhere. `face` is plain state
+    // and stays the owner's.
+    let e = errors(
+        "component Body { face: f64, want: Held<f64> }
+         fn aim(f: f64) { for b in query<&mut Body> { b.face = f } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.face = 0.0 }
+         }
+         fn main() { aim(1.0) }",
+    );
+    assert!(e.iter().any(|m| m.contains("`aim` writes `Body`")), "{e:?}");
+}

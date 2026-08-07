@@ -23,9 +23,10 @@ pub mod visit;
 pub use visit::{forwarded_values, Visitor};
 mod schedule;
 pub use schedule::{
-    access_of_body, parallel_layers, parallel_layers_in, reachable, reachable_access,
-    reachable_calls, reachable_queries, run_condition, stage_of, Access, Conflict, Reach,
-    WorldAccess, DEFAULT_STAGE, FIXED_STAGE,
+    access_of_body, calls_of, direct_access, methods_by_name, owned_components, parallel_layers,
+    parallel_layers_in, reachable, reachable_access, reachable_calls, reachable_queries,
+    run_condition, stage_of, Access, Collected, Conflict, Reach, WorldAccess, DEFAULT_STAGE,
+    FIXED_STAGE,
 };
 
 // ---------------------------------------------------------------------------
@@ -124,6 +125,7 @@ pub fn is_shader_stage(attrs: &[Attr]) -> bool {
 /// | `vertex`, `fragment`, `compute` | [`SHADER_STAGE_ATTRS`] - `aurora-shader` lowers the item to WGSL |
 /// | `noreplicate` | `aurora-net`: a field the replicator must not send |
 /// | `quantize` | `aurora-net`: the step a replicated field is quantized to |
+/// | `tick`, `frame`, `anyclock` | [`CLOCK_ATTRS`] - `aurora-check`'s clock colouring |
 ///
 /// Adding an attribute means adding a consumer AND a row here; the point is that
 /// a name with no consumer cannot look supported.
@@ -134,7 +136,36 @@ pub const KNOWN_ATTRS: &[&str] = &[
     "compute",
     "noreplicate",
     "quantize",
+    "tick",
+    "frame",
+    "anyclock",
 ];
+
+/// Which clock a function DECLARES it runs on.
+///
+/// A system says so already (`stage(FixedUpdate)` is the tick, anything else is
+/// the frame) and a plain `fn` inherits nothing, so these are how a function
+/// says it for itself:
+///
+/// | attribute | meaning | what it costs to be wrong |
+/// |---|---|---|
+/// | `@tick` | reachable ONLY from fixed systems | calling it from a frame is an error, even if it is pure |
+/// | `@frame` | reachable ONLY from frame code | calling it from a fixed system is an error |
+/// | `@anyclock` | reached from both ON PURPOSE, and idempotent | nothing - it silences the dual-clock error for this one function |
+///
+/// `@tick`/`@frame` are DECLARATIONS and are checked against the call graph, so
+/// they catch what inference cannot: a pure helper that must not be called from
+/// a frame has nothing about its body to give it away, and only the author knows.
+/// `@anyclock` is the opt-out, and its population is visible debt - one grep
+/// says how much of a program has been argued out of the rule rather than fixed.
+pub const CLOCK_ATTRS: &[&str] = &["tick", "frame", "anyclock"];
+
+/// The clock attribute on an item, if it carries one.
+pub fn clock_attr(attrs: &[Attr]) -> Option<&'static str> {
+    attrs
+        .iter()
+        .find_map(|a| CLOCK_ATTRS.iter().copied().find(|s| *s == a.name.name))
+}
 
 /// Does the compiler act on `@name`?
 pub fn is_known_attr(name: &str) -> bool {
@@ -330,6 +361,20 @@ pub enum SysSched {
     /// of every body - a branch on global state inside a system rather than a
     /// property of the schedule.
     RunIf(Path),
+    /// `owns(C)` - this system is the ONLY writer of component `C`.
+    ///
+    /// "Who writes this component" stops being a question you answer by reading
+    /// the tree. Ordering and race-freedom (Â§6.2) already say two writers must
+    /// not race; this says something stronger and simpler - there is one writer,
+    /// named, and everybody else reads.
+    ///
+    /// The rule it makes structural: a component the SIMULATION owns cannot be
+    /// written from a frame. Before this, that was inferred - "does a fixed
+    /// system write it, and does this frame-only function accumulate into it" -
+    /// through an idempotence heuristic that could not see a read-modify-write
+    /// split across a getter and a setter. A declaration has no such blind spot:
+    /// the write is either the owner's or it is refused.
+    Owns(Path),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -350,9 +395,36 @@ pub struct ImplDecl {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum AssocItem {
+pub enum AssocKind {
     Fn(FnDecl),
     Const(ConstDecl),
+}
+
+/// An item inside an `impl`, carrying everything a top-level [`Item`] does.
+///
+/// It did not: the parser read attributes and visibility off an associated item
+/// and dropped both on the floor (`let _attrs = self.parse_attrs()`), so `@extern
+/// fn`, `@vertex fn` and `@noreplicate` inside an `impl` were accepted and had no
+/// effect - and the unknown-attribute check could not report the typo either,
+/// because nothing ever reached it. That is exactly the silence [`KNOWN_ATTRS`]
+/// exists to end, so this mirrors `Item` field for field rather than inventing a
+/// smaller shape that would have to grow the same fields later.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssocItem {
+    pub attrs: Vec<Attr>,
+    pub vis: Vis,
+    pub kind: AssocKind,
+    pub span: Span,
+}
+
+impl AssocItem {
+    /// The `fn` this item is, if it is one.
+    pub fn as_fn(&self) -> Option<&FnDecl> {
+        match &self.kind {
+            AssocKind::Fn(f) => Some(f),
+            AssocKind::Const(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

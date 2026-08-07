@@ -1,0 +1,254 @@
+//! ONE WRITER PER COMPONENT, declared rather than inferred.
+//!
+//! `system move() stage(FixedUpdate) owns(Motion)` says the quiet part out loud:
+//! this system is the only thing that writes `Motion`, and everything else
+//! reads. Â§6.2 already proves two writers do not RACE; this says there are not
+//! two writers.
+//!
+//! # Why a declaration rather than more inference
+//!
+//! The question underneath is "may a frame write simulation state", and it was
+//! being answered by inference: does a fixed system write this component, and
+//! does this frame-only function ACCUMULATE into it? That needs an idempotence
+//! judgement, and idempotence is not decidable from the syntax. Measured on a
+//! real game, the inference:
+//!
+//! - flagged 32 frame-only writers, of which 24 were the frame writing its own
+//!   mailbox and perfectly correct;
+//! - could not see a read-modify-write split across a getter and a setter
+//!   (`owe(d) { set_x(get_x() + d) }`), because the field name appears in
+//!   neither half and `owe` performs no write of its own;
+//! - reported one defect once per level of the call chain, because "reads and
+//!   writes the same component" is true of every ancestor too.
+//!
+//! A declaration has none of those failure modes. The write is the owner's or it
+//! is refused, and nothing has to guess what the value means.
+//!
+//! # What is refused
+//!
+//! 1. **Two systems owning one component** - an owner is unique or it is not an
+//!    owner.
+//! 2. **Anything else writing it.** Any function or system that writes an owned
+//!    component and is not the owner, nor reachable from the owner, is refused -
+//!    which is exactly "the frame may not write what the simulation owns" when
+//!    the owner is a `stage(FixedUpdate)` system, and needs no clock analysis to
+//!    say so.
+//!
+//! The owner's own helpers are fine: ownership is about the WRITE, and a system
+//! that writes through three functions still wrote it. Reachability from the
+//! owner is what distinguishes them.
+//!
+//! **Place in the graph.** Sits on `ast`; runs beside the other AST checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use aurora_ast::{ItemKind, Module};
+use aurora_diag::Diagnostic;
+use aurora_span::Span;
+
+/// Two systems declared `owns` for one component.
+pub const E_TWO_OWNERS: &str = "E0209";
+/// Something that is not the owner writes an owned component.
+pub const E_FOREIGN_WRITE: &str = "E0210";
+
+/// Every component field whose type is a MAILBOX - `Held` or `Impulse`.
+///
+/// These two exist precisely to carry a value from the frame to the tick, and
+/// the prelude says so: a `Held` is "true until restated ... never consumed",
+/// an `Impulse` "must reach EXACTLY ONE tick ... and empty itself the moment one
+/// does". Writing one FROM THE FRAME is not a second writer competing with the
+/// owner - it is the supported way to hand the owner an input.
+///
+/// So ownership constrains a component's PLAIN state. Measured on a real game:
+/// without this, `owns(Body)` refused `steer_body` (`want_x.set`) and `shove`
+/// (`shove_x.add`), which are a Held and an Impulse used exactly as designed -
+/// two false errors out of four, and "fixing" them would have meant deleting the
+/// mechanism the prelude provides for this.
+fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in &module.items {
+        let ItemKind::Component(sd) = &item.kind else {
+            continue;
+        };
+        let aurora_ast::StructBody::Named(fields) = &sd.body else {
+            continue;
+        };
+        let mut boxes = BTreeSet::new();
+        for f in fields {
+            if let aurora_ast::TypeKind::Path(p) = &f.ty.kind {
+                if let Some(last) = p.segments.last() {
+                    if last.ident.name == "Held" || last.ident.name == "Impulse" {
+                        boxes.insert(f.name.name.clone());
+                    }
+                }
+            }
+        }
+        if !boxes.is_empty() {
+            out.insert(sd.name.name.clone(), boxes);
+        }
+    }
+    out
+}
+
+/// Does this body assign a PLAIN field - one that is not a mailbox?
+///
+/// `b.want_x.set(v)` is a method call on a mailbox and posts to it; `b.face = f`
+/// assigns the component's own state. Only the second is a write in the sense
+/// `owns` governs.
+fn assigns_plain_field(body: &aurora_ast::Block, boxes: &BTreeSet<String>) -> bool {
+    use aurora_ast::visit::{walk_expr, Visitor};
+    struct Find<'a> {
+        boxes: &'a BTreeSet<String>,
+        hit: bool,
+    }
+    impl<'ast> Visitor<'ast> for Find<'_> {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            if let aurora_ast::ExprKind::Assign(_, lhs, _) = &e.kind {
+                if let aurora_ast::ExprKind::Field { field, .. } = &lhs.kind {
+                    if let aurora_ast::FieldAccess::Named(id) = field {
+                        if !self.boxes.contains(&id.name) {
+                            self.hit = true;
+                        }
+                    }
+                }
+            }
+            walk_expr(self, e)
+        }
+    }
+    let mut f = Find { boxes, hit: false };
+    f.visit_block(body);
+    f.hit
+}
+
+/// The components this body writes THROUGH A QUERY, and through a builtin that
+/// touches storage it does not name. Not the ones it spawns.
+fn query_writes(body: &aurora_ast::Block) -> BTreeSet<String> {
+    let found = aurora_ast::calls_of(body);
+    let mut out = BTreeSet::new();
+    for q in &found.queries {
+        for t in &q.terms {
+            if let aurora_ast::QTerm::Write(p) | aurora_ast::QTerm::OptWrite(p) = t {
+                out.insert(
+                    p.segments
+                        .iter()
+                        .map(|s| s.ident.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                );
+            }
+        }
+    }
+    // `despawn`, `world_clear` and `scene_load` write every component without
+    // naming one. An owner cannot be inferred for those, so they are the whole
+    // world's business and not this rule's - but a builtin that writes a NAMED
+    // component would belong here, and the ABI table is where that is decided.
+    out
+}
+
+pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
+    // component -> (owning system, the span that declared it)
+    let mut owner: BTreeMap<String, (String, Span)> = BTreeMap::new();
+    for item in &module.items {
+        let ItemKind::System(s) = &item.kind else {
+            continue;
+        };
+        for (comp, span) in aurora_ast::owned_components(s) {
+            if let Some((first, _)) = owner.get(&comp) {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "`{comp}` is owned by both `{first}` and `{}`",
+                        s.name.name
+                    ))
+                    .with_code(E_TWO_OWNERS)
+                    .primary(span, "a second owner")
+                    .note(
+                        "an owner is unique or it is not an owner - if both must write it, \
+                         neither owns it and the ordering rules of Â§6.2 are what apply",
+                    ),
+                );
+                continue;
+            }
+            owner.insert(comp, (s.name.name.clone(), span));
+        }
+    }
+    if owner.is_empty() {
+        return;
+    }
+
+    // Everything each owner can reach, so its own helpers are not foreign.
+    let mut sanctioned: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in &module.items {
+        let ItemKind::System(s) = &item.kind else {
+            continue;
+        };
+        for (comp, _) in aurora_ast::owned_components(s) {
+            let mut ok: BTreeSet<String> = aurora_ast::reachable(module, &s.body)
+                .calls
+                .into_iter()
+                .collect();
+            ok.insert(s.name.name.clone());
+            sanctioned.insert(comp, ok);
+        }
+    }
+
+    let boxes_of = mailbox_fields(module);
+
+    // And every DIRECT write anywhere, so the diagnostic names the function that
+    // actually performs it rather than every caller above it.
+    let mut report = |name: &str, body: &aurora_ast::Block, span: Span, diags: &mut Vec<_>| {
+        // CREATING a row is not writing one. `spawn(Body { .. })` mints an entity
+        // nobody else is holding; ownership is about who MUTATES the row after
+        // that, and a spawner that also had to be the owner would force every
+        // spawn through the system that runs the thing. Which components an
+        // entity is born with is `A requires B`'s question, not this one.
+        //
+        // Taken from the QUERIES rather than by subtracting the structural set
+        // from the total, because subtracting exempts the whole component: a
+        // function that spawned `B` and then wrote `B` through a query came out
+        // clean, which is "spawn it, then write it" as a way around ownership.
+        // `spawning_does_not_excuse_a_later_write` is that control, and it failed
+        // against the subtracting version.
+        for comp in query_writes(body) {
+            let Some((who, _)) = owner.get(&comp) else {
+                continue;
+            };
+            // POSTING TO A MAILBOX IS NOT WRITING THE COMPONENT. If every field
+            // this body touches on `comp` is a `Held` or an `Impulse`, it handed
+            // the owner an input by the route the prelude provides.
+            if let Some(boxes) = boxes_of.get(&comp) {
+                if !assigns_plain_field(body, boxes) {
+                    continue;
+                }
+            }
+            if sanctioned.get(&comp).is_some_and(|ok| ok.contains(name)) {
+                continue;
+            }
+            diags.push(
+                Diagnostic::error(format!("`{name}` writes `{comp}`, which `{who}` owns"))
+                    .with_code(E_FOREIGN_WRITE)
+                    .primary(span, format!("`{comp}` has one writer, and it is `{who}`"))
+                    .note(format!(
+                        "either route this through `{who}`, or state the change as data \
+                         `{who}` reads - a mailbox component the frame writes and the \
+                         owner consumes"
+                    ))
+                    .note(
+                        "if two things genuinely write it, neither owns it: drop the \
+                         `owns` and let the Â§6.2 ordering rules apply instead",
+                    ),
+            );
+        }
+    };
+
+    for item in &module.items {
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                if let Some(body) = &f.body {
+                    report(&f.name.name, body, f.name.span, diags);
+                }
+            }
+            ItemKind::System(s) => report(&s.name.name, &s.body, s.name.span, diags),
+            _ => {}
+        }
+    }
+}

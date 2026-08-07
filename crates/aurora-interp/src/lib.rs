@@ -18,7 +18,7 @@ mod value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aurora_ast::{
-    AssocItem, BinOp, Block, Expr, ExprKind, FieldAccess, FnDecl, ItemKind, Module, Pat, PatKind,
+    AssocKind, BinOp, Block, Expr, ExprKind, FieldAccess, FnDecl, ItemKind, Module, Pat, PatKind,
     QTerm, QueryExpr, Stmt, SystemDecl, TypeKind, UnOp,
 };
 
@@ -241,7 +241,7 @@ impl<'a> Interp<'a> {
                         if let Some(seg) = p.segments.last() {
                             let ty = seg.ident.name.clone();
                             for it in &i.items {
-                                if let AssocItem::Fn(f) = it {
+                                if let AssocKind::Fn(f) = &it.kind {
                                     methods.insert((ty.clone(), f.name.name.clone()), f);
                                 }
                             }
