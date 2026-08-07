@@ -1589,6 +1589,7 @@ identical bytes.
 |---|---|
 | `stopwatch() -> Stopwatch` | a stopwatch that has never run; reads 0 |
 | `Stopwatch::start()` | begin at this tick, discarding any earlier reading |
+| `Stopwatch::start_at(tick)` | begin at a NAMED tick. `Timer` uses it to defer its origin when armed from a frame; a Stopwatch does not defer on its own, because it reports elapsed time and deferring would make ninety ticks read as eighty-nine |
 | `Stopwatch::stop()` | freeze at the current reading. A no-op when already stopped, so stopping twice cannot restart the reading |
 | `Stopwatch::resume()` | continue from the frozen reading; time spent stopped is not counted. A no-op when already running |
 | `Stopwatch::running() -> i64` | 1 while it is running |

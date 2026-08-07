@@ -464,8 +464,23 @@ fn stopwatch() -> Stopwatch { Stopwatch { at: 0, held: 0, on: 0 } }
 
 impl Stopwatch {
     // Begin at THIS tick, discarding whatever was measured before.
-    fn start(self) {
-        self.at = tick_count()
+    fn start(self) { self.start_at(tick_count()) }
+
+    // Begin at a NAMED tick, rather than at whatever `tick_count()` says now.
+    //
+    // It exists so `Timer` can defer its origin by one when it is armed from a
+    // frame without reaching in and writing `w.at` itself, which is what it used
+    // to do - a type mutating another's field, so a Stopwatch's reading could
+    // only go negative because something outside it had moved the origin.
+    //
+    // A STOPWATCH DOES NOT DEFER ON ITS OWN, and that is not an oversight. It
+    // answers "how much time has passed": a fight that starts between ticks and
+    // then runs for ninety of them has had ninety pass, and deferring would
+    // report eighty-nine. A `Timer` answers "run for N ticks" instead, and
+    // deferring is what buys it N whole ones. Same boundary, two contracts, and
+    // making them agree was tried - it under-reported the fight clock at once.
+    fn start_at(self, tick: i64) {
+        self.at = tick
         self.held = 0
         self.on = 1
     }
@@ -554,30 +569,25 @@ impl Timer {
     // normally chosen at the moment the thing happens.
     fn start_for(self, ticks: i64) {
         self.len = ticks
-        self.w.start()
         // ARMED FROM A FRAME? THEN IT TICKS FROM THE NEXT ONE, and the caller is
-        // not asked, because the caller cannot know.
+        // not asked because the caller cannot know - the same helper is reached
+        // from a frame and from a fixed system, so no call site has one answer.
         //
         // A frame runs BETWEEN ticks, so `tick_count()` read there is the last
-        // tick that COMPLETED - a length armed with that origin is already one
-        // tick old when the first fixed system sees it, and an N-tick budget
-        // buys N-1 ticks of consumption. Armed INSIDE a step it is not.
+        // tick that COMPLETED: a budget armed with that origin is already one
+        // tick old when the first fixed system sees it, and N buys N-1. Measured
+        // cost of getting it wrong: an input buffer lost a retry and a greatsword
+        // duel stopped landing the critical a break exists for.
         //
-        // This was two functions for a while, `start_for` and `start_next`, and
-        // that was the wrong shape: the obvious call was the WRONG one at some
-        // sites, and the same helper is reached from a frame and from a system,
-        // so no call site can see which clock armed it. Measured cost of getting
-        // it wrong: an input buffer bought one retry fewer than the counter it
-        // replaced, and a greatsword duel stopped landing the critical a break
-        // exists for.
-        //
-        // Flipping the default the other way does not work either - always
-        // deferring would make a timer armed ON a tick start a tick late AND run
-        // a tick long, and the tick-armed case is the common one. The engine is
-        // the only thing that knows, so it is asked.
+        // Through `start_at` rather than by writing `w.at`. A `Stopwatch` does
+        // NOT defer on its own - it reports elapsed time, and deferring would
+        // make ninety ticks read as eighty-nine - so this is a `Timer` decision
+        // stated in the Stopwatch's own vocabulary.
+        let mut begin = tick_count()
         if in_fixed_step() == 0 {
-            self.w.at = self.w.at + 1
+            begin = begin + 1
         }
+        self.w.start_at(begin)
         self.armed = 1
     }
 
@@ -652,7 +662,15 @@ impl Timer {
         if self.w.running() == 0 {
             return 0
         }
-        if self.w.ticks() < self.len { 1 } else { 0 }
+        // ACTIVE FROM THE MOMENT IT IS ARMED, including the remainder of a frame
+        // that armed it - `elapsed` clamps the deferred origin to 0, so this is
+        // already true there. A freeze that waited for the next tick would show
+        // one frame of motion after the hit.
+        //
+        // Measured, armed on a frame at tick 0 with length 3: active on that
+        // frame, then running on ticks 1, 2 and 3 - three WHOLE ticks of budget,
+        // active at once.
+        if self.elapsed() < self.len { 1 } else { 0 }
     }
 
     // 1 once it has expired, and only if it was ever started.
@@ -671,7 +689,7 @@ impl Timer {
         if self.armed == 0 {
             return 0
         }
-        if self.w.ticks() >= self.len { 1 } else { 0 }
+        if self.elapsed() >= self.len { 1 } else { 0 }
     }
 
     // Ticks remaining, never negative, and 0 when idle.
@@ -682,14 +700,8 @@ impl Timer {
         // Answered while PAUSED too - a frozen gap still has a remainder, and
         // reporting 0 for it would say "finished" about something that has not
         // started counting again.
-        let n = self.len - self.w.ticks()
-        if n < 0 {
-            return 0
-        }
-        // Never more than its own length. A timer armed from a FRAME reads a
-        // negative elapsed for the remainder of that frame, and "N + 1 left on an
-        // N-tick timer" is a number no caller should have to think about.
-        if n > self.len { self.len } else { n }
+        let n = self.len - self.elapsed()
+        if n < 0 { 0 } else { n }
     }
 
     // How far through, in `0..1`. A zero-length timer is finished immediately
@@ -698,14 +710,8 @@ impl Timer {
         if self.len <= 0 {
             return 1.0
         }
-        let f = (self.w.ticks() as f64) / (self.len as f64)
-        if f < 0.0 {
-            return 0.0
-        }
-        if f > 1.0 {
-            return 1.0
-        }
-        f
+        let f = (self.elapsed() as f64) / (self.len as f64)
+        if f > 1.0 { 1.0 } else { f }
     }
 
     // The remaining time in seconds, through the one conversion.
