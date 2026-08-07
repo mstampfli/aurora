@@ -195,7 +195,7 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
 
     // And every DIRECT write anywhere, so the diagnostic names the function that
     // actually performs it rather than every caller above it.
-    let mut report = |name: &str, body: &aurora_ast::Block, span: Span, diags: &mut Vec<_>| {
+    let report = |name: &str, body: &aurora_ast::Block, span: Span, diags: &mut Vec<_>| {
         // CREATING a row is not writing one. `spawn(Body { .. })` mints an entity
         // nobody else is holding; ownership is about who MUTATES the row after
         // that, and a spawner that also had to be the owner would force every

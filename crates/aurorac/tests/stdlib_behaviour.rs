@@ -19,7 +19,7 @@
 
 mod harness;
 
-use harness::{aurorac, aurorac_bounded, program, Ran};
+use harness::{aurorac_bounded, program, Ran};
 use std::time::Duration;
 
 /// Run a program that must SUCCEED, and return its stdout.

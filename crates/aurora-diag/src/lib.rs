@@ -323,7 +323,6 @@ mod tests {
                 .unwrap_or(f)
                 .to_string_lossy()
                 .to_string();
-            let krate = rel.split('/').next().unwrap_or("?").to_string();
             for (i, line) in src.lines().enumerate() {
                 // Test code may legitimately quote another crate's code.
                 if line.contains("#[cfg(test)]") {

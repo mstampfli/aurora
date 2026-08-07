@@ -340,24 +340,6 @@ fn reads_and_writes_same(module: &Module, body: &Block) -> Option<String> {
     a.writes.iter().find(|w| a.reads.contains(*w)).cloned()
 }
 
-/// Does this body reach a builtin that is meaningless outside a FRAME?
-///
-/// STRONGER THAN THE DUAL-CLOCK RULE, and it needs no second caller: `frame_dt()`
-/// is how long the current frame was and `tick_alpha()` is the interpolation
-/// factor for rendering between ticks. Either one inside a fixed step is a
-/// defect on its own - scaling a simulation by `frame_dt()` is exactly what made
-/// one game's player step frame-sized while the boss it was fighting used the
-/// tick's, so the two disagreed about distance at every frame rate but one.
-///
-/// There is deliberately no tick-only half. `tick_delta()` looks like one and is
-/// not: it returns the configured step, the same answer from anywhere. Checking
-/// the runtime rather than trusting the name is what kept that out of here.
-fn reaches_frame_only(module: &Module, body: &Block) -> Option<String> {
-    aurora_ast::reachable_calls(module, body)
-        .into_iter()
-        .find(|n| aurora_abi::clock_of(n) == aurora_abi::Clock::Frame)
-}
-
 /// Does this body reach a builtin whose EFFECT depends on how often it runs?
 ///
 /// The set the component-write filter cannot see, because none of it is a
