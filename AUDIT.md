@@ -41,7 +41,7 @@ build on a duplicate, a gap, or a row outside the table.
 | 18 | `f32_load` / `f32_store` per float | OPEN - the blob half is done, netgame.rs is not |
 | 19 | every query allocates | FIXED |
 | 20 | run conditions | FIXED |
-| 21 | no debug/release distinction | OPEN |
+| 21 | no debug/release distinction | FIXED - `--debug`/`--release` and `is_debug()`; verified by running both |
 | 22 | no wall-clock builtin | FIXED |
 | 23 | a removal moved a row out from under an open loop | FIXED |
 | 24 | `?&T` dereferences null | FIXED |
@@ -1321,9 +1321,28 @@ Ten tests: five behavioural (does not run / runs / re-evaluated between
 dispatches / unconditional systems unaffected / gated per fixed step) and five
 refusals.
 
-### 21. No debug/release distinction
-So "checked continuously in debug builds" has nothing to hang on, and
-co-requirement checks have to happen at spawn.
+### 21. No debug/release distinction - FIXED
+
+So "checked continuously in debug builds" had nothing to hang on, and
+co-requirement checks had to happen at spawn.
+
+FIXED, and this row was stale rather than the fix being new: `aurorac run` and
+`aurorac build` take `--debug|--release`, `--release` is the default and wraps
+arithmetic while `--debug` is unoptimized, verified, and aborts on overflow, and
+`is_debug()` is a `Bool` row folded at compile time so `if is_debug() { .. }`
+costs nothing in release.
+
+The repro that failed before and passes now:
+
+```text
+$ aurorac run --debug   dbg.aur   ->  is_debug=true
+$ aurorac run --release dbg.aur   ->  is_debug=false
+```
+
+Found while checking a spec that cited this row as its reason for checking
+co-requirements at spawn rather than continuously. That reason no longer holds -
+which is the cost of a status line going stale: it is read as a constraint by
+somebody planning around it.
 
 ### 22. No wall-clock builtin - FIXED
 An Aurora program could not time itself, so every benchmark in this audit had to
