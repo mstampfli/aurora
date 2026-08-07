@@ -3867,6 +3867,136 @@ pub extern "C" fn aurora_set_tick_rate(hz: f64) {
     }
 }
 
+/// THE WRITE TRACE: every component field write, by system, in schedule order.
+///
+/// Six `i64`s per record and not one string. Aurora interns one buffer per
+/// DISTINCT string and keeps it for the life of the process, and a trace line
+/// carries a tick number, so every line would be distinct - one formatted string
+/// per write, at hundreds of writes a tick and sixty ticks a second, is an
+/// unbounded leak that outgrows the thing it is measuring. Names are resolved
+/// ONCE at dump, from ids.
+///
+/// `before`/`after` are the raw slot bits, so an `f64` field round-trips exactly
+/// rather than through a decimal rendering that loses the last place.
+///
+/// BOUNDED, and it says so when it fills. A trace that silently stops recording
+/// is worse than one that is absent, because the gap looks like "no writes
+/// happened" - which is exactly the answer somebody is using it to check.
+#[derive(Clone, Copy)]
+pub struct TraceRec {
+    pub tick: i64,
+    pub system: i64,
+    pub component: i64,
+    pub entity: i64,
+    pub before: i64,
+    pub after: i64,
+}
+
+/// Records kept before the trace refuses more. 1<<20 is 48MB at 48 bytes a
+/// record, which is minutes of play at a few hundred writes a tick, and it is a
+/// CAP rather than a ring on purpose: the first N ticks of a run are what a
+/// conversion is checked against, and a ring silently discards exactly those.
+const TRACE_CAP: usize = 1 << 20;
+
+thread_local! {
+    static TRACE: std::cell::RefCell<Vec<TraceRec>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TRACE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRACE_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Append one write. Emitted by codegen at a component field store, never
+/// called from Aurora source - which is why its row is `internal`.
+///
+/// The tick is read here rather than passed: the runtime already owns it
+/// (`aurora_tick_count`), and a caller that supplies it is a second answer to a
+/// question this side has.
+#[no_mangle]
+pub extern "C" fn aurora_trace_write(
+    system: i64,
+    component: i64,
+    entity: i64,
+    before: i64,
+    after: i64,
+) {
+    if !TRACE_ON.with(|t| t.get()) {
+        return;
+    }
+    let tick = aurora_tick_count();
+    TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() >= TRACE_CAP {
+            TRACE_FULL.with(|f| f.set(true));
+            return;
+        }
+        t.push(TraceRec {
+            tick,
+            system,
+            component,
+            entity,
+            before,
+            after,
+        });
+    });
+}
+
+/// Start recording, and drop whatever a previous run left.
+#[no_mangle]
+pub extern "C" fn aurora_trace_begin() {
+    TRACE.with(|t| t.borrow_mut().clear());
+    TRACE_FULL.with(|f| f.set(false));
+    TRACE_ON.with(|t| t.set(true));
+}
+
+/// Stop recording. The records stay readable.
+#[no_mangle]
+pub extern "C" fn aurora_trace_end() {
+    TRACE_ON.with(|t| t.set(false));
+}
+
+/// How many records are held. The trace's own cost, in the same units the
+/// pacing sweep diffs everything else in.
+#[no_mangle]
+pub extern "C" fn aurora_trace_len() -> i64 {
+    TRACE.with(|t| t.borrow().len() as i64)
+}
+
+/// One field of one record: 0 tick, 1 system, 2 component, 3 entity, 4 before,
+/// 5 after. `-1` for an index or field that does not exist.
+///
+/// A trace nothing can read back is a buffer, not evidence. This is the whole
+/// read side, and it is deliberately six integers rather than a formatted line:
+/// the caller decides what to render and when, so nothing is built during the
+/// fixed step.
+#[no_mangle]
+pub extern "C" fn aurora_trace_at(index: i64, field: i64) -> i64 {
+    TRACE.with(|t| {
+        let t = t.borrow();
+        let Some(r) = usize::try_from(index).ok().and_then(|i| t.get(i)) else {
+            return -1;
+        };
+        match field {
+            0 => r.tick,
+            1 => r.system,
+            2 => r.component,
+            3 => r.entity,
+            4 => r.before,
+            5 => r.after,
+            _ => -1,
+        }
+    })
+}
+
+/// Whether the cap was reached and records were DROPPED. Separate from the
+/// length on purpose: a full trace and a complete one have the same length once
+/// the cap is hit, and only this tells them apart.
+#[no_mangle]
+pub extern "C" fn aurora_trace_overflowed() -> i64 {
+    // `i64`, not `bool`, because that is what a `Bool` ROW lowers to on this
+    // side - `aurora_entity_alive` is the same shape. The Bool-ness is a fact
+    // about the type the compiler gives the call, not about the ABI.
+    i64::from(TRACE_FULL.with(|f| f.get()))
+}
+
 /// Fixed ticks simulated since the program started.
 ///
 /// This, not a frame counter, is what game rules should be written against: it

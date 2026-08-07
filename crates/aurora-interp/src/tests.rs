@@ -606,6 +606,19 @@ fn bitwise_builtins_work_in_interpreter() {
 // test just reported. A name that GAINS an arm is removed by the staleness half
 // below, not by that script.
 const NO_INTERPRETER_ARM: &[&str] = &[
+    // THE WRITE TRACE, and these five are a statement rather than debt.
+    //
+    // The trace is emitted by CODEGEN at each component field store, because the
+    // ECS hands a compiled loop one pointer per match and never sees the write.
+    // The interpreter emits nothing of the kind, so an arm here could only
+    // answer 0 - and a trace that reports "no writes happened" is worse than one
+    // that is absent, because that is precisely the answer somebody is using it
+    // to check. Refusing the name is the truthful failure.
+    "trace_at",
+    "trace_begin",
+    "trace_end",
+    "trace_len",
+    "trace_overflowed",
     "acos",
     "ambience_stop",
     "ambience_volume",

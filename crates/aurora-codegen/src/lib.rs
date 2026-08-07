@@ -405,6 +405,14 @@ struct Env {
     /// all-i64 path. `RefCell` because it's filled while bodies compile.
     closure_sigs: std::cell::RefCell<HashMap<String, ClosureSig>>,
     /// Systems in declaration order (compiled fn keys), for `run_systems()`.
+    /// Struct names that are COMPONENTS, not plain structs.
+    ///
+    /// Both collapse into `structs` when the module is walked, because a
+    /// component's layout is a struct's layout and nothing downstream needed the
+    /// difference. The trace does: it records every write to a COMPONENT field,
+    /// and a hook that cannot tell the two apart fires on every struct in the
+    /// program.
+    components: std::collections::HashSet<String>,
     system_order: Vec<String>,
     /// The `run_if(..)` condition for each entry of `system_order`, or `None`
     /// for a system that always runs. Parallel to `system_order`.
@@ -449,6 +457,8 @@ struct Env {
     debug: bool,
     /// When true, emit profiler hooks (per-function enter/exit timing).
     profile: bool,
+    /// When true, emit a `trace_write` call at every component field store.
+    trace: bool,
     /// Which build this is. Read by `is_debug()`, `debug_assert(..)` and the
     /// overflow checks - the only three things a profile is allowed to change.
     build_profile: Profile,
@@ -538,7 +548,34 @@ fn agg_slots(env: &Env, cty: &Cty) -> usize {
     (byte_size(env, cty) / 8) as usize
 }
 
+/// A scalar's raw bits as an `i64`, for the write trace.
+///
+/// An `f64` is BITCAST, not converted: the trace has to round-trip the value
+/// exactly, and `fcvt_to_sint` would turn 0.5 into 0 and call it a write of
+/// zero. Everything else on this path is already an integer of some width.
+fn bitcast_to_i64(b: &mut FunctionBuilder, v: Value, cty: &Cty) -> Value {
+    match cty {
+        Cty::F64 => b.ins().bitcast(types::I64, MemFlags::new(), v),
+        Cty::F32 => {
+            let w = b.ins().bitcast(types::I32, MemFlags::new(), v);
+            b.ins().uextend(types::I64, w)
+        }
+        _ => {
+            let t = b.func.dfg.value_type(v);
+            if t == types::I64 {
+                v
+            } else {
+                b.ins().uextend(types::I64, v)
+            }
+        }
+    }
+}
+
 /// Stable id for a component type (FNV-1a of its name).
+///
+/// Also used for SYSTEM names in a trace record. One scheme rather than two:
+/// the record says which field an id belongs to, so the namespaces cannot be
+/// confused, and a second hash would be a second thing to keep in agreement.
 fn comp_id(name: &str) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.bytes() {
@@ -631,6 +668,16 @@ pub struct BuildOpts {
     pub debugger: Option<Vec<u32>>,
     /// Emit profiler instrumentation: per-function call count and wall time.
     pub profiler: bool,
+    /// Emit the WRITE TRACE: a record at every component field store.
+    ///
+    /// Its own flag rather than a `Profile` reading, deliberately. The profile
+    /// is documented as changing exactly three things - `is_debug()`,
+    /// `debug_assert` and the overflow checks - and a fourth hung off it makes
+    /// that sentence false for whoever reads it next. It is also genuinely a
+    /// separate question: tracing a RELEASE build is a thing somebody will want,
+    /// and "verified arithmetic" and "record every write" have no reason to
+    /// arrive together.
+    pub trace: bool,
 }
 
 impl BuildOpts {
@@ -656,6 +703,11 @@ impl BuildOpts {
     /// Add profiler instrumentation.
     pub fn with_profiler(mut self) -> BuildOpts {
         self.profiler = true;
+        self
+    }
+    /// Record every component field write.
+    pub fn with_trace(mut self) -> BuildOpts {
+        self.trace = true;
         self
     }
     /// Is this a Debug build? The one question `is_debug()` and `debug_assert`
@@ -984,6 +1036,7 @@ fn lower(
 ) -> Result<(Env, HashMap<String, String>), String> {
     let debug = opts.debugger.is_some();
     let profile = opts.profiler;
+    let trace = opts.trace;
     let line_starts = opts.debugger.clone().unwrap_or_default();
     let build_profile = opts.profile;
     let ptr_ty = jmod.target_config().pointer_type();
@@ -1023,8 +1076,15 @@ fn lower(
     set_ty_consts_from_ast(module);
 
     let mut structs = HashMap::new();
+    let mut components: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut struct_defaults: HashMap<String, HashMap<String, Expr>> = HashMap::new();
     for item in &module.items {
+        if let ItemKind::Component(s) = &item.kind {
+            // Recorded HERE, where the distinction still exists. One line below,
+            // a component and a struct are the same layout and nothing can tell
+            // them apart again.
+            components.insert(s.name.name.clone());
+        }
         if let ItemKind::Struct(s) | ItemKind::Component(s) = &item.kind {
             if let StructBody::Named(fields) = &s.body {
                 let mut layout = Vec::new();
@@ -1397,6 +1457,7 @@ fn lower(
         fns,
         hosts,
         structs,
+        components,
         struct_defaults,
         enums,
         consts,
@@ -1416,6 +1477,7 @@ fn lower(
         pending_vstack: std::cell::RefCell::new(None),
         debug,
         profile,
+        trace,
         build_profile,
         trait_types,
         line_starts,
@@ -1470,7 +1532,7 @@ fn lower(
     for (s, key) in &system_list {
         set_sig(&mut ctx, &*jmod, &[], &Cty::I64, p);
         let pnames: Vec<String> = s.params.iter().map(|p| p.name.name.clone()).collect();
-        if let Err(e) = compile_system(jmod, &mut ctx, &env, &pnames, &s.body) {
+        if let Err(e) = compile_system(jmod, &mut ctx, &env, &pnames, &s.name.name, &s.body) {
             jmod.clear_context(&mut ctx);
             set_sig(&mut ctx, &*jmod, &[], &Cty::I64, p);
             stub_body(&mut ctx, false, &Cty::I64, p);
@@ -1536,6 +1598,8 @@ fn compile_body(
         epilogue_used: false,
         loops: Vec::new(),
         query_depth: 0,
+        cur_entity: None,
+        system_name: String::new(),
     };
     if sret {
         // Record the caller's result slot so early returns can copy into it.
@@ -1724,6 +1788,8 @@ fn compile_lambda(
         epilogue_used: false,
         loops: Vec::new(),
         query_depth: 0,
+        cur_entity: None,
+        system_name: String::new(),
     };
     // Param 0 is the env pointer; load each captured value from it.
     let env_ptr = b.block_params(entry)[0];
@@ -1802,6 +1868,7 @@ fn compile_system(
     ctx: &mut codegen::Context,
     env: &Env,
     pnames: &[String],
+    sys_name: &str,
     body: &Block,
 ) -> Result<(), String> {
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -1818,6 +1885,8 @@ fn compile_system(
         epilogue_used: false,
         loops: Vec::new(),
         query_depth: 0,
+        cur_entity: None,
+        system_name: sys_name.to_string(),
     };
     for pn in pnames {
         let var = b.declare_var(types::I64);
@@ -2075,6 +2144,19 @@ struct Locals {
     /// How many query loops are open at this point in the function being
     /// lowered. See `end_queries`.
     query_depth: usize,
+    /// The system currently being lowered, or "" for a plain function. The
+    /// write trace records it, and it is known statically: codegen is compiling
+    /// that system when it emits the store.
+    system_name: String,
+    /// The entity id bound by the INNERMOST open query loop, if any.
+    ///
+    /// The loop reads the entity array once before iterating - that is the
+    /// optimisation this backend exists around - so the id is a live value
+    /// inside the loop and unreachable from anywhere that did not lower it. The
+    /// trace needs it at the store site, which is in `assign`, several frames
+    /// away. Saved and restored around the body so a nested query does not leave
+    /// the outer loop's writes attributed to an inner entity.
+    cur_entity: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -4120,6 +4202,11 @@ fn tr_query_loop(
     let off = b.ins().imul_imm(iv, SLOT as i64);
     let eaddr = b.ins().iadd(ents_base, off);
     let e = b.ins().load(types::I64, MemFlags::new(), eaddr, 0);
+    // The innermost open loop owns `cur_entity` for the duration of its body.
+    // Saved rather than assigned, so a nested query restores the outer one on
+    // its way out instead of leaving every later write attributed to whichever
+    // entity the inner loop last saw.
+    let outer_entity = l.cur_entity.replace(e);
     for (di, term) in data.iter().enumerate() {
         if let Some(Some(bname)) = bindings.get(di) {
             match term {
@@ -4187,6 +4274,7 @@ fn tr_query_loop(
         b.seal_block(keep);
     }
     let term = tr_block(m, b, l, env, body)?;
+    l.cur_entity = outer_entity;
     l.query_depth -= 1;
     l.loops.pop();
     let body_falls = matches!(term, Term::Val(..));
@@ -5569,9 +5657,33 @@ fn assign(
                 None => rv,
                 Some(binop) => {
                     let cur = load_b(b, ptr, off, fcty.clif(env.ptr_ty));
-                    apply_bin(m, b, env, *binop, cur, fcty, rv, rt)?.0
+                    apply_bin(m, b, env, *binop, cur, fcty.clone(), rv, rt)?.0
                 }
             };
+            // THE WRITE TRACE. Emitted here because there is nowhere else it
+            // could go: `aurora_query_begin` hands the loop one pointer per
+            // match and the body stores straight through it, so the runtime
+            // never sees this write. That is deliberate - the host call it
+            // avoids was measured at ~21ns per component access against 7ns for
+            // the iteration - and it means the record has to be emitted by the
+            // compiler, at the store, or not at all.
+            //
+            // Only for a COMPONENT, and only inside a query loop: a struct local
+            // is not what "which system wrote which component" is asking about,
+            // and outside a loop there is no entity for the record to name.
+            if env.trace {
+                if let (Cty::Struct(sname), Some(ent)) = (&cty, l.cur_entity) {
+                    if env.components.contains(sname) {
+                        let before = load_b(b, ptr, off, fcty.clif(env.ptr_ty));
+                        let bbits = bitcast_to_i64(b, before, &fcty);
+                        let abits = bitcast_to_i64(b, newv, &fcty);
+                        let sysid = b.ins().iconst(types::I64, comp_id(&l.system_name));
+                        let compid = b.ins().iconst(types::I64, comp_id(sname));
+                        let f = m.declare_func_in_func(env.hosts["trace_write"], b.func);
+                        b.ins().call(f, &[sysid, compid, ent, bbits, abits]);
+                    }
+                }
+            }
             store_b(b, ptr, off, newv);
             Ok(())
         }

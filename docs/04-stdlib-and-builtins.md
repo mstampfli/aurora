@@ -187,6 +187,38 @@ A system's access set is what it **reaches**, not what its body spells out:
 queries inside the functions it calls count as its own, transitively. Ordering
 with `after`/`before` is transitive and independent of declaration order (Â§6.2).
 
+### The write trace
+
+`trace_begin()` / `trace_end()` / `trace_len() -> i64` /
+`trace_at(index, field) -> i64` / `trace_overflowed() -> bool`.
+
+`trace_at`'s fields are 0 tick, 1 system, 2 component, 3 entity, 4 before,
+5 after, and `-1` for an index or field that does not exist. Six integers rather
+than a formatted line, so the caller decides what to render and when - nothing
+is built during the fixed step.
+
+Between `trace_begin` and `trace_end`, every write to a COMPONENT field is
+recorded as six integers - tick, system, component, entity, before, after -
+by code the compiler emits at the store. Plain struct fields are not traced;
+only components, because the question the trace answers is which system wrote
+which component when.
+
+It is a **debug-build feature**. `is_debug()` folds at compile time, so a release
+build emits neither the call nor a branch. That is not a convenience: the ECS
+hands a compiled query loop one pointer per match precisely so a component
+access costs no host call, and a call per write would undo the storage design
+that exists for it.
+
+`before` and `after` are the raw slot bits. An `f64` field round-trips exactly
+rather than through a decimal rendering that loses the last place.
+
+`trace_len` is the trace's own cost in the units everything else is measured in.
+`trace_overflowed` is separate from it on purpose: once the cap is reached, a
+full trace and a complete one have the same length, and only this tells them
+apart. A trace that silently stopped recording is worse than an absent one,
+because the gap reads as "no writes happened" - which is the answer somebody is
+using it to check.
+
 ## Graphics, window, input
 
 | Builtin | Signature |
