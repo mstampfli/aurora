@@ -53,9 +53,16 @@ fn make_pair(dir: &str) -> String {
 }
 
 fn scratch(name: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("aurora-image-{name}"));
-    let _ = std::fs::create_dir_all(&dir);
-    dir.to_string_lossy().replace('\\', "/")
+    // Through `aurora_fault`, which makes it unique to THIS PROCESS. This used
+    // to be a fixed `aurora-image-<name>` under the system temp dir, and the
+    // fault cases run as child processes spawned from parent tests libtest runs
+    // in parallel - so several of them wrote `black.png` into one directory and
+    // then opened it. `image_open` intermittently answered -1 and the case
+    // reported "did not run as written": red twice in one day under the full
+    // suite, green every time it was run alone.
+    aurora_fault::scratch(&format!("image-{name}"))
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 #[test]

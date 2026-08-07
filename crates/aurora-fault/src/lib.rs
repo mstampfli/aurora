@@ -12,6 +12,19 @@
 //! nothing asserts is a diagnostic that can be deleted, reworded into
 //! meaninglessness, or turned off by an early `return` with a green suite.
 //!
+//! # And the scratch paths, because they follow from that
+//!
+//! Re-executing the binary means a case runs in ANOTHER PROCESS, and the parent
+//! tests that spawn those children are run in PARALLEL by libtest. A test that
+//! writes a file and reads it back therefore needs a path no sibling process
+//! shares, which is what [`scratch`] and [`scratch_file`] are for.
+//!
+//! They live here rather than in each test file because that is exactly how the
+//! bug arrived: `ecs_iteration` put `process::id()` in its own copy of the
+//! helper and `image_measure` did not, so several fault children wrote one
+//! `black.png` and opened it. It went red twice in a day under the full suite
+//! and passed every time it was run alone - which is a diagnosis, not noise.
+//!
 //! # How it works
 //!
 //! [`run`] re-executes the CURRENT test binary, filtered to one `#[test]`, with
@@ -151,6 +164,40 @@ impl Outcome {
         );
         self
     }
+}
+
+/// A scratch directory for one test, UNIQUE TO THIS PROCESS.
+///
+/// It lives here because a fault case runs in a CHILD PROCESS, and the parent
+/// tests that spawn those children are run in PARALLEL by libtest. A fixed path
+/// under the system temp dir is therefore shared by several processes at once,
+/// and a test that writes a file and then reads it back will occasionally read
+/// somebody else's half-written one.
+///
+/// That is not hypothetical. `image_measure` used
+/// `temp_dir()/aurora-image-faults` with no process id: each fault child wrote
+/// `black.png` and immediately opened it, `image_open` intermittently answered
+/// -1, and the case reported "did not run as written". It went red twice in one
+/// day under the full suite and passed every time it was run on its own, which
+/// is the signature of exactly this.
+///
+/// `ecs_iteration` had already put `process::id()` in ITS copy of this helper.
+/// One caller finding the bug and fixing only its own copy is the defect this
+/// engine keeps paying for, so the helper is here now and there is one of it.
+pub fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("aurora-{name}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// A scratch FILE path for one test, unique to this process.
+///
+/// The same convention as [`scratch`] for tests that want one file rather than a
+/// directory. It exists so the process id is written down ONCE: `ecs_iteration`
+/// had it and `image_measure` did not, and the one without it went red twice in
+/// a day under the full suite.
+pub fn scratch_file(name: &str, ext: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("aurora-{name}-{}.{ext}", std::process::id()))
 }
 
 /// Run `case` in a fresh process and report how it ended.

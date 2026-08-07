@@ -148,12 +148,13 @@ fn overwriting_a_component_is_not_a_loss_of_qualification() {
 
 /// The path a scene file is written to for one test.
 fn scratch(name: &str) -> String {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "aurora-ecs-iteration-{name}-{}.scn",
-        std::process::id()
-    ));
-    p.to_string_lossy().into_owned()
+    // Through `aurora_fault`, so the process id that keeps parallel tests off
+    // each other's files is written down once. This file already had it;
+    // `image_measure` did not, and went red twice in a day under the full suite
+    // for exactly that.
+    aurora_fault::scratch_file(&format!("ecs-iteration-{name}"), "scn")
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn save(path: &str) -> i64 {
