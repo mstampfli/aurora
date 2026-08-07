@@ -1650,6 +1650,7 @@ reason nobody can find.
 | `timer(ticks) -> Timer` | a timer of that length, not started - idle |
 | `Timer::start()` | start, keeping the length it was made with |
 | `Timer::start_for(ticks)` | set the length and start. The usual call |
+| `Timer::start_next(ticks)` | set the length and start it from the NEXT tick. For something decided BETWEEN ticks - a frame reads `tick_count()` as the last tick that COMPLETED, so `start_for` from a frame is already one tick old when the first fixed system sees it, and an N-tick budget buys N-1 ticks of consumption |
 | `Timer::at_least(ticks)` | ensure at least `ticks` remain; extends, never shortens. What hitstop's `if n > stop { stop = n }` means |
 | `Timer::cancel()` | idle again - neither running nor done |
 | `Timer::running() -> i64` | 1 while counting and not expired. What a hand-rolled `if x > 0` asked |

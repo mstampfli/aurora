@@ -557,6 +557,27 @@ impl Timer {
         self.w.start()
     }
 
+    // Begin at the NEXT tick, for something decided BETWEEN ticks.
+    //
+    // A frame runs between ticks, so `tick_count()` read there is the last tick
+    // that COMPLETED. A timer started from a frame with `start_for` is already
+    // one tick old when the first fixed system sees it, and a budget of N ticks
+    // buys N-1 ticks of consumption.
+    //
+    // Measured, not reasoned: an input buffer converted from a counter that was
+    // decremented AFTER its retry lost exactly one retry, and a scripted duel
+    // that needed the last one stopped landing the critical a break exists for.
+    // The same class as a fight timer whose zero was decided once per frame -
+    // an origin captured on one clock and spent on another.
+    //
+    // `start_for` is still right for anything that starts ON a tick, which is
+    // most things; this is for the boundary, and it says so at the call site.
+    fn start_next(self, ticks: i64) {
+        self.len = ticks
+        self.w.start()
+        self.w.at = self.w.at + 1
+    }
+
     // Ensure at least `ticks` remain, extending but never shortening.
     //
     // This exists because hitstop is written `if ticks > a.stop { a.stop = ticks }`
@@ -602,7 +623,11 @@ impl Timer {
         if self.running() == 0 {
             return 0
         }
-        self.len - self.w.ticks()
+        // Never more than its own length. A `start_next` timer reads a negative
+        // elapsed for the remainder of the frame that armed it, and "N + 1 left
+        // on an N-tick timer" is a number no caller should have to think about.
+        let n = self.len - self.w.ticks()
+        if n > self.len { self.len } else { n }
     }
 
     // How far through, in `0..1`. A zero-length timer is finished immediately

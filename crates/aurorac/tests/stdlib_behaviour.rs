@@ -1378,3 +1378,68 @@ fn main() {{
         );
     }
 }
+
+/// A timer armed BETWEEN ticks gets its whole budget.
+///
+/// A frame runs between ticks, so `tick_count()` read there is the last tick
+/// that COMPLETED. `start_for` from a frame is therefore already one tick old
+/// when the first fixed system sees it, and an N-tick budget buys N-1 ticks of
+/// consumption. `start_next` is the fix, and this is the difference stated as a
+/// count of TICKS THE SYSTEM ACTUALLY SAW it running - which is the only thing a
+/// buffered input cares about.
+///
+/// Measured in a game before this existed: an input buffer converted from a
+/// counter that was decremented AFTER its retry lost exactly one retry, and a
+/// duel that needed the last one stopped landing its critical.
+#[test]
+fn a_timer_armed_between_ticks_gets_its_whole_budget() {
+    let src = r#"
+component Seen { for_: i64, next_: i64 }
+component Arm { a: Timer, b: Timer }
+
+system watch() stage(FixedUpdate) {
+    for s in query<&mut Seen> {
+        for t in query<&Arm> {
+            if t.a.running() == 1 { s.for_ = s.for_ + 1 }
+            if t.b.running() == 1 { s.next_ = s.next_ + 1 }
+        }
+    }
+}
+
+fn main() {
+    set_tick_rate(60.0)
+    set_fixed_dt(1.0 / 60.0)
+    spawn(Seen { for_: 0, next_: 0 })
+    spawn(Arm { a: timer(0), b: timer(0) })
+    // Armed HERE - outside run_systems, which is where a frame arms things.
+    for t in query<&mut Arm> {
+        t.a.start_for(4)
+        t.b.start_next(4)
+    }
+    let mut i = 0
+    while i < 8 {
+        run_systems()
+        i = i + 1
+    }
+    for s in query<&Seen> {
+        println("seen " + str(s.for_) + " " + str(s.next_))
+    }
+}
+"#;
+    let out = run_ok("start_next", src);
+    let row = rows(&out).into_iter().next().expect("one row");
+    let for_: i64 = row[1].parse().expect("start_for");
+    let next_: i64 = row[2].parse().expect("start_next");
+    assert_eq!(
+        for_, 3,
+        "a 4-tick timer armed between ticks with `start_for` was seen running on \
+         {for_} ticks; it loses one because the frame's `tick_count()` is the last \
+         tick that COMPLETED. If this is 4 the boundary has gone away and \
+         `start_next` is redundant."
+    );
+    assert_eq!(
+        next_, 4,
+        "a 4-tick timer armed between ticks with `start_next` was seen running on \
+         {next_} ticks, not the 4 it was given. That is the whole point of it."
+    );
+}
