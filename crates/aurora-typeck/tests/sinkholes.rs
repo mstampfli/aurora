@@ -646,3 +646,88 @@ fn the_range_check_looks_through_every_forwarding_form() {
     let errs = errors("fn f(c: bool) { let a: u8 = if c { 4 } else { 255 } }");
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
 }
+
+// ---------------------------------------------------------------------------
+// CONSTS
+// ---------------------------------------------------------------------------
+//
+// A const is not a local, so `lookup` fails for it; `report_unknown_value` then
+// correctly suppresses the "cannot find value" diagnostic BECAUSE the name is a
+// known const - and the expression arm went on to answer `Ty::Error` anyway.
+// `Ty::Error` unifies with anything, so every const in every program was exempt
+// from type checking at every use site.
+//
+// Measured with the same call written two ways: `wants(5)` into
+// `fn wants(t: T)` was refused, and `wants(N)` with `const N: i64 = 5` was
+// accepted. The failure appeared only in the JIT as "binary op needs matching
+// scalar operands", which names a function and not a line.
+//
+// Found by migrating a game's countdowns to a struct type: `f.stagger > 0`
+// errored and `f.stagger < FLOOR_TICKS` did not.
+
+/// A const passed where a STRUCT is required.
+#[test]
+fn a_const_is_type_checked_as_an_argument() {
+    let errs = errors(&format!(
+        "{P}const N: i64 = 5\nfn main() {{ let n = takes(N) }}"
+    ));
+    assert!(has(&errs, "E0300"), "got: {errs:?}");
+}
+
+/// A const COMPARED against a struct. This is the shape that was found in the
+/// wild, and the one whose sibling - the same comparison against a literal - was
+/// caught all along, which is what made the hole invisible.
+#[test]
+fn a_const_is_type_checked_in_a_comparison() {
+    let errs = errors(&format!(
+        "{P}const N: i64 = 5\n\
+         fn main() {{ let p = P {{ x: 1 }} \n if p < N {{ }} }}"
+    ));
+    assert!(has(&errs, "E0300"), "got: {errs:?}");
+}
+
+/// A const of one type bound to a local annotated as another.
+#[test]
+fn a_const_is_type_checked_in_a_let_binding() {
+    let errs = errors("const N: i64 = 5\nfn main() { let s: str = N }");
+    assert!(has(&errs, "E0300"), "got: {errs:?}");
+}
+
+/// An UN-ANNOTATED const takes the type of its value, so it is checked too.
+/// Leaving these out would have left the hole open for exactly the consts
+/// nobody thought to annotate.
+#[test]
+fn an_unannotated_const_is_type_checked_too() {
+    let errs = errors(&format!("{P}const N = 5\nfn main() {{ let n = takes(N) }}"));
+    assert!(has(&errs, "E0300"), "got: {errs:?}");
+}
+
+/// CONTROL. Widening a checker is how it starts refusing correct programs, and
+/// this file has already caught itself doing that once. A const used at its own
+/// type - as an argument, in a comparison, and in an annotated binding - must
+/// produce nothing at all.
+#[test]
+fn a_const_used_at_its_own_type_is_accepted() {
+    let errs = errors(
+        "const N: i64 = 5\nconst F: f64 = 1.5\nconst U = 7\n\
+         fn takes_int(n: i64) -> i64 { n }\n\
+         fn main() {\n\
+         let a = takes_int(N)\n\
+         let b: f64 = F\n\
+         let c = takes_int(U)\n\
+         if N > 0 { }\n\
+         if F > 0.0 { }\n\
+         }",
+    );
+    assert!(errs.is_empty(), "correct program refused: {errs:?}");
+}
+
+/// CONTROL. A const of a USER type, used where that type is wanted. The map is
+/// filled from the declared annotation, so a nominal type has to survive it.
+#[test]
+fn a_const_of_a_user_type_is_accepted_at_that_type() {
+    let errs = errors(&format!(
+        "{P}const ORIGIN: P = P {{ x: 0 }}\nfn main() {{ let n = takes(ORIGIN) }}"
+    ));
+    assert!(errs.is_empty(), "correct program refused: {errs:?}");
+}

@@ -114,6 +114,17 @@ struct Typeck {
     /// Top-level `const` names, so a bare use of one is not mistaken for an
     /// undefined value.
     consts: std::collections::HashSet<String>,
+    /// And their TYPES, which is a different job from knowing the name exists.
+    ///
+    /// Knowing only the name was a hole with no floor to it. `lookup` fails for
+    /// a const (it is not a local), `report_unknown_value` correctly suppresses
+    /// the diagnostic because the name IS a const - and the expression arm then
+    /// yielded `Ty::Error`, which unifies with anything. So every const was
+    /// exempt from type checking at every use site: `wants(5)` into
+    /// `fn wants(t: Timer)` was caught and `wants(N)` with `const N: i64 = 5`
+    /// was not, and the failure surfaced only in the JIT as "binary op needs
+    /// matching scalar operands", naming a function rather than a line.
+    const_tys: HashMap<String, Ty>,
     /// Names brought into scope by `use`. We cannot see the other module, so a
     /// call to one of these is not judged.
     imported: std::collections::HashSet<String>,
@@ -209,6 +220,7 @@ impl Typeck {
             scope_generics: std::collections::HashSet::new(),
             reported_types: std::collections::HashSet::new(),
             consts: std::collections::HashSet::new(),
+            const_tys: HashMap::new(),
             imported: std::collections::HashSet::new(),
             in_shader: false,
             cur_params: HashMap::new(),
@@ -233,6 +245,41 @@ impl Typeck {
                     self.consts.insert(c.name.name.clone());
                 }
                 _ => {}
+            }
+        }
+        // CONST TYPES, in their own pass.
+        //
+        // After the loop above, so `const P: Vec2 = ...` can resolve a user type
+        // declared further down the file, and before any body is checked, so a
+        // const has a type wherever it is first used rather than wherever it
+        // happens to be declared.
+        for item in &module.items {
+            if let ItemKind::Const(c) = &item.kind {
+                if let Some(ann) = &c.ty {
+                    let t = self.to_ty(ann);
+                    self.const_tys.insert(c.name.name.clone(), t);
+                }
+            }
+        }
+        // An UN-ANNOTATED const takes the type of its value. `IntLit`/`FloatLit`
+        // are unsuffixed-literal types rather than inference variables, so they
+        // are concrete enough to refuse a struct compared against a number -
+        // which is the whole point, and leaving these out would have left the
+        // hole open for exactly the consts nobody thought to annotate.
+        //
+        // Names are reported leniently here because this pass runs BEFORE the
+        // item check that reports them properly; without it an undefined name in
+        // a const initialiser is diagnosed twice.
+        for item in &module.items {
+            if let ItemKind::Const(c) = &item.kind {
+                if c.ty.is_none() {
+                    self.lenient_names += 1;
+                    let t = self.infer(&c.value);
+                    self.lenient_names -= 1;
+                    if !is_unknown(&t) {
+                        self.const_tys.insert(c.name.name.clone(), t);
+                    }
+                }
             }
         }
         for item in &module.items {
@@ -804,10 +851,16 @@ impl Typeck {
                     let name = &p.segments[0].ident.name;
                     match self.lookup(name) {
                         Some(t) => t,
-                        None => {
-                            self.report_unknown_value(name, p.span);
-                            Ty::Error
-                        }
+                        // NOT a local. A const answers its DECLARED type here;
+                        // answering `Ty::Error` is what exempted every const in
+                        // every program from being type-checked at its use.
+                        None => match self.const_tys.get(name) {
+                            Some(t) => t.clone(),
+                            None => {
+                                self.report_unknown_value(name, p.span);
+                                Ty::Error
+                            }
+                        },
                     }
                 } else if let Some((enum_name, variant)) = self.resolve_variant_path(p) {
                     // A UNIT VARIANT used as a value. It used to answer
@@ -826,6 +879,16 @@ impl Typeck {
                         );
                     }
                     ty
+                } else if let Some(t) = self.const_tys.get(
+                    &p.segments
+                        .iter()
+                        .map(|s| s.ident.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                ) {
+                    // The flattener mangles a module member to `mod::name`, so a
+                    // qualified const is one entry in the same table.
+                    t.clone()
                 } else {
                     self.report_unknown_qualified_value(p);
                     Ty::Error
