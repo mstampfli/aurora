@@ -137,6 +137,17 @@ for either reason would fail for something that is not a state difference. It
 covers component storage only: anything kept outside the world is invisible to
 it.
 
+`world_hash_of(tid)` is the same fold over ONE component, for when `world_hash`
+says two runs disagree and every component is still a suspect. A tid the world
+has never held hashes to the empty fold rather than erroring, so asking about a
+component this world never had is a legal question with a boring answer.
+
+It also answers what the write trace cannot. That records only SCALAR field
+stores inside a query loop: an aggregate field goes through `copy_agg` and an
+array element through the index path, and both return before the trace call. A
+fold over traced writes therefore reports two runs as agreeing about a region it
+never inspected, which is worse than having no instrument at all.
+
 `attach(e, C { .. }, ..)` gives a component to an entity that already exists, and
 `detach(e, C, ..)` takes one off and leaves the entity. Storage is a **dense
 chunked column per component type**, with a free list for vacated rows and a

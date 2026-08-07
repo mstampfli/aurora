@@ -5331,6 +5331,13 @@ fn tr_call(
         let n = b.inst_results(call)[0];
         return Ok(Term::Val(n, Cty::I64));
     }
+    if name == "world_hash_of" {
+        let (tid, _) = val(m, b, l, env, &arg_at(&name, args, 0)?.value)?;
+        let f = m.declare_func_in_func(env.hosts["world_hash_of"], b.func);
+        let call = b.ins().call(f, &[tid]);
+        let n = b.inst_results(call)[0];
+        return Ok(Term::Val(n, Cty::I64));
+    }
     if name == "world_clear" {
         let f = m.declare_func_in_func(env.hosts["world_clear"], b.func);
         b.ins().call(f, &[]);

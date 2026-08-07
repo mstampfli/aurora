@@ -633,6 +633,7 @@ const NO_INTERPRETER_ARM: &[&str] = &[
     // somebody to diff an interpreted hash against a compiled one and read the
     // difference as a divergence in the game.
     "world_hash",
+    "world_hash_of",
     "acos",
     "ambience_stop",
     "ambience_volume",

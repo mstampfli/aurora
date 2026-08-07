@@ -3616,6 +3616,52 @@ pub extern "C" fn aurora_entity_count() -> i64 {
 /// Only component storage. Anything a system keeps outside the world - a
 /// thread-local, an engine-side cache, the renderer - is invisible here, so a
 /// green hash is evidence about the simulation and not about the picture.
+/// `world_hash_of(tid) -> i64`: the same fold, restricted to ONE component.
+///
+/// `world_hash` answers "did these two runs reach the same state" and nothing
+/// more - when it says no, every component is still a suspect. This names the
+/// one that moved.
+///
+/// It exists because the write trace could not answer it. That records only
+/// SCALAR field stores inside a query loop: an aggregate field goes through
+/// `copy_agg` and an array element through the index path, and both return
+/// before the trace call. A fold over traced writes therefore reported two runs
+/// as agreeing while the raw bytes disagreed - the instrument was silent about
+/// exactly the region the difference was in.
+///
+/// Same ordering as `world_hash`: rows in ENTITY order, holes skipped. A tid
+/// with no column hashes to the empty fold rather than erroring, so asking
+/// about a component this world has never held is a legal question with a
+/// boring answer.
+#[no_mangle]
+pub extern "C" fn aurora_world_hash_of(tid: i64) -> i64 {
+    with_world(|w| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: u8, h: &mut u64| {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100_0000_01b3);
+        };
+        if let Some(store) = w.stores.get(&tid) {
+            for (idx, r) in store.row_of.iter().enumerate() {
+                if *r == NO_ROW {
+                    continue;
+                }
+                for b in (idx as u64).to_le_bytes() {
+                    mix(b, &mut h);
+                }
+                let p = store.row_ptr(*r as usize);
+                // SAFETY: `row_of` named this row, so it is inside a chunk this
+                // store allocated and is `store.size` bytes wide.
+                let bytes = unsafe { std::slice::from_raw_parts(p, store.size) };
+                for b in bytes {
+                    mix(*b, &mut h);
+                }
+            }
+        }
+        h as i64
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn aurora_world_hash() -> i64 {
     with_world(|w| {
