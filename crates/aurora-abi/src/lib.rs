@@ -386,6 +386,7 @@ macro_rules! for_each_builtin {
         [scalar,   trace_at,                      aurora_trace_at,                       [I64, I64],                                      I64, shared, none]
         [scalar,   trace_overflowed,              aurora_trace_overflowed,               [],                                              Bool, shared, none]
         [special,  entity_count,                  aurora_entity_count,                   [],                                              I64, shared, none]
+        [special,  world_hash,                    aurora_world_hash,                     [],                                              I64, shared, none]
         [special,  entity_alive,                   aurora_entity_alive,                    [I64],                                              Bool, shared, none]
         [special,  world_clear,                   aurora_world_clear,                    [],                                              void, shared, write]
 

@@ -5323,6 +5323,12 @@ fn tr_call(
         let n = b.inst_results(call)[0];
         return Ok(Term::Val(n, Cty::I64));
     }
+    if name == "world_hash" {
+        let f = m.declare_func_in_func(env.hosts["world_hash"], b.func);
+        let call = b.ins().call(f, &[]);
+        let n = b.inst_results(call)[0];
+        return Ok(Term::Val(n, Cty::I64));
+    }
     if name == "world_clear" {
         let f = m.declare_func_in_func(env.hosts["world_clear"], b.func);
         b.ins().call(f, &[]);

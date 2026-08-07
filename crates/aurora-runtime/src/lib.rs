@@ -3580,6 +3580,82 @@ pub extern "C" fn aurora_entity_count() -> i64 {
     with_world(|w| w.count as i64)
 }
 
+/// `world_hash() -> i64`: a deterministic fold over every component the
+/// simulation owns.
+///
+/// # What it is for
+///
+/// Answering "does this game play the same at any frame rate" ONCE, for the
+/// whole world, instead of one script at a time. Run the same recorded input at
+/// 60Hz and at a pacing where a frame drains two or three fixed ticks; if the
+/// hash differs, the simulation depended on how fast the machine was drawing.
+///
+/// It is deliberately a vocabulary nothing under test owns. A distance, a clip
+/// clock and a pose gap are all quantities some subsystem computes, so a check
+/// written in them can share a defect with the thing it checks. A fold over raw
+/// component bytes cannot.
+///
+/// # Why the ORDER is the whole design
+///
+/// Two orderings had to be pinned, and getting either wrong makes the hash
+/// differ for reasons that are not state differences - which is the fastest way
+/// to get a gate switched off:
+///
+/// * **Components are visited in sorted key order.** `World::stores` is a
+///   `HashMap`, and its iteration order is not stable across runs.
+/// * **Rows are visited in ENTITY order**, which `row_of` gives directly since
+///   it is indexed by entity index. Row indices are a function of allocation and
+///   reuse history - a spawn/despawn cycle that returns the world to the same
+///   state can leave the same values in different rows.
+///
+/// Holes are skipped: `row_of[i] == NO_ROW` means that entity has no row in this
+/// column, and `Store::owner` carries `NO_OWNER` for vacated rows.
+///
+/// # What it does NOT cover
+///
+/// Only component storage. Anything a system keeps outside the world - a
+/// thread-local, an engine-side cache, the renderer - is invisible here, so a
+/// green hash is evidence about the simulation and not about the picture.
+#[no_mangle]
+pub extern "C" fn aurora_world_hash() -> i64 {
+    with_world(|w| {
+        // FNV-1a, 64-bit. Chosen because it is order-sensitive, has no seed to
+        // vary between runs, and is a dozen lines - a hash whose own behaviour
+        // needs looking up is a poor foundation for a determinism check.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: u8, h: &mut u64| {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x1000_0000_01b3);
+        };
+
+        let mut keys: Vec<i64> = w.stores.keys().copied().collect();
+        keys.sort_unstable();
+
+        for k in keys {
+            let store = &w.stores[&k];
+            for b in k.to_le_bytes() {
+                mix(b, &mut h);
+            }
+            for (idx, r) in store.row_of.iter().enumerate() {
+                if *r == NO_ROW {
+                    continue;
+                }
+                for b in (idx as u64).to_le_bytes() {
+                    mix(b, &mut h);
+                }
+                let p = store.row_ptr(*r as usize);
+                // SAFETY: `row_of` named this row, so it is inside a chunk this
+                // store allocated and is `store.size` bytes wide.
+                let bytes = unsafe { std::slice::from_raw_parts(p, store.size) };
+                for b in bytes {
+                    mix(*b, &mut h);
+                }
+            }
+        }
+        h as i64
+    })
+}
+
 /// Despawn every entity and drop all component storage, leaving an empty world.
 ///
 /// What a level transition needs, and what a test suite needs between cases: a

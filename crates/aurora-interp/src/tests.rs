@@ -619,6 +619,20 @@ const NO_INTERPRETER_ARM: &[&str] = &[
     "trace_end",
     "trace_len",
     "trace_overflowed",
+    // THE WORLD HASH, and this one is a statement too.
+    //
+    // Its contract is a byte-level fold over the native component store: each
+    // column in sorted key order, each row in entity order, the row's raw bytes
+    // mixed in. The interpreter's world is `HashMap<String, HashMap<u64,
+    // Value>>` - structured values, not rows of bytes - so an arm here could
+    // only fold something ELSE and return it under the same name.
+    //
+    // Two numbers that cannot be compared with each other is worse than one
+    // number that is absent, because the whole point of the builtin is
+    // comparing two runs. Refusing the name says so; answering it invites
+    // somebody to diff an interpreted hash against a compiled one and read the
+    // difference as a divergence in the game.
+    "world_hash",
     "acos",
     "ambience_stop",
     "ambience_volume",

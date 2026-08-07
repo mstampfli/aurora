@@ -128,6 +128,15 @@ defines behaviour. `run_systems()` runs them - **independent systems in a stage
 run in parallel** (the Â§6.2 checker proves they can't race). `despawn(e)`,
 `entity_count()`, `world_clear()`.
 
+`world_hash()` folds every component of every live entity into one `i64`, so two
+runs can be compared for having reached the same state rather than for agreeing
+on some quantity a subsystem computed. Components are visited in sorted key
+order and rows in ENTITY order, because a `HashMap`'s iteration order is not
+stable and a row index is a function of allocation history - a hash that moved
+for either reason would fail for something that is not a state difference. It
+covers component storage only: anything kept outside the world is invisible to
+it.
+
 `attach(e, C { .. }, ..)` gives a component to an entity that already exists, and
 `detach(e, C, ..)` takes one off and leaves the entity. Storage is a **dense
 chunked column per component type**, with a free list for vacated rows and a
