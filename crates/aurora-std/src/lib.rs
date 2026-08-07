@@ -632,7 +632,16 @@ impl Timer {
     }
 
     fn length(self) -> i64 { self.len }
-    fn elapsed(self) -> i64 { self.w.ticks() }
+    // NEVER NEGATIVE. A timer armed from a FRAME has its origin one tick ahead,
+    // so the raw reading is -1 for the remainder of that frame - and that is the
+    // deferred origin leaking out of an accessor whose contract is "ticks since
+    // it started". It collided with a real sentinel: a game read `elapsed()` for
+    // "ticks since the blow landed, or -1 when none is fresh", so a blow landing
+    // mid-frame reported NO BLOW on the tick it landed.
+    fn elapsed(self) -> i64 {
+        let n = self.w.ticks()
+        if n < 0 { 0 } else { n }
+    }
 
     // 1 while it is counting and has not expired. This is what a hand-rolled
     // `if x > 0` was asking.
