@@ -65,9 +65,17 @@ struct Filter {
 }
 
 impl Filter {
-    /// Does this system select an entity carrying exactly `subset`?
-    fn matches(&self, subset: &BTreeSet<&str>) -> bool {
-        self.with.iter().all(|c| subset.contains(c.as_str()))
+    /// Does this system select an entity carrying `subset` PLUS the job's
+    /// common subject?
+    ///
+    /// `common` is the set every implementation requires - what the job is
+    /// ABOUT - so an entity being considered at all is assumed to carry it.
+    /// Folding it into the powerset instead would invent combinations the job
+    /// never speaks about ("a mover with no Motion") and report them as gaps.
+    fn matches(&self, subset: &BTreeSet<&str>, common: &BTreeSet<String>) -> bool {
+        self.with
+            .iter()
+            .all(|c| common.contains(c) || subset.contains(c.as_str()))
             && self.without.iter().all(|c| !subset.contains(c.as_str()))
     }
 }
@@ -108,13 +116,22 @@ pub(crate) fn check_partition(module: &Module, diags: &mut Vec<Diagnostic>) {
         for q in crate::walk::queries_in_block(&s.body) {
             for t in &q.terms {
                 match t {
-                    QTerm::With(p) => {
+                    // READING A COMPONENT IS A FILTER. `query<&mut Boss>` selects
+                    // ONLY entities carrying `Boss` - the constraint is the same
+                    // as `+Boss`, written differently. Counting only `+`/`!` made
+                    // the check blind to every partition the game actually uses:
+                    // a creature system bound `&Boss`, a player system bound
+                    // `&Player`, and both were reported as claiming every entity.
+                    QTerm::With(p) | QTerm::Read(p) | QTerm::Write(p) => {
                         with.insert(p.joined());
                     }
                     QTerm::Without(p) => {
                         without.insert(p.joined());
                     }
-                    _ => {}
+                    // `Entity` is not a component, and an OPTIONAL term
+                    // constrains nothing - an entity is selected whether it has
+                    // the component or not, so it cannot partition anything.
+                    QTerm::Entity | QTerm::OptRead(_) | QTerm::OptWrite(_) => {}
                 }
             }
         }
@@ -131,9 +148,18 @@ pub(crate) fn check_partition(module: &Module, diags: &mut Vec<Diagnostic>) {
         if systems.len() < 2 {
             continue;
         }
+        // What every implementation requires is the job's SUBJECT, not a
+        // capability that distinguishes them. Leaving it in the powerset would
+        // ask about entities the job does not address at all.
+        let common: BTreeSet<String> = systems
+            .iter()
+            .map(|f| f.with.clone())
+            .reduce(|a, b| a.intersection(&b).cloned().collect())
+            .unwrap_or_default();
         let caps: BTreeSet<String> = systems
             .iter()
             .flat_map(|f| f.with.iter().chain(f.without.iter()).cloned())
+            .filter(|c| !common.contains(c))
             .collect();
         let caps: Vec<&str> = caps.iter().map(|s| s.as_str()).collect();
 
@@ -164,7 +190,10 @@ pub(crate) fn check_partition(module: &Module, diags: &mut Vec<Diagnostic>) {
                 .filter(|(i, _)| mask & (1 << i) != 0)
                 .map(|(_, c)| *c)
                 .collect();
-            let hit: Vec<&Filter> = systems.iter().filter(|f| f.matches(&subset)).collect();
+            let hit: Vec<&Filter> = systems
+                .iter()
+                .filter(|f| f.matches(&subset, &common))
+                .collect();
             match hit.len() {
                 1 => {}
                 0 => {

@@ -150,3 +150,78 @@ fn two_unfiltered_implementations_claim_every_entity() {
          its absence: {e:?}"
     );
 }
+
+/// READING A COMPONENT IS A FILTER, and until it counted as one the check was
+/// blind to the only kind of partition this game writes: its systems select by
+/// binding `&Boss` or `&Player`, not by `+`/`!`.
+///
+/// This is the POSITIVE case - a read term taking part in a real partition.
+/// `&Boss` beside `!Boss`, both over the same subject, selects every entity
+/// exactly once.
+#[test]
+fn a_read_term_can_partition() {
+    let e = errors(
+        "component Blow { n: i64 }
+         component Boss { k: i64 }
+         system creature_blow() stage(FixedUpdate) job(blow) {
+             for (x, b) in query<&mut Blow, &Boss> { x.n = b.k }
+         }
+         system player_blow() stage(FixedUpdate) job(blow) after(creature_blow) {
+             for x in query<&mut Blow, !Boss> { x.n = 1 }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        !e.iter()
+            .any(|m| m.contains("claims") || m.contains("handles")),
+        "a read term in a real partition was reported as a fork: {e:?}"
+    );
+}
+
+/// And IDENTITY components do NOT partition, however natural the split reads.
+///
+/// `&Boss` beside `&Player` looks like "creatures here, the player there", but
+/// nothing says an entity cannot be both, so one is claimed twice and an entity
+/// that is neither is dropped. It is `+Walker` beside `+Flyer` wearing different
+/// clothes - which is what the game would have to answer for before `job(blow)`
+/// could go on its two blade-resolvers.
+#[test]
+fn two_identity_reads_are_not_a_partition() {
+    let e = errors(
+        "component Blow { n: i64 }
+         component Boss { k: i64 }
+         component Player { k: i64 }
+         system creature_blow() stage(FixedUpdate) job(blow) {
+             for (x, b) in query<&mut Blow, &Boss> { x.n = b.k }
+         }
+         system player_blow() stage(FixedUpdate) job(blow) after(creature_blow) {
+             for (x, p) in query<&mut Blow, &Player> { x.n = p.k }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        e.iter().any(|m| m.contains("Boss + Player")),
+        "an entity carrying both must be reported as claimed twice: {e:?}"
+    );
+}
+
+/// An OPTIONAL term constrains nothing - an entity is selected whether it has
+/// the component or not - so it cannot partition anything.
+#[test]
+fn an_optional_term_does_not_partition() {
+    let e = errors(
+        "component Pose { f: i64 }
+         component Hat  { n: i64 }
+         system a() stage(FixedUpdate) job(pose) {
+             for (p, h) in query<&mut Pose, ?&Hat> { p.f = 1 }
+         }
+         system b() stage(FixedUpdate) job(pose) after(a) {
+             for p in query<&mut Pose> { p.f = 2 }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        e.iter().any(|m| m.contains("claims every entity")),
+        "an optional term is not a partition and must not read as one: {e:?}"
+    );
+}
