@@ -466,6 +466,114 @@ fn qualified_values_that_do_exist_are_left_alone() {
     );
 }
 
+/// The SAME hole, for every qualified shape the two-segment guard could not see.
+///
+/// `report_unknown_qualified_value` was written for `mod::CONST` and refused to
+/// look at anything that was not exactly two segments long, or whose prefix
+/// named a type. Five more shapes went straight past it to the backend and died
+/// there as "unsupported path expression in JIT" - no line, no column, and only
+/// if you ran it, which is the failure the two-segment case was fixed to stop.
+///
+/// Measured before the fix, all of these reported "no errors" from `check` and
+/// then refused to compile:
+///
+///   * `Side::Nope` - a misspelled variant of a real enum.
+///   * `m::E::Nope` - the same, through a module.
+///   * `a::Flag::Up` - a path THROUGH a name that is not there.
+///   * `a::b::MISSING` - a missing const two modules down.
+///
+/// A variant list is the one closed set this pass holds, so a name absent from
+/// it is wrong with no third possibility; everywhere else the rule is the same
+/// one the two-segment case used - complain only about a prefix something else
+/// is demonstrably qualified with.
+#[test]
+fn a_misspelled_variant_is_caught() {
+    let errs = errors(
+        "enum Side { Left, Right }
+         fn main() { let s = Side::Nope }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("enum `Side` has no variant `Nope`")),
+        "a misspelled variant must be reported, got {errs:?}"
+    );
+
+    let errs = errors(
+        "mod m { enum E { A, B } }
+         fn main() { let x = m::E::Nope }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("enum `m::E` has no variant `Nope`")),
+        "a misspelled variant of a module's enum must be reported, got {errs:?}"
+    );
+}
+
+#[test]
+fn a_path_through_a_name_that_is_not_there_is_caught() {
+    // `Flag` is declared at TOP level, so `a::Flag` names nothing at all - and
+    // the message points at the module that does exist rather than at the whole
+    // path, because that is where the first missing name is.
+    let errs = errors(
+        "enum Flag { Up, Down }
+         mod a { fn f() -> i64 { 1 } }
+         fn main() { let f = a::Flag::Up }",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("module `a` has no `Flag`")),
+        "a path through a missing name must be reported, got {errs:?}"
+    );
+}
+
+#[test]
+fn a_missing_const_two_modules_down_is_caught() {
+    let errs = errors(
+        "mod a { mod b { const N: i64 = 1 } }
+         fn main() { let x = a::b::MISSING }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("module `a::b` has no value `MISSING`")),
+        "a missing const in a nested module must be reported, got {errs:?}"
+    );
+}
+
+/// And the deeper shapes that DO exist must stay silent, which is the half that
+/// decides whether the rule above is usable at all.
+#[test]
+fn deeper_qualified_values_that_do_exist_are_left_alone() {
+    let errs = errors(
+        "mod m { enum E { A, B } }
+         fn main() { let x = m::E::A }",
+    );
+    assert!(
+        errs.is_empty(),
+        "a real variant of a module's enum errored, got {errs:?}"
+    );
+
+    let errs = errors(
+        "mod a { mod b { const N: i64 = 1 } }
+         fn main() { let x = a::b::N }",
+    );
+    assert!(
+        errs.is_empty(),
+        "a real const two modules down errored, got {errs:?}"
+    );
+
+    // AN ASSOCIATED ITEM ON A TYPE stays silent on purpose: this pass does not
+    // hold the associated-const table, so it cannot tell a missing one from a
+    // present one. `P::NOPE` is refused by the backend and that is a gap in the
+    // backend, not a name this pass may call wrong.
+    let errs = errors(
+        "struct P { x: i64 }
+         fn main() { let x = P::NOPE }",
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("has no")),
+        "an associated item was guessed at, got {errs:?}"
+    );
+}
+
 /// An undefined variable must be caught by the checker, not by the backend.
 ///
 /// This used to pass `check` and then fail as "unknown variable `x` in JIT" - no

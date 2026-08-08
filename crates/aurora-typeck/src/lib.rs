@@ -1504,37 +1504,89 @@ impl Typeck {
     /// a type, and a trait path are all excluded before that test is reached,
     /// so a false error would need a module that shares a name with a type.
     fn report_unknown_qualified_value(&mut self, p: &aurora_ast::Path) {
-        if self.in_shader || self.lenient_names > 0 || p.segments.len() != 2 {
+        if self.in_shader || self.lenient_names > 0 || p.segments.len() < 2 {
             return;
         }
-        let prefix = &p.segments[0].ident.name;
-        let name = &p.segments[1].ident.name;
-        let joined = format!("{prefix}::{name}");
+        let joined = p.joined();
         if self.consts.contains(&joined)
             || self.fns.contains_key(&joined)
             || self.user_types.contains(&joined)
             || self.imported.contains(&joined)
-            || self.user_types.contains(prefix)
-            || self.imported.contains(prefix)
             || aurora_ast::is_builtin(&joined)
         {
             return;
         }
-        // Is `prefix` a module at all? Only complain if something else lives in
-        // it. Flattening has already mangled every module member to `mod::name`,
-        // so this is the only evidence a module ever existed.
-        let prefix_dots = format!("{prefix}::");
-        let inhabited = self.fns.keys().any(|k| k.starts_with(&prefix_dots))
-            || self.consts.iter().any(|k| k.starts_with(&prefix_dots))
-            || self.user_types.iter().any(|k| k.starts_with(&prefix_dots));
-        if !inhabited {
+        let Some((head, tail)) = p.split_tail() else {
+            return;
+        };
+
+        // THE ENUM CASE, and it is the only one where this pass knows the WHOLE
+        // set. A variant list is closed, so a name that is not in it is wrong -
+        // there is no third possibility to be lenient about. `Side::Nope` used
+        // to reach the backend and die there as an unsupported path.
+        if let Some(def) = self.enums.get(&head) {
+            if !def.variants.iter().any(|v| v.name == tail) {
+                self.diags.push(
+                    Diagnostic::error(format!("enum `{head}` has no variant `{tail}`"))
+                        .with_code("E0314")
+                        .primary(p.span, "not a variant of that enum"),
+                );
+            }
             return;
         }
-        self.diags.push(
-            Diagnostic::error(format!("module `{prefix}` has no value `{name}`"))
-                .with_code("E0314")
-                .primary(p.span, "not a const or function in that module"),
-        );
+
+        // A TYPE'S associated item. This pass does not hold the assoc-const
+        // table, so it cannot tell a missing one from a present one and says
+        // nothing rather than guessing - the same leniency the single-segment
+        // reporter extends to a fn used as a value.
+        if self.user_types.contains(&head)
+            || self.imported.contains(&head)
+            || self.user_types.contains(&p.segments[0].ident.name)
+            || self.imported.contains(&p.segments[0].ident.name)
+        {
+            return;
+        }
+
+        // WHICH MODULE IS THE PATH ACTUALLY IN? The longest prefix something
+        // else is qualified with. Flattening has already mangled every module
+        // member to `mod::name`, so that is the only evidence a module ever
+        // existed, and the segment straight after it is the one that names
+        // nothing. Nothing known to be a module means nothing to say.
+        for k in (1..p.segments.len()).rev() {
+            let prefix = p.segments[..k]
+                .iter()
+                .map(|s| s.ident.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            let dots = format!("{prefix}::");
+            let inhabited = self.fns.keys().any(|k| k.starts_with(&dots))
+                || self.consts.iter().any(|k| k.starts_with(&dots))
+                || self.user_types.iter().any(|k| k.starts_with(&dots));
+            if !inhabited {
+                continue;
+            }
+            let next = &p.segments[k].ident.name;
+            // The last segment is the value being read; anything earlier is a
+            // type or a module that would have to exist for the rest of the path
+            // to mean anything.
+            let (what, note) = if k + 1 == p.segments.len() {
+                (
+                    format!("module `{prefix}` has no value `{next}`"),
+                    "not a const or function in that module",
+                )
+            } else {
+                (
+                    format!("module `{prefix}` has no `{next}`"),
+                    "nothing of that name in that module",
+                )
+            };
+            self.diags.push(
+                Diagnostic::error(what)
+                    .with_code("E0314")
+                    .primary(p.span, note),
+            );
+            return;
+        }
     }
 
     /// Report a bare name that resolves to no value at all.
