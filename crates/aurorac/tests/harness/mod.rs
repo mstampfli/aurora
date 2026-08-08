@@ -9,6 +9,13 @@
 //! It lives here rather than in one of the suites because there are two of them
 //! and there must not be two harnesses. `cli.rs` tests the driver's own failure
 //! modes; `stdlib_behaviour.rs` tests the prelude by running it.
+//!
+//! A shared test module is compiled INTO EACH test binary separately, so a
+//! function only one suite calls is genuinely dead code in the other one. The
+//! allow below is for that and only that - it is not cover for a helper nobody
+//! calls at all, which the suites would stop referencing and nothing would
+//! notice.
+#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

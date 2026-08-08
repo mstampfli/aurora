@@ -12,57 +12,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Serializes the tests that run a REAL `aurorac build`.
-///
-/// `build` stages its object at `target/aurora-build/<stem>.obj` and links it by
-/// `cargo build -p aurora-exe`, whose output is the single
-/// `target/release/aurora-exe`. Both are shared, and both of these programs are
-/// called `main.aur`, so two builds at once overwrite each other's object and
-/// each other's binary: one test then runs the other test's program. That is a
-/// limitation of the driver, not of these tests - it would bite two developers
-/// building in one checkout too - so until `build` stages per-invocation
-/// artifacts, the suite takes them one at a time.
-fn build_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
+// THE HARNESS IS SHARED, and this suite is one of the two the module was put
+// there for. It had a private copy of `build_lock`, `program`, `aurorac` and
+// `aurorac_in` - identical to the harness's, which is how a second copy starts
+// and how the harness's own three functions came to read as dead code.
+mod harness;
+use harness::{aurorac, aurorac_in, build_lock, program};
 
-/// Write a throwaway multi-file program to its own temp directory and return the
-/// path of its entry file. `files[0]` is the entry.
-fn program(tag: &str, files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("aurora_cli_{}_{tag}", std::process::id()));
-    // Fresh every run, so a stale file cannot mask a failure.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    for (name, src) in files {
-        std::fs::write(dir.join(name), src).expect("write module file");
-    }
-    dir.join(files[0].0)
-}
-
-/// Run `aurorac <cmd> <entry>`. Headless, so nothing can try to open a window.
-fn aurorac(cmd: &str, entry: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_aurorac"))
-        .args([cmd, entry.to_str().unwrap()])
-        .env("AURORA_HEADLESS", "1")
-        .output()
-        .expect("run aurorac")
-}
-
-/// Run `aurorac <cmd> <entry>` from INSIDE the program's own directory.
-///
-/// Manifest dependencies are resolved relative to the working directory, so a test about them
-/// has to stand where the manifest is.
-fn aurorac_in(cmd: &str, dir: &Path, entry: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_aurorac"))
-        .args([cmd, entry])
-        .current_dir(dir)
-        .env("AURORA_HEADLESS", "1")
-        .output()
-        .expect("run aurorac")
-}
-
-/// A program of two manifest modules, where `a` reaches into `b`. `a_deps` is what `a` declares.
 fn dep_program(tag: &str, a_deps: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("aurora_dep_{}_{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
