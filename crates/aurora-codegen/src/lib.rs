@@ -1707,11 +1707,38 @@ fn lower(
     let mut system_order = Vec::new();
     let mut system_conds: Vec<Option<String>> = Vec::new();
     let mut system_list: Vec<(&aurora_ast::SystemDecl, String)> = Vec::new();
+    // (thunk key, the system it wraps, the state it restricts to)
+    let mut thunks: Vec<(String, String, i64)> = Vec::new();
     for item in &module.items {
         if let ItemKind::System(s) = &item.kind {
             let key = format!("system#{}", s.name.name);
             declare(jmod, &mut fns, &key, vec![], Cty::I64)?;
-            system_order.push(key.clone());
+            // AN `on_enter` SYSTEM IS SCHEDULED THROUGH A THUNK.
+            //
+            // The thunk sets the query restriction, calls the system, and clears
+            // it. Registering the THUNK here rather than the system means every
+            // way a system can be invoked is bracketed by construction - the
+            // fixed schedule's array, a parallel layer, and the direct call
+            // codegen emits for a single-system layer are all just "call what
+            // `system_order` gave you". Threading a restriction argument through
+            // instead would have meant changing two host ABIs and remembering
+            // three call sites, and forgetting the third is invisible: those
+            // systems would keep running every tick.
+            //
+            // It also cannot leak. The clear runs in the CALLER of the system
+            // body, so an early `return` inside that body - which would defeat
+            // bracketing from within - cannot carry the restriction into
+            // whatever runs next on the thread.
+            let scheduled = match on_enter_key(s, &enums) {
+                Some(state) => {
+                    let tkey = format!("system#{}#on_enter", s.name.name);
+                    declare(jmod, &mut fns, &tkey, vec![], Cty::I64)?;
+                    thunks.push((tkey.clone(), key.clone(), state));
+                    tkey
+                }
+                None => key.clone(),
+            };
+            system_order.push(scheduled);
             system_conds.push(aurora_ast::run_condition(s));
             system_list.push((s, key));
         }
@@ -1882,7 +1909,55 @@ fn lower(
         jmod.clear_context(&mut ctx);
     }
 
+    // The `on_enter` thunks: restrict, run, clear.
+    for (tkey, target, state) in &thunks {
+        set_sig(&mut ctx, &*jmod, &[], &Cty::I64, p);
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            b.seal_block(entry);
+            let enter = jmod.declare_func_in_func(env.hosts["restrict_enter"], b.func);
+            let kv = b.ins().iconst(types::I64, *state);
+            b.ins().call(enter, &[kv]);
+            let sysf = jmod.declare_func_in_func(env.fns[target].id, b.func);
+            b.ins().call(sysf, &[]);
+            let clear = jmod.declare_func_in_func(env.hosts["restrict_clear"], b.func);
+            b.ins().call(clear, &[]);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().return_(&[zero]);
+            b.finalize();
+        }
+        let id = env.fns[tkey].id;
+        jmod.define_function(id, &mut ctx)
+            .map_err(|e| format!("define `{tkey}`: {e}"))?;
+        jmod.clear_context(&mut ctx);
+    }
+
     Ok((env, failed))
+}
+
+/// The state key an `on_enter` system restricts to, if it declares one.
+///
+/// `None` for every other system, which is what keeps the thunk - and its two
+/// host calls per tick - off the systems that do not need it.
+fn on_enter_key(s: &aurora_ast::SystemDecl, enums: &HashMap<String, EnumLayout>) -> Option<i64> {
+    for sched in &s.schedule {
+        let aurora_ast::SysSched::OnEnter(p) = sched else {
+            continue;
+        };
+        let (ety, variant) = p.split_tail()?;
+        // A state the check would have refused: no enum, or no such variant.
+        // Silently not restricting would be the worst of both - the system would
+        // run every tick - but this is unreachable in a program that passed
+        // `check`, and codegen is not where that diagnostic belongs.
+        let layout = enums.get(&ety)?;
+        layout.variants.iter().position(|v| v.name == variant)?;
+        return Some(comp_id(&format!("{ety}::{variant}")));
+    }
+    None
 }
 
 fn import(jmod: &mut dyn Module, name: &str, params: &[Type], ret: Option<Type>) -> FuncId {
