@@ -574,6 +574,110 @@ fn deeper_qualified_values_that_do_exist_are_left_alone() {
     );
 }
 
+/// An ASSOCIATED FUNCTION CALL has a type, and the checker knew it all along.
+///
+/// `T::f(..)` is not in `self.fns` - impl items live in `self.methods`, keyed by
+/// receiver and name - so it fell through every arm of `infer_call` and took a
+/// fresh type variable. A fresh variable unifies with anything, which is the
+/// same costume the method-call and variant-call holes wore:
+///
+///     let n: i64 = P::make(5)     // `make` returns P. Reported no errors.
+///     takes_int(P::make(1))       // a struct where an integer belongs.
+///     E::first() as i64           // printed the enum's ADDRESS as a number,
+///                                 // while `E::A as i64` was correctly refused.
+///
+/// The backend could not compile any of these either, so the hole was invisible
+/// until associated functions were made callable at all.
+#[test]
+fn an_associated_functions_return_type_is_checked() {
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { fn make(v: i64) -> P { P { x: v } } }
+         fn main() { let n: i64 = P::make(5) }",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("expected `i64`, found `P`")),
+        "an associated function's return type must be checked, got {errs:?}"
+    );
+}
+
+#[test]
+fn an_associated_functions_arguments_are_checked() {
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { fn make(v: i64) -> P { P { x: v } } }
+         fn main() { let p = P::make(\"nope\") }",
+    );
+    assert!(
+        !errs.is_empty(),
+        "a wrong associated-function argument must be reported"
+    );
+
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { fn make(v: i64) -> P { P { x: v } } }
+         fn main() { let p = P::make(1, 2) }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("expects 1 argument(s), found 2")),
+        "the arity of an associated function must be checked, got {errs:?}"
+    );
+}
+
+/// The mirror of calling an associated function with a receiver: a METHOD named
+/// without one. It used to check clean and then fail in the backend as "cannot
+/// find function `P::get`".
+#[test]
+fn a_method_called_without_a_receiver_is_reported() {
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { fn get(&self) -> i64 { self.x } }
+         fn main() { let n = P::get() }",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("takes a receiver")),
+        "a method called without a receiver must be reported, got {errs:?}"
+    );
+}
+
+/// And the shapes that are CORRECT must stay silent - including the one my own
+/// missing-variant rule broke the moment associated functions started working:
+/// `E::first()` is an item hanging off the enum, not a variant that has gone.
+#[test]
+fn correct_associated_calls_are_left_alone() {
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { fn make(v: i64) -> P { P { x: v } } fn get(&self) -> i64 { self.x } }
+         fn main() { let n = P::make(5).get() }",
+    );
+    assert!(
+        errs.is_empty(),
+        "a correct associated call errored: {errs:?}"
+    );
+
+    let errs = errors(
+        "enum E { A, B }
+         impl E { fn first() -> E { E::A } }
+         fn main() { let e = E::first() }",
+    );
+    assert!(
+        errs.is_empty(),
+        "an associated function on an enum was read as a missing variant: {errs:?}"
+    );
+
+    // And a genuine typo on that same enum is still caught.
+    let errs = errors(
+        "enum E { A, B }
+         impl E { fn first() -> E { E::A } }
+         fn main() { let e = E::Nope }",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("has no variant `Nope`")),
+        "a real missing variant stopped being reported, got {errs:?}"
+    );
+}
+
 /// An undefined variable must be caught by the checker, not by the backend.
 ///
 /// This used to pass `check` and then fail as "unknown variable `x` in JIT" - no

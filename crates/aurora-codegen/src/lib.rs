@@ -408,6 +408,13 @@ struct Env {
     const_stack: std::cell::RefCell<std::collections::HashSet<String>>,
     /// (receiver type, method name) -> compiled function key.
     methods: HashMap<(String, String), String>,
+    /// (receiver type, name) -> compiled key, for an ASSOCIATED function.
+    ///
+    /// Deliberately not the same map as `methods`: these answer two different
+    /// questions - what `x.f()` dispatches to, and what `T::f()` calls - and a
+    /// single table would let each form reach the other's items, which is the
+    /// one thing the presence of `self` decides.
+    assoc_fns: HashMap<(String, String), String>,
     /// Closure expression span -> lambda-lifted function name.
     closures: HashMap<aurora_span::Span, String>,
     /// Lambda name -> ordered captured variable names.
@@ -1354,6 +1361,7 @@ fn lower(
     let mut fns: HashMap<String, FnInfo> = HashMap::new();
     let mut extern_fns: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut methods: HashMap<(String, String), String> = HashMap::new();
+    let mut assoc_fns: HashMap<(String, String), String> = HashMap::new();
     let mut compile_list: Vec<(&aurora_ast::FnDecl, String, Option<Cty>)> = Vec::new();
 
     let declare = |jmod: &mut dyn Module,
@@ -1509,13 +1517,26 @@ fn lower(
                     let aurora_ast::AssocKind::Fn(f) = &it.kind else {
                         continue;
                     };
-                    if !matches!(f.params.first(), Some(aurora_ast::Param::SelfParam { .. }))
-                        || f.body.is_none()
-                    {
+                    if f.body.is_none() {
                         continue;
                     }
-                    // self is the first param; then the normal params.
-                    let mut p = vec![self_cty.clone()];
+                    // A METHOD takes `self` first; an ASSOCIATED FUNCTION does
+                    // not, and one without it used to be skipped here entirely -
+                    // never declared, never compiled. `P::make(5)` then reported
+                    // "cannot find function `P::make`" from the BACKEND, for a
+                    // program `check` had accepted, because the checker holds
+                    // both in one table and only this half of the compiler
+                    // treated them as different kinds of item. They are the same
+                    // item with one fewer parameter.
+                    let takes_self =
+                        matches!(f.params.first(), Some(aurora_ast::Param::SelfParam { .. }));
+                    // self is the first param, when there is one; then the
+                    // normal params.
+                    let mut p = if takes_self {
+                        vec![self_cty.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     for prm in &f.params {
                         if let aurora_ast::Param::Normal { ty, .. } = prm {
                             p.push(fix_enums(ty_to_cty(&ty.kind), &enum_names));
@@ -1525,10 +1546,20 @@ fn lower(
                         Some(t) => fix_enums(ty_to_cty(&t.kind), &enum_names),
                         None => Cty::I64,
                     };
+                    // ONE key format for both, because `T::f` names one
+                    // function however it is written. Which TABLE it lands in is
+                    // what decides how it may be called: a method answers
+                    // `x.f()` and an associated function answers `T::f()`, and
+                    // neither may answer the other's form.
                     let key = format!("{recv}#{}", f.name.name);
                     declare(jmod, &mut fns, &key, p, r)?;
-                    methods.insert((recv.clone(), f.name.name.clone()), key.clone());
-                    compile_list.push((f, key, Some(self_cty.clone())));
+                    if takes_self {
+                        methods.insert((recv.clone(), f.name.name.clone()), key.clone());
+                        compile_list.push((f, key, Some(self_cty.clone())));
+                    } else {
+                        assoc_fns.insert((recv.clone(), f.name.name.clone()), key.clone());
+                        compile_list.push((f, key, None));
+                    }
                 }
             }
             _ => {}
@@ -1691,6 +1722,7 @@ fn lower(
         consts,
         const_stack: std::cell::RefCell::new(std::collections::HashSet::new()),
         methods,
+        assoc_fns,
         closures,
         lambda_captures,
         closure_sigs: std::cell::RefCell::new(HashMap::new()),
@@ -4867,7 +4899,24 @@ fn tr_call(
     // THE ONE PLACE THIS RULE IS SPELLED. It used to be written out here and
     // approximated in two others, which is how `infer_cty` came to look up a
     // qualified call by its last segment and type it as i64.
-    let name = p.joined();
+    let mut name = p.joined();
+    // AN ASSOCIATED FUNCTION is declared under `{recv}#{name}`, so the joined
+    // path never finds it. Rewriting the name here rather than at the call below
+    // means the arity check, the sret handling and the argument marshalling all
+    // see an ordinary function and need to know nothing about impls.
+    //
+    // The receiver is whatever the impl's self type is called after flattening,
+    // and every way of writing the path arrives at exactly that: `P::make` at
+    // top level, `P::make` inside P's own module (which the flattener rewrites
+    // to the single segment `m::P`), and `m::P::make` from outside all split to
+    // the same head.
+    if !env.fns.contains_key(&name) {
+        if let Some((head, tail)) = p.split_tail() {
+            if let Some(key) = env.assoc_fns.get(&(head, tail.to_string())) {
+                name = key.clone();
+            }
+        }
+    }
 
     // ONE ARITY GUARD, for every builtin the table can describe.
     //

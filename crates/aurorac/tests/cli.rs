@@ -214,9 +214,27 @@ const UNKNOWN_CALLEE_IN_HELPER: &str =
 /// compile, and a multi-segment callee is not resolved by the type checker. So
 /// this reaches codegen clean and fails there, in a helper rather than in
 /// `main`: exactly the shape that used to be stubbed away in silence.
+/// A program that TYPE-CHECKS and that the backend cannot lower.
+///
+/// Both halves matter: it has to get past `check` to reach codegen at all, and
+/// codegen has to refuse it, or the tests below are testing nothing.
+///
+/// SUCH AN EXAMPLE IS ALWAYS A MOVING TARGET, and this one has already moved
+/// once. It used to be `C::make(4)` - an associated function - which was not a
+/// designed limitation at all but a gap: the declaration loop skipped impl items
+/// that take no `self`, so the function was never compiled. Closing that gap
+/// made this program run, and these tests went red for the right reason.
+///
+/// What it uses now is a limitation the fn-value shims state deliberately: a
+/// function whose return travels by an sret pointer cannot be passed as a value,
+/// because the closure convention has no slot for it. Whoever lifts that will
+/// see these two tests fail, and the answer then is the same as it was here -
+/// find a construct the backend still refuses, not a way to keep this one
+/// broken.
 const HELPER_THE_BACKEND_CANNOT_LOWER: &str = "struct C { v: i64 }\n\
-     impl C { fn make(v: i64) -> C { C { v: v } } }\n\
-     fn helper() -> i64 { let c = C::make(4); c.v }\n\
+     fn make(v: i64) -> C { C { v: v } }\n\
+     fn apply(f: fn(i64) -> C, v: i64) -> C { f(v) }\n\
+     fn helper() -> i64 { let c = apply(make, 4); c.v }\n\
      fn main() { println(\"main ran\") }";
 
 /// The headline bug: a non-`main` function that fails to compile was replaced
@@ -245,7 +263,7 @@ fn run_refuses_a_program_whose_helper_failed_to_compile() {
         "the error must name the function: {stderr}"
     );
     assert!(
-        stderr.contains("C::make"),
+        stderr.contains("make"),
         "the error must say why the function failed: {stderr}"
     );
 }
@@ -268,10 +286,7 @@ fn build_refuses_a_program_whose_helper_failed_to_compile() {
         stderr.contains("helper"),
         "the error must name the function: {stderr}"
     );
-    assert!(
-        stderr.contains("C::make"),
-        "the error must say why: {stderr}"
-    );
+    assert!(stderr.contains("make"), "the error must say why: {stderr}");
 }
 
 /// The unresolved-name form of the same bug reaches the type checker first, so

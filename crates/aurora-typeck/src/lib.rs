@@ -1295,6 +1295,45 @@ impl Typeck {
             }
         }
 
+        // `T::f(..)` - AN ASSOCIATED FUNCTION, which is not in `self.fns`:
+        // impl items live in `self.methods`, keyed by receiver and name. So this
+        // call used to fall through every arm below and take a fresh type
+        // variable, which unifies with anything - `let n: i64 = P::make(5)` on a
+        // `-> P` associated function reported no errors, and `E::first() as i64`
+        // printed the enum's address as a number. That is the same defect the
+        // method-call and variant-call arms exist to close, in the one shape the
+        // backend could not compile at all until it was taught to.
+        if let ExprKind::Path(p) = &callee.kind {
+            if let Some((head, tail)) = p.split_tail() {
+                if let Some(def) = self.methods.get(&(head.clone(), tail.to_string())).cloned() {
+                    if def.takes_self {
+                        // The mirror of `x.new()` on an associated function: this
+                        // one names a real method and simply has no receiver to
+                        // call it on.
+                        self.diags.push(
+                            Diagnostic::error(format!(
+                                "`{head}::{tail}` takes a receiver, so it is called as `x.{tail}(..)`"
+                            ))
+                            .with_code("E0327")
+                            .primary(p.span, "method called without a receiver"),
+                        );
+                        return Ty::Error;
+                    }
+                    let subst = self.nominal_subst(&head, &[]);
+                    return self.check_impl_call(
+                        &head,
+                        tail,
+                        &def,
+                        subst,
+                        args,
+                        &arg_tys,
+                        p.span,
+                        "associated function argument",
+                    );
+                }
+            }
+        }
+
         // A BUILTIN's return type comes from the ABI table.
         //
         // Without this, every value derived from a builtin call was a fresh type
@@ -1359,9 +1398,10 @@ impl Typeck {
             } else {
                 self.report_unknown_qualified_callee(p);
                 // Only when it genuinely names a function. An enum variant
-                // (`Opt::Some`) or a trait path is not in `self.fns`, so it falls
-                // through untouched; an associated function IS, and checking its
-                // arity is right.
+                // (`Opt::Some`), a trait path and an ASSOCIATED FUNCTION are not
+                // in `self.fns` and fall through untouched - the associated one
+                // is checked by the arm above, which is where this comment used
+                // to claim, wrongly, that `self.fns` held it.
                 let joined = p.joined();
                 if self.fns.contains_key(&joined) {
                     Some(joined)
@@ -1525,7 +1565,12 @@ impl Typeck {
         // there is no third possibility to be lenient about. `Side::Nope` used
         // to reach the backend and die there as an unsupported path.
         if let Some(def) = self.enums.get(&head) {
-            if !def.variants.iter().any(|v| v.name == tail) {
+            // An `impl` may hang associated items off an enum, and `E::first()`
+            // is one of those rather than a variant that has gone missing. The
+            // methods table holds both kinds under the same key, so this is the
+            // whole difference between a typo and a constructor.
+            let is_assoc = self.methods.contains_key(&(head.clone(), tail.to_string()));
+            if !is_assoc && !def.variants.iter().any(|v| v.name == tail) {
                 self.diags.push(
                     Diagnostic::error(format!("enum `{head}` has no variant `{tail}`"))
                         .with_code("E0314")
@@ -1981,20 +2026,50 @@ impl Typeck {
         }
         // The impl's parameters come from the RECEIVER's arguments; anything
         // the method declares of its own is fresh per call.
-        let mut subst = self.nominal_subst(&name, &recv_args);
+        let subst = self.nominal_subst(&name, &recv_args);
+        self.check_impl_call(
+            &name,
+            &method.name,
+            &def,
+            subst,
+            args,
+            arg_tys,
+            span,
+            "method argument",
+        )
+    }
+
+    /// Check a call against an impl item's signature, and answer its return type.
+    ///
+    /// Shared by `x.m(..)` and `T::f(..)`, which differ ONLY in where the impl's
+    /// type parameters come from: a receiver supplies them, an associated
+    /// function has no receiver to supply them and takes fresh ones. Everything
+    /// after that - arity, argument types, the substituted return - is one rule,
+    /// and two copies of it would be two rules the day one of them is corrected.
+    #[allow(clippy::too_many_arguments)]
+    fn check_impl_call(
+        &mut self,
+        name: &str,
+        fname: &str,
+        def: &MethodDef,
+        mut subst: HashMap<String, Ty>,
+        args: &[aurora_ast::Arg],
+        arg_tys: &[(Span, Ty)],
+        span: Span,
+        what: &'static str,
+    ) -> Ty {
         for g in &def.generics {
             subst.entry(g.clone()).or_insert_with(|| self.cx.fresh());
         }
         let params: Vec<Ty> = def.params.iter().map(|p| subst_ty(p, &subst)).collect();
         if params.len() == arg_tys.len() {
             for (i, (param, (_, actual))) in params.iter().zip(arg_tys).enumerate() {
-                self.expect_expr(&args[i].value, param, actual, "method argument");
+                self.expect_expr(&args[i].value, param, actual, what);
             }
         } else {
             self.diags.push(
                 Diagnostic::error(format!(
-                    "`{name}::{}` expects {} argument(s), found {}",
-                    method.name,
+                    "`{name}::{fname}` expects {} argument(s), found {}",
                     params.len(),
                     arg_tys.len()
                 ))
