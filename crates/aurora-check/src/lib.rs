@@ -51,6 +51,7 @@ mod escape;
 mod externs;
 mod moves;
 mod owns;
+mod partition;
 mod refs;
 mod regions;
 mod resolve;
@@ -69,6 +70,7 @@ pub fn check(module: &Module) -> Vec<Diagnostic> {
     ecs::check_queries_and_schedule(module, &mut diags);
     clocks::check_clocks(module, &mut diags);
     owns::check_owners(module, &mut diags);
+    partition::check_partition(module, &mut diags);
     moves::check_moves(module, &mut diags);
     regions::check_regions(module, &mut diags);
     escape::check_escapes(module, &mut diags);
