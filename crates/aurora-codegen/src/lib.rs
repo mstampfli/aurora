@@ -1514,6 +1514,26 @@ fn lower(
                     Cty::Struct(recv.clone())
                 };
                 for it in &im.items {
+                    // AN ASSOCIATED CONST is an impl item too, and it was being
+                    // dropped on the floor exactly as an associated function was
+                    // - `impl P { const N: i64 = 41 }` parsed, checked clean, and
+                    // then died in the backend as "unsupported path expression in
+                    // JIT" when `P::N` was read.
+                    //
+                    // It needs no table of its own and no new lowering. `consts`
+                    // is keyed by the MANGLED name, and the path arm that reads a
+                    // const already asks it for `p.joined()` - so registering it
+                    // under `T::N` is the whole fix, and every way of writing the
+                    // path arrives there: `P::N` at top level, `P::N` inside P's
+                    // own module (which the flattener rewrites to the single
+                    // segment `m::P`), and `m::P::N` from outside.
+                    //
+                    // The JOINED self type rather than its last segment, because
+                    // that is what the use site joins to.
+                    if let aurora_ast::AssocKind::Const(c) = &it.kind {
+                        consts.insert(format!("{}::{}", p.joined(), c.name.name), c.value.clone());
+                        continue;
+                    }
                     let aurora_ast::AssocKind::Fn(f) = &it.kind else {
                         continue;
                     };

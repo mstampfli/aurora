@@ -440,6 +440,37 @@ impl Typeck {
         let prev_self = self.cur_self_ty.take();
         self.cur_self_ty = Some(self.resolve_ty(&i.self_ty));
         for it in &i.items {
+            // AN ASSOCIATED CONST, registered under the same spellings the
+            // methods below use and under the name the USE SITE joins to, which
+            // is how `P::N` finds it without a table of its own.
+            //
+            // Annotated or not: an unannotated one takes the type of its value,
+            // exactly as a top-level const does, and leaving that case out would
+            // have left `P::N` looking like a name that is not there - a false
+            // error for the consts nobody thought to annotate.
+            if let AssocKind::Const(c) = &it.kind {
+                let ty = match &c.ty {
+                    Some(ann) => Some(self.resolve_ty(ann)),
+                    None => {
+                        self.lenient_names += 1;
+                        let t = self.infer(&c.value);
+                        self.lenient_names -= 1;
+                        if is_unknown(&t) {
+                            None
+                        } else {
+                            Some(t)
+                        }
+                    }
+                };
+                for k in &keys {
+                    let named = format!("{k}::{}", c.name.name);
+                    self.consts.insert(named.clone());
+                    if let Some(t) = &ty {
+                        self.const_tys.insert(named, t.clone());
+                    }
+                }
+                continue;
+            }
             let AssocKind::Fn(f) = &it.kind else { continue };
             let fn_gens: Vec<String> = f.generics.iter().map(|g| g.name.name.clone()).collect();
             let inner = self.enter_generics(fn_gens.iter().cloned());
@@ -1580,15 +1611,32 @@ impl Typeck {
             return;
         }
 
-        // A TYPE'S associated item. This pass does not hold the assoc-const
-        // table, so it cannot tell a missing one from a present one and says
-        // nothing rather than guessing - the same leniency the single-segment
-        // reporter extends to a fn used as a value.
-        if self.user_types.contains(&head)
-            || self.imported.contains(&head)
-            || self.user_types.contains(&p.segments[0].ident.name)
-            || self.imported.contains(&p.segments[0].ident.name)
-        {
+        // AN IMPORTED type's items are declared somewhere this pass cannot see,
+        // so they are still left alone.
+        if self.imported.contains(&head) || self.imported.contains(&p.segments[0].ident.name) {
+            return;
+        }
+
+        // A TYPE'S associated item, which this pass CAN judge now. An associated
+        // const is in `consts` and was matched by the joined name above; an
+        // associated function or a method is in `methods`. A name that is
+        // neither is not there - which is what `P::NOPE` was, silently, for as
+        // long as this arm returned rather than looked.
+        //
+        // A trait-qualified path is not caught here and must not be: `user_types`
+        // holds structs and enums only, so `Speak::speak` falls past this to the
+        // module walk, finds no module, and stays silent.
+        if self.user_types.contains(&head) {
+            if !self.methods.contains_key(&(head.clone(), tail.to_string())) {
+                self.diags.push(
+                    Diagnostic::error(format!("type `{head}` has no associated item `{tail}`"))
+                        .with_code("E0314")
+                        .primary(p.span, "not an associated const or function of that type"),
+                );
+            }
+            return;
+        }
+        if self.user_types.contains(&p.segments[0].ident.name) {
             return;
         }
 

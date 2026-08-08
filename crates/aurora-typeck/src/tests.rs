@@ -560,17 +560,102 @@ fn deeper_qualified_values_that_do_exist_are_left_alone() {
         "a real const two modules down errored, got {errs:?}"
     );
 
-    // AN ASSOCIATED ITEM ON A TYPE stays silent on purpose: this pass does not
-    // hold the associated-const table, so it cannot tell a missing one from a
-    // present one. `P::NOPE` is refused by the backend and that is a gap in the
-    // backend, not a name this pass may call wrong.
+    // AN ASSOCIATED ITEM ON A TYPE used to stay silent here, and this comment
+    // used to say it was deliberate: the pass held no associated-const table, so
+    // it could not tell a missing item from a present one. It holds one now, and
+    // `P::NOPE` is reported - see `a_missing_associated_item_is_caught`.
+    //
+    // What is STILL left alone is an imported type, whose items are declared
+    // somewhere this pass cannot see, and a trait-qualified path: `user_types`
+    // holds structs and enums only.
+    let errs = errors(
+        "trait Speak { fn speak(&self) -> i64 }
+         struct Dog { n: i64 }
+         impl Speak for Dog { fn speak(&self) -> i64 { self.n } }
+         fn main() { let f = Speak::speak }",
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("has no")),
+        "a trait-qualified path was read as a missing item, got {errs:?}"
+    );
+}
+
+/// AN ASSOCIATED CONST is an impl item that parsed, checked clean, and then died
+/// in the backend as "unsupported path expression in JIT" - the same shape the
+/// associated FUNCTION had, and found by probing it.
+///
+/// It needs no table of its own in either half: `consts` is keyed by the mangled
+/// name and the path arm already asks for `p.joined()`, so registering it under
+/// `T::N` is the whole of it. Every way of writing the path arrives there.
+#[test]
+fn an_associated_const_resolves_and_carries_its_type() {
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { const N: i64 = 41 }
+         fn main() { let n = P::N + 1 }",
+    );
+    assert!(errs.is_empty(), "a real associated const errored: {errs:?}");
+
+    // And it is TYPED, not merely resolved.
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { const N: i64 = 41 }
+         fn main() { let s: str = P::N }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("expected `str`, found `i64`")),
+        "an associated const's type must be checked, got {errs:?}"
+    );
+
+    // An UNANNOTATED one takes the type of its value, exactly as a top-level
+    // const does. Leaving this out would report the consts nobody annotated as
+    // names that are not there.
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { const NAMED = 7 }
+         fn main() { let n = P::NAMED }",
+    );
+    assert!(
+        errs.is_empty(),
+        "an unannotated associated const errored: {errs:?}"
+    );
+
+    // On an ENUM, and through a module from outside it.
+    let errs = errors(
+        "enum E { A, B }
+         impl E { const LIMIT: i64 = 9 }
+         mod m { struct Q { y: i64 } impl Q { const DEPTH: i64 = 3 } }
+         fn main() { let n = E::LIMIT + m::Q::DEPTH }",
+    );
+    assert!(
+        errs.is_empty(),
+        "an associated const on an enum or through a module errored: {errs:?}"
+    );
+}
+
+/// And the half that closes: a type's associated item that is not there.
+#[test]
+fn a_missing_associated_item_is_caught() {
+    let errs = errors(
+        "struct P { x: i64 }
+         impl P { const N: i64 = 1 }
+         fn main() { let x = P::NOPE }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("type `P` has no associated item `NOPE`")),
+        "a missing associated item must be reported, got {errs:?}"
+    );
+
+    // A type with no impl at all is the same answer.
     let errs = errors(
         "struct P { x: i64 }
          fn main() { let x = P::NOPE }",
     );
     assert!(
-        !errs.iter().any(|e| e.contains("has no")),
-        "an associated item was guessed at, got {errs:?}"
+        errs.iter().any(|e| e.contains("has no associated item")),
+        "a missing item on a type with no impl must be reported, got {errs:?}"
     );
 }
 
