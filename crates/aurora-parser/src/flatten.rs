@@ -333,6 +333,12 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
                     // `query<&mut Body>` must produce the same mangled name, or
                     // two modules' `Body` fuse into one owner.
                     aurora_ast::SysSched::Owns(p) => rewrite_path(p, cx),
+                    // A VARIANT IS A TYPE'S, so it mangles with the type. The
+                    // enum/variant split is what `rewrite_path` already does for
+                    // any `Enum::Variant`, and getting it wrong here would make
+                    // `on_enter(Phase::Active)` name a phase of a different
+                    // module's `Phase`.
+                    aurora_ast::SysSched::OnEnter(p) => rewrite_path(p, cx),
                     // THE JOB NAME IS GLOBAL, and that is the whole point of
                     // it. `sim::move` and `boss::move` both declaring `job(move)`
                     // is exactly the drift the census exists to make visible, so

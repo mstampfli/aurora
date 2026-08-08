@@ -462,6 +462,19 @@ pub enum SysSched {
     /// split across a getter and a setter. A declaration has no such blind spot:
     /// the write is either the owner's or it is refused.
     Owns(Path),
+    /// `on_enter(Phase::Active)` - run this system for an entity on the tick its
+    /// state ENTERS the named variant, and not on the ticks it stays there.
+    ///
+    /// It exists to keep identity out of effect bodies. Without it, the first
+    /// line of every effect system is `if act.current == Roll`, which is a
+    /// system asking WHO it is running for - the exact shape a job's second
+    /// implementation grows out of. With it, the kind lives in the declaration
+    /// where a lint can see it, and the body only ever knows its own phase.
+    ///
+    /// The path names an ENUM VARIANT, so it is mangled per module like
+    /// `Owns(Path)` and unlike `Job(Ident)`: a variant is a type's, and a type
+    /// belongs to the module that declared it.
+    OnEnter(Path),
 }
 
 #[derive(Clone, Debug, PartialEq)]
