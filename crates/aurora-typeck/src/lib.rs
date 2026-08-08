@@ -195,6 +195,9 @@ struct MethodDef {
     /// Does it take a receiver? An associated function (`fn new() -> Self`) is
     /// not callable as `x.new()`.
     takes_self: bool,
+    /// Is that receiver `&mut self`? A method that mutates cannot be reached
+    /// through a shared reference - see `check_method_through_shared`.
+    self_mut: bool,
 }
 
 impl Typeck {
@@ -478,6 +481,10 @@ impl Typeck {
                 .params
                 .iter()
                 .any(|p| matches!(p, Param::SelfParam { .. }));
+            let self_mut = f
+                .params
+                .iter()
+                .any(|p| matches!(p, Param::SelfParam { mutable: true, .. }));
             let params: Vec<Ty> = f
                 .params
                 .iter()
@@ -501,6 +508,7 @@ impl Typeck {
                 ret,
                 generics,
                 takes_self,
+                self_mut,
             };
             for k in &keys {
                 self.methods
@@ -756,18 +764,83 @@ impl Typeck {
     /// Only a write THROUGH the reference is refused. Rebinding the local itself
     /// (`h = other`) mutates nobody else's memory, so it is left alone.
     fn check_assign_through_shared(&mut self, place: &Expr) {
-        // Walk to the root of the place expression. Written as `if let` rather
-        // than a `match` on purpose: a new catch-all match over `ExprKind` is a
-        // census violation, and this only cares about the three ways a place
-        // nests.
+        let Some((name, ty)) = self.shared_ref_root(place, true) else {
+            return;
+        };
+        let Ty::Ref {
+            mutable: false,
+            inner,
+        } = self.cx.resolve_deep(&ty)
+        else {
+            return;
+        };
+        let what = inner.display();
+        self.diags.push(
+            Diagnostic::error(format!(
+                "cannot assign through `{name}`, which is a shared reference"
+            ))
+            .with_code("E0331")
+            .primary(place.span, "this writes through a `&` binding")
+            .note(format!(
+                "declare it `&mut {what}` - a shared borrow is what tells the \
+                 scheduler that two systems touching `{what}` may run at once"
+            )),
+        );
+    }
+
+    /// The OTHER way a shared reference gets written through: a `&mut self`
+    /// method called on it.
+    ///
+    /// Passing the reference to a `&mut T` parameter is already refused, by the
+    /// ordinary argument check - `&Health` does not unify with `&mut Health`.
+    /// The method form had no such check, so `o.c.bump()` on a `&Holder` bound
+    /// by `query<&Holder>` mutated it in silence, and the whole of E0331 could be
+    /// walked around by wrapping the write in a method. That matters here rather
+    /// than in theory: this codebase's timers are methods, and `start`,
+    /// `cancel` and `start_for` all take `&mut self`.
+    fn check_method_through_shared(&mut self, recv: &Expr, method: &str, span: Span) {
+        // No field step is required. `o.bump()` on a `&T` binding is the
+        // violation by itself, where an assignment needs `o.field = ..` because
+        // rebinding `o` mutates nobody.
+        let Some((name, ty)) = self.shared_ref_root(recv, false) else {
+            return;
+        };
+        let Ty::Ref {
+            mutable: false,
+            inner,
+        } = self.cx.resolve_deep(&ty)
+        else {
+            return;
+        };
+        let what = inner.display();
+        self.diags.push(
+            Diagnostic::error(format!(
+                "cannot call `{method}`, which takes `&mut self`, on `{name}`"
+            ))
+            .with_code("E0331")
+            .primary(span, "this mutates through a `&` binding")
+            .note(format!(
+                "declare it `&mut {what}` - a shared borrow is what tells the \
+                 scheduler that two systems touching `{what}` may run at once"
+            )),
+        );
+    }
+
+    /// The root binding of a place expression, and its type.
+    ///
+    /// Written as `if let` rather than a `match` on purpose: a new catch-all
+    /// match over `ExprKind` is a census violation, and this only cares about
+    /// the three ways a place nests. `require_step` asks whether the expression
+    /// had to go THROUGH the reference to count.
+    fn shared_ref_root(&mut self, place: &Expr, require_step: bool) -> Option<(String, Ty)> {
         let mut cur = place;
-        let mut through_ref = false;
+        let mut stepped = false;
         loop {
             if let ExprKind::Field { base, .. } = &cur.kind {
-                through_ref = true;
+                stepped = true;
                 cur = base;
             } else if let ExprKind::Index { base, .. } = &cur.kind {
-                through_ref = true;
+                stepped = true;
                 cur = base;
             } else if let ExprKind::Paren(inner) = &cur.kind {
                 cur = inner;
@@ -775,37 +848,18 @@ impl Typeck {
                 break;
             }
         }
-        if !through_ref {
-            return;
+        if require_step && !stepped {
+            return None;
         }
         let ExprKind::Path(p) = &cur.kind else {
-            return;
+            return None;
         };
         if !p.is_single() {
-            return;
+            return None;
         }
-        let name = &p.segments[0].ident.name;
-        let Some(ty) = self.lookup(name) else {
-            return;
-        };
-        if let Ty::Ref {
-            mutable: false,
-            inner,
-        } = self.cx.resolve_deep(&ty)
-        {
-            let what = inner.display();
-            self.diags.push(
-                Diagnostic::error(format!(
-                    "cannot assign through `{name}`, which is a shared reference"
-                ))
-                .with_code("E0331")
-                .primary(place.span, "this writes through a `&` binding")
-                .note(format!(
-                    "declare it `&mut {what}` - a shared borrow is what tells the \
-                     scheduler that two systems touching `{what}` may run at once"
-                )),
-            );
-        }
+        let name = p.segments[0].ident.name.clone();
+        let ty = self.lookup(&name)?;
+        Some((name, ty))
     }
 
     // --- diagnostics ---------------------------------------------------------
@@ -1385,7 +1439,7 @@ impl Typeck {
             let recv = self.infer(base);
             self.lenient_names -= 1;
             if let aurora_ast::FieldAccess::Named(m) = field {
-                return self.infer_method_call(&recv, m, args, &arg_tys, callee.span);
+                return self.infer_method_call(&recv, base, m, args, &arg_tys, callee.span);
             }
             return Ty::Error;
         }
@@ -2115,6 +2169,7 @@ impl Typeck {
     fn infer_method_call(
         &mut self,
         recv: &Ty,
+        recv_expr: &Expr,
         method: &aurora_ast::Ident,
         args: &[aurora_ast::Arg],
         arg_tys: &[(Span, Ty)],
@@ -2149,6 +2204,11 @@ impl Typeck {
                 .with_code("E0327")
                 .primary(span, "call it as `{name}::{method}(..)`"),
             );
+        }
+        // A method that takes `&mut self` mutates its receiver, so it is a write
+        // and the receiver has to be one you may write through.
+        if def.self_mut {
+            self.check_method_through_shared(recv_expr, &method.name, span);
         }
         // The impl's parameters come from the RECEIVER's arguments; anything
         // the method declares of its own is fresh per call.

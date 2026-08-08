@@ -77,8 +77,70 @@ fn two_readers_that_both_write() {
 }
 
 // ---------------------------------------------------------------------------
+// RED - the same write, wrapped in a method
+//
+// Passing the reference to a `&mut T` PARAMETER is already refused by the
+// ordinary argument check (`&Health` does not unify with `&mut Health`). The
+// method form was the way around all of it.
+// ---------------------------------------------------------------------------
+
+const M: &str = "struct Ctr { n: i64 }\n\
+                 impl Ctr {\n\
+                   fn bump(&mut self) { self.n = self.n + 1 }\n\
+                   fn read(&self) -> i64 { self.n }\n\
+                 }\n\
+                 component Holder { c: Ctr }\n";
+
+#[test]
+fn mut_method_on_shared_param() {
+    let errs = errors(&format!("{M}fn f(o: &Holder) {{ o.c.bump() }}\n"));
+    assert!(has(&errs, "E0331"), "{errs:?}");
+}
+
+#[test]
+fn mut_method_on_shared_query_binding() {
+    let errs = errors(&format!(
+        "{M}system s() stage(FixedUpdate) {{ for o in query<&Holder> {{ o.c.bump() }} }}\n"
+    ));
+    assert!(has(&errs, "E0331"), "{errs:?}");
+}
+
+/// Directly on the binding, with no field step - `o.bump()` is the violation by
+/// itself, where an assignment needs `o.field = ..`.
+#[test]
+fn mut_method_directly_on_shared_binding() {
+    let errs = errors(
+        "struct Ctr { n: i64 }\n\
+         impl Ctr { fn bump(&mut self) { self.n = self.n + 1 } }\n\
+         fn f(c: &Ctr) { c.bump() }\n",
+    );
+    assert!(has(&errs, "E0331"), "{errs:?}");
+}
+
+// ---------------------------------------------------------------------------
 // CONTROL - a checker that refused every write would pass the RED half
 // ---------------------------------------------------------------------------
+
+/// A `&self` method reads. Refusing this would make shared references useless.
+#[test]
+fn shared_method_on_shared_binding_is_fine() {
+    let errs = errors(&format!("{M}fn f(o: &Holder) -> i64 {{ o.c.read() }}\n"));
+    assert!(!has(&errs, "E0331"), "{errs:?}");
+}
+
+#[test]
+fn mut_method_on_mut_binding_is_fine() {
+    let errs = errors(&format!("{M}fn f(o: &mut Holder) {{ o.c.bump() }}\n"));
+    assert!(!has(&errs, "E0331"), "{errs:?}");
+}
+
+#[test]
+fn mut_method_on_owned_local_is_fine() {
+    let errs = errors(&format!(
+        "{M}fn f() {{ let mut o = Holder {{ c: Ctr {{ n: 0 }} }}\n o.c.bump() }}\n"
+    ));
+    assert!(!has(&errs, "E0331"), "{errs:?}");
+}
 
 #[test]
 fn mut_param_still_writes() {
