@@ -240,14 +240,18 @@ fn infer_param_cty(name: &str, e: &Expr, scope: &HashMap<String, Cty>, env: &Env
         }
         ExprKind::Call { callee, args, .. } => {
             if let ExprKind::Path(p) = &callee.kind {
-                if p.segments.len() == 1 {
-                    if let Some(info) = env.fns.get(&p.segments[0].ident.name) {
-                        for (i, a) in args.iter().enumerate() {
-                            if is_p(&a.value) {
-                                if let Some(t) = info.params.get(i) {
-                                    if t.is_scalar() {
-                                        return Some(t.clone());
-                                    }
+                // `Path::joined` and not the first segment: module flattening
+                // mangles a module's function into the SINGLE name `m::half`,
+                // so a lookup that reads one segment of a qualified path can
+                // never find it. A single-segment path joins to itself, so this
+                // is the same answer for a plain name and an answer at all for
+                // a qualified one.
+                if let Some(info) = env.fns.get(&p.joined()) {
+                    for (i, a) in args.iter().enumerate() {
+                        if is_p(&a.value) {
+                            if let Some(t) = info.params.get(i) {
+                                if t.is_scalar() {
+                                    return Some(t.clone());
                                 }
                             }
                         }
@@ -337,8 +341,16 @@ fn infer_cty(e: &Expr, scope: &HashMap<String, Cty>, env: &Env) -> Option<Cty> {
         },
         ExprKind::Call { callee, .. } => {
             if let ExprKind::Path(p) = &callee.kind {
-                let name = &p.segments.last()?.ident.name;
-                if let Some(info) = env.fns.get(name) {
+                // THE WHOLE PATH, joined the way the call itself resolves it.
+                //
+                // This read the LAST segment, which finds a plain `half()` and
+                // never `m::half()` - module flattening mangles that into one
+                // name. The miss was silent and it was not a missing answer, it
+                // was a WRONG one: both callers fall back to `i64`, so a
+                // closure returning a module's `f64` handed back its bit
+                // pattern as an integer, and `loop { break m::half(5.0) }`
+                // truncated 2.5 to 2. Neither is an error anywhere.
+                if let Some(info) = env.fns.get(&p.joined()) {
                     return Some(info.ret.clone());
                 }
             }
@@ -3114,12 +3126,7 @@ fn tr_expr(
             // Enum unit-variant `Enum::Variant`, or a const reached through a
             // module path (`m::NAME`) from outside that module.
             let Some((enm, idx)) = env.enum_variant(p) else {
-                let joined = p
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
+                let joined = p.joined();
                 if env.consts.contains_key(&joined) {
                     return tr_const(m, b, l, env, &joined);
                 }
@@ -3547,18 +3554,7 @@ fn tr_struct(
     // the flattened, mangled layout key - exactly like a module-qualified call. Taking only the
     // last segment dropped the module prefix, so a struct defined in one module could not be
     // constructed from another ("unknown struct").
-    let name = if path.segments.len() > 1 {
-        path.segments
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::")
-    } else {
-        path.segments
-            .first()
-            .map(|s| s.ident.name.clone())
-            .unwrap_or_default()
-    };
+    let name = path.joined();
     let layout = env
         .structs
         .get(&name)
@@ -3686,12 +3682,7 @@ fn const_int(env: &Env, e: &Expr, depth: u32) -> Option<i64> {
     match &e.kind {
         ExprKind::Int(v, _) => i64::try_from(*v).ok(),
         ExprKind::Path(p) => {
-            let joined = p
-                .segments
-                .iter()
-                .map(|s| s.ident.name.as_str())
-                .collect::<Vec<_>>()
-                .join("::");
+            let joined = p.joined();
             const_int(env, env.consts.get(&joined)?, depth + 1)
         }
         ExprKind::Unary(UnOp::Neg, inner) => const_int(env, inner, depth + 1)?.checked_neg(),
@@ -4242,13 +4233,7 @@ fn tr_query_loop(
     // missed the field layout - a hard error - and hashed to a different
     // `comp_id`, so the query would have matched no entity and quietly iterated
     // nothing had the layout lookup happened to succeed.
-    let comp_name_of = |p: &aurora_ast::Path| {
-        p.segments
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::")
-    };
+    let comp_name_of = |p: &aurora_ast::Path| p.joined();
     let mut required: Vec<String> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
     let mut data: Vec<Option<String>> = Vec::new(); // Some(comp) or None=Entity
@@ -4459,7 +4444,8 @@ fn tr_query_loop(
     Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64))
 }
 
-/// Positional binding names from a for/match pattern.
+// `pattern_names` - positional binding names from a for/match pattern - moved
+// to `aurora-ast`, which documents it at the definition.
 
 /// Counting loop with an incrementing `var` while `cmp(var, end())` holds.
 // The first four parameters are the backend's context (module, builder,
@@ -4751,21 +4737,15 @@ fn tr_call(
         return Ok(Term::Val(ptr, Cty::Enum(enm)));
     }
 
-    // A multi-segment path is a module-qualified call (`math::square`); join the
-    // segments with `::` to match the flattened, mangled function name. A single
-    // segment is a plain name (and the only form builtins/print take).
-    let name = if p.segments.len() > 1 {
-        p.segments
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::")
-    } else {
-        p.segments
-            .first()
-            .map(|s| s.ident.name.to_string())
-            .unwrap_or_default()
-    };
+    // A multi-segment path is a module-qualified call (`math::square`); joining
+    // the segments with `::` matches the flattened, mangled function name. A
+    // single segment is a plain name (and the only form builtins/print take),
+    // and joins to itself, so `Path::joined` covers both without a branch.
+    //
+    // THE ONE PLACE THIS RULE IS SPELLED. It used to be written out here and
+    // approximated in two others, which is how `infer_cty` came to look up a
+    // qualified call by its last segment and type it as i64.
+    let name = p.joined();
 
     // ONE ARITY GUARD, for every builtin the table can describe.
     //
@@ -6650,21 +6630,7 @@ fn ty_to_cty(kind: &TypeKind) -> Cty {
             // A struct/enum type: use the FULL module-qualified path (joined with `::`) so it
             // matches the flattened, mangled layout key (e.g. `world::World`). Primitives are
             // always unqualified, so they're matched on the last segment above.
-            _ => {
-                let joined = if p.segments.len() > 1 {
-                    p.segments
-                        .iter()
-                        .map(|s| s.ident.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::")
-                } else {
-                    p.segments
-                        .last()
-                        .map(|s| s.ident.name.clone())
-                        .unwrap_or_default()
-                };
-                Cty::Struct(joined)
-            }
+            _ => Cty::Struct(p.joined()),
         },
         TypeKind::Dyn(p) => Cty::Dyn(
             p.segments
@@ -6694,12 +6660,7 @@ fn ty_to_cty(kind: &TypeKind) -> Cty {
             let n = match len.as_ref().map(|e| &e.kind) {
                 Some(ExprKind::Int(v, _)) => *v as usize,
                 Some(ExprKind::Path(path)) => {
-                    let joined = path
-                        .segments
-                        .iter()
-                        .map(|seg| seg.ident.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::");
+                    let joined = path.joined();
                     ty_const_len(&joined)
                 }
                 _ => 0,
@@ -6949,10 +6910,11 @@ fn fn_abi(f: &aurora_ast::FnDecl) -> (Vec<Cty>, Cty) {
     (params, ret)
 }
 
-/// Names a closure body references that it must capture from the enclosing
-/// scope: free single-name references minus params, minus names bound inside the
-/// body, minus the `exclude` set (top-level fns + builtins).
-// `closure_captures`, `refs_and_binds` and `pattern_names` moved to `aurora-ast`.
+// `closure_captures`, `refs_and_binds` and `pattern_names` moved to
+// `aurora-ast`, which documents each at its definition: the names a closure body
+// references and must capture from the enclosing scope, being the free
+// single-name references minus params, minus names bound inside the body, minus
+// the `exclude` set (top-level fns + builtins).
 //
 // The CHECKER needs the same answer, to refuse a capturing closure that would
 // outlive the frame its environment lives on - and a second copy of "what does

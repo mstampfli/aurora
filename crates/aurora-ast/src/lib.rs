@@ -69,10 +69,26 @@ impl Path {
     /// THE FLATTENER MANGLES A DECLARATION TO `module::Name`, so the joined path
     /// IS the name the declaration carries afterwards. Reading only the last
     /// segment therefore turns two modules' same-named types into ONE type -
-    /// which is the collision module flattening exists to prevent, and it has
-    /// now been fixed three times in three places (`arena::Meshes` read as bare
-    /// `Meshes` in `convert.rs`, and a `query<&mut sim::Body>` binding read as
-    /// bare `Body`). This is the one place that answers the question.
+    /// which is the collision module flattening exists to prevent - or finds
+    /// nothing at all and falls back to a default.
+    ///
+    /// Where that has already happened, because the list is the argument for
+    /// this being a method rather than a rule each caller reimplements:
+    ///
+    ///   * `arena::Meshes` read as bare `Meshes` in `convert.rs`.
+    ///   * a `query<&mut sim::Body>` binding read as bare `Body`.
+    ///   * `after(sim::tick)` matched on `tick`, which would order a system
+    ///     against a same-named system in some other module.
+    ///   * a struct built from another module ("unknown struct `World`").
+    ///   * and the one that did not fail loudly: `infer_cty` typed a call by its
+    ///     last segment, so a closure returning a module's `f64` handed back the
+    ///     bit pattern as an integer and `loop { break m::half(5.0) }` truncated
+    ///     2.5 to 2. No diagnostic anywhere - the program ran and was wrong.
+    ///
+    /// This is the ONE implementation. Seventeen hand-rolled copies of it were
+    /// folded in here, and the reason they are worth folding rather than leaving
+    /// alone is that every entry above is a copy that was written correctly and
+    /// then found to have a sibling that was not.
     pub fn joined(&self) -> String {
         self.segments
             .iter()

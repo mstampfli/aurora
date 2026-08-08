@@ -37,12 +37,7 @@ pub(crate) fn array_len_of(k: &aurora_ast::ExprKind) -> Option<u64> {
     match k {
         aurora_ast::ExprKind::Int(v, _) => Some(*v as u64),
         aurora_ast::ExprKind::Path(p) => {
-            let joined = p
-                .segments
-                .iter()
-                .map(|s| s.ident.name.as_str())
-                .collect::<Vec<_>>()
-                .join("::");
+            let joined = p.joined();
             const_len(&joined)
         }
         other => {
@@ -128,12 +123,7 @@ pub(crate) fn type_to_ty(t: &Type, cx: &mut InferCtx, scope: &mut TyScope) -> Ty
             // `array_len_of`, in this same file, already joins the segments. Two
             // rules for reading one path, twenty lines apart.
             if p.segments.len() > 1 {
-                let joined = p
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
+                let joined = p.joined();
                 if scope.user.contains(joined.as_str()) {
                     return Ty::Named(joined, args);
                 }

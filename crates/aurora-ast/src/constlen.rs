@@ -23,12 +23,7 @@ pub fn eval_const(k: &ExprKind, known: &HashMap<String, u64>) -> Option<i64> {
     match k {
         ExprKind::Int(v, _) => i64::try_from(*v).ok(),
         ExprKind::Path(p) => {
-            let joined = p
-                .segments
-                .iter()
-                .map(|s| s.ident.name.as_str())
-                .collect::<Vec<_>>()
-                .join("::");
+            let joined = p.joined();
             known.get(&joined).map(|v| *v as i64)
         }
         ExprKind::Unary(UnOp::Neg, inner) => eval_const(&inner.kind, known)?.checked_neg(),

@@ -425,12 +425,7 @@ fn rewrite_path(p: &mut aurora_ast::Path, cx: &Cx) {
             p.segments[0].ident.name = format!("{}::{}", cx.prefix, n);
         }
     } else if cx.submods.contains(&p.segments[0].ident.name) {
-        let joined = p
-            .segments
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
+        let joined = p.joined();
         p.segments[0].ident.name = format!("{}::{}", cx.prefix, joined);
         p.segments.truncate(1);
     } else if p.segments.len() > 1

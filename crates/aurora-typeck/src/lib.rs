@@ -256,7 +256,7 @@ impl Typeck {
         for item in &module.items {
             if let ItemKind::Const(c) = &item.kind {
                 if let Some(ann) = &c.ty {
-                    let t = self.to_ty(ann);
+                    let t = self.resolve_ty(ann);
                     self.const_tys.insert(c.name.name.clone(), t);
                 }
             }
@@ -294,7 +294,7 @@ impl Typeck {
                     if let aurora_ast::StructBody::Named(fields) = &s.body {
                         let fs = fields
                             .iter()
-                            .map(|f| (f.name.name.clone(), self.to_ty(&f.ty)))
+                            .map(|f| (f.name.name.clone(), self.resolve_ty(&f.ty)))
                             .collect();
                         self.structs.insert(s.name.name.clone(), fs);
                         if !s.generics.is_empty() {
@@ -348,12 +348,12 @@ impl Typeck {
                             name: v.name.name.clone(),
                             fields: match &v.data {
                                 aurora_ast::VariantData::Unit => VariantFields::Unit,
-                                aurora_ast::VariantData::Tuple(ts) => {
-                                    VariantFields::Tuple(ts.iter().map(|t| self.to_ty(t)).collect())
-                                }
+                                aurora_ast::VariantData::Tuple(ts) => VariantFields::Tuple(
+                                    ts.iter().map(|t| self.resolve_ty(t)).collect(),
+                                ),
                                 aurora_ast::VariantData::Struct(fs) => VariantFields::Named(
                                     fs.iter()
-                                        .map(|f| (f.name.name.clone(), self.to_ty(&f.ty)))
+                                        .map(|f| (f.name.name.clone(), self.resolve_ty(&f.ty)))
                                         .collect(),
                                 ),
                             },
@@ -427,12 +427,7 @@ impl Typeck {
         // exist. Reading a path by its last segment is the recurring defect in
         // this crate; here the fix is to record BOTH keys rather than to pick.
         let joined = match &i.self_ty.kind {
-            aurora_ast::TypeKind::Path(p) => p
-                .segments
-                .iter()
-                .map(|s| s.ident.name.as_str())
-                .collect::<Vec<_>>()
-                .join("::"),
+            aurora_ast::TypeKind::Path(p) => p.joined(),
             _ => recv.clone(),
         };
         let keys: Vec<String> = if joined == recv {
@@ -443,7 +438,7 @@ impl Typeck {
         let impl_gens: Vec<String> = i.generics.iter().map(|g| g.name.name.clone()).collect();
         let prev = self.enter_generics(impl_gens.iter().cloned());
         let prev_self = self.cur_self_ty.take();
-        self.cur_self_ty = Some(self.to_ty(&i.self_ty));
+        self.cur_self_ty = Some(self.resolve_ty(&i.self_ty));
         for it in &i.items {
             let AssocKind::Fn(f) = &it.kind else { continue };
             let fn_gens: Vec<String> = f.generics.iter().map(|g| g.name.name.clone()).collect();
@@ -456,14 +451,18 @@ impl Typeck {
                 .params
                 .iter()
                 .filter_map(|p| match p {
-                    Param::Normal { ty, .. } => Some(self.to_ty(ty)),
+                    Param::Normal { ty, .. } => Some(self.resolve_ty(ty)),
                     Param::SelfParam { .. } => None,
                 })
                 .collect();
             // `-> Self` is the impl's own type, and it is written constantly by
             // constructors. Resolving it here means a `Self` never escapes the
             // collection pass as an opaque nominal name.
-            let ret = f.ret.as_ref().map(|t| self.to_ty(t)).unwrap_or(Ty::Unit);
+            let ret = f
+                .ret
+                .as_ref()
+                .map(|t| self.resolve_ty(t))
+                .unwrap_or(Ty::Unit);
             let mut generics = impl_gens.clone();
             generics.extend(fn_gens);
             let def = MethodDef {
@@ -484,11 +483,15 @@ impl Typeck {
 
     /// Convert a type annotation AND report it if it names nothing.
     ///
+    /// Named `resolve_` and not `to_`: reporting is a WRITE, and a `to_`
+    /// that takes `&mut self` reads as the cheap pure conversion it is not.
+    /// `convert::type_to_ty` is that conversion, and this is the door.
+    ///
     /// The single door. Every one of the eleven positions that used to call
     /// `convert::type_to_ty` directly goes through here, so an undefined type
     /// cannot slip in via a position somebody forgot - and a new position added
     /// later gets the check by construction rather than by remembering.
-    fn to_ty(&mut self, t: &aurora_ast::Type) -> Ty {
+    fn resolve_ty(&mut self, t: &aurora_ast::Type) -> Ty {
         let mut unknown = Vec::new();
         let ty = {
             let mut scope = convert::TyScope {
@@ -549,11 +552,15 @@ impl Typeck {
             .params
             .iter()
             .filter_map(|p| match p {
-                Param::Normal { ty, .. } => Some(self.to_ty(ty)),
+                Param::Normal { ty, .. } => Some(self.resolve_ty(ty)),
                 Param::SelfParam { .. } => None,
             })
             .collect();
-        let ret = f.ret.as_ref().map(|t| self.to_ty(t)).unwrap_or(Ty::Unit);
+        let ret = f
+            .ret
+            .as_ref()
+            .map(|t| self.resolve_ty(t))
+            .unwrap_or(Ty::Unit);
         self.scope_generics = prev;
         Ty::Fn(params, Box::new(ret))
     }
@@ -601,14 +608,14 @@ impl Typeck {
                 ItemKind::Const(c) => {
                     let value_ty = self.infer(&c.value);
                     if let Some(ann) = &c.ty {
-                        let ann_ty = self.to_ty(ann);
+                        let ann_ty = self.resolve_ty(ann);
                         self.expect_expr(&c.value, &ann_ty, &value_ty, "constant");
                     }
                 }
                 ItemKind::Impl(i) => {
                     let prev = self.enter_generics(i.generics.iter().map(|g| g.name.name.clone()));
                     let prev_self = self.cur_self_ty.take();
-                    self.cur_self_ty = Some(self.to_ty(&i.self_ty));
+                    self.cur_self_ty = Some(self.resolve_ty(&i.self_ty));
                     for it in &i.items {
                         // AND ITS ATTRIBUTES. They used to be dropped by the
                         // parser, so `@vertex fn` inside an `impl` was accepted
@@ -637,7 +644,7 @@ impl Typeck {
         for p in &f.params {
             match p {
                 Param::Normal { name, ty, .. } => {
-                    let t = self.to_ty(ty);
+                    let t = self.resolve_ty(ty);
                     self.cur_params.insert(name.name.clone(), t.clone());
                     self.bind(&name.name, t);
                 }
@@ -661,7 +668,7 @@ impl Typeck {
             }
         }
         // Make the declared return type available to `return expr` checks.
-        let declared_ret = f.ret.as_ref().map(|ret| self.to_ty(ret));
+        let declared_ret = f.ret.as_ref().map(|ret| self.resolve_ty(ret));
         let prev_ret = self.cur_ret.take();
         self.cur_ret = declared_ret.clone();
         let body_ty = self.check_block_no_scope(body);
@@ -678,7 +685,7 @@ impl Typeck {
     fn check_system(&mut self, body: &Block, params: &[aurora_ast::SysParam]) {
         self.push();
         for p in params {
-            let t = self.to_ty(&p.ty);
+            let t = self.resolve_ty(&p.ty);
             self.bind(&p.name.name, t);
         }
         self.check_block_no_scope(body);
@@ -790,7 +797,7 @@ impl Typeck {
     }
 
     fn check_let(&mut self, l: &aurora_ast::LetStmt) {
-        let declared = l.ty.as_ref().map(|t| self.to_ty(t));
+        let declared = l.ty.as_ref().map(|t| self.resolve_ty(t));
         let init_ty = l.init.as_ref().map(|e| (e.span, self.infer(e)));
 
         let bind_ty = match (&declared, &init_ty) {
@@ -885,13 +892,7 @@ impl Typeck {
                         );
                     }
                     ty
-                } else if let Some(t) = self.const_tys.get(
-                    &p.segments
-                        .iter()
-                        .map(|s| s.ident.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::"),
-                ) {
+                } else if let Some(t) = self.const_tys.get(&p.joined()) {
                     // The flattener mangles a module member to `mod::name`, so a
                     // qualified const is one entry in the same table.
                     t.clone()
@@ -917,7 +918,7 @@ impl Typeck {
             }
             ExprKind::Cast(inner, ty) => {
                 let from = self.infer(inner);
-                let to = self.to_ty(ty);
+                let to = self.resolve_ty(ty);
                 self.check_cast(&from, &to, e.span);
                 to
             }
@@ -1062,7 +1063,7 @@ impl Typeck {
                 let mut param_tys = Vec::new();
                 for p in params {
                     if let Param::Normal { name, ty, .. } = p {
-                        let t = self.to_ty(ty);
+                        let t = self.resolve_ty(ty);
                         self.bind(&name.name, t.clone());
                         param_tys.push(t);
                     }
@@ -1361,12 +1362,7 @@ impl Typeck {
                 // (`Opt::Some`) or a trait path is not in `self.fns`, so it falls
                 // through untouched; an associated function IS, and checking its
                 // arity is right.
-                let joined = p
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
+                let joined = p.joined();
                 if self.fns.contains_key(&joined) {
                     Some(joined)
                 } else {
@@ -1601,12 +1597,7 @@ impl Typeck {
     /// same-module literal was rejected. Reading a path by its last segment is
     /// the recurring defect, so it is one function now.
     fn declared_name(&self, path: &aurora_ast::Path) -> String {
-        let joined = path
-            .segments
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
+        let joined = path.joined();
         if self.structs.contains_key(&joined) || self.user_types.contains(&joined) {
             return joined;
         }
@@ -2475,12 +2466,7 @@ impl Typeck {
             // IS one of our enums, the pattern is a typo or another enum's
             // variant - both of which used to match on tag index alone.
             if let Some(scrut_enum) = self.enum_name_of(scrut) {
-                let written = path
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
+                let written = path.joined();
                 self.diags.push(
                     Diagnostic::error(format!("`{written}` is not a variant of `{scrut_enum}`"))
                         .with_code("E0321")

@@ -143,10 +143,10 @@ impl Access {
                 // a different module's `Foe` are different components, and the
                 // layering must not fuse or split systems on a name collision.
                 QTerm::Read(p) | QTerm::OptRead(p) => {
-                    self.reads.insert(joined(p));
+                    self.reads.insert(p.joined());
                 }
                 QTerm::Write(p) | QTerm::OptWrite(p) => {
-                    self.writes.insert(joined(p));
+                    self.writes.insert(p.joined());
                 }
                 // Filters / entity id are not data access.
                 QTerm::With(_) | QTerm::Without(_) | QTerm::Entity => {}
@@ -230,29 +230,9 @@ fn structural_component(e: &Expr) -> Option<String> {
 
 fn callee_name(e: &Expr) -> Option<String> {
     match &e.kind {
-        ExprKind::Path(p) => Some(
-            p.segments
-                .iter()
-                .map(|s| s.ident.name.as_str())
-                .collect::<Vec<_>>()
-                .join("::"),
-        ),
+        ExprKind::Path(p) => Some(p.joined()),
         _ => None,
     }
-}
-
-/// A path written out in full, matching the mangled name flattening gives an item.
-///
-/// Ordering names must join rather than take the last segment: `after(sim::tick)`
-/// names a system called `sim::tick` once modules are flattened, and matching on
-/// `tick` alone would either miss it or, worse, match a same-named system in some
-/// other module.
-fn joined(p: &Path) -> String {
-    p.segments
-        .iter()
-        .map(|s| s.ident.name.as_str())
-        .collect::<Vec<_>>()
-        .join("::")
 }
 
 /// The two ordering sets, kept apart because direction is the whole point.
@@ -266,8 +246,8 @@ fn ordering_of(sys: &SystemDecl) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut before = BTreeSet::new();
     for s in &sys.schedule {
         match s {
-            SysSched::After(ps) => after.extend(ps.iter().map(joined)),
-            SysSched::Before(ps) => before.extend(ps.iter().map(joined)),
+            SysSched::After(ps) => after.extend(ps.iter().map(Path::joined)),
+            SysSched::Before(ps) => before.extend(ps.iter().map(Path::joined)),
             _ => {}
         }
     }
@@ -345,7 +325,7 @@ pub fn stage_of(sys: &SystemDecl) -> String {
 /// module flattening gives a function, or `None` for a system that always runs.
 pub fn run_condition(sys: &SystemDecl) -> Option<String> {
     sys.schedule.iter().find_map(|s| match s {
-        SysSched::RunIf(p) => Some(joined(p)),
+        SysSched::RunIf(p) => Some(p.joined()),
         _ => None,
     })
 }
@@ -359,7 +339,7 @@ pub fn owned_components(sys: &SystemDecl) -> Vec<(String, crate::Span)> {
     sys.schedule
         .iter()
         .filter_map(|s| match s {
-            SysSched::Owns(p) => Some((joined(p), p.span)),
+            SysSched::Owns(p) => Some((p.joined(), p.span)),
             _ => None,
         })
         .collect()
@@ -694,15 +674,17 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Collected<'a>) {
                     }
                 }
                 out.calls.push(name);
-            } else if let ExprKind::Field { field, .. } = &callee.kind {
+            } else if let ExprKind::Field {
+                field: crate::FieldAccess::Named(id),
+                ..
+            } = &callee.kind
+            {
                 // A METHOD. `callee_name` answers `None` for it because the name
                 // alone does not identify a body, so it used to fall off the
                 // graph entirely: a query written inside an impl was invisible
                 // to Â§6.2, and a duration armed inside one was invisible to the
                 // clock check. Recorded by name; see `Collected::methods`.
-                if let crate::FieldAccess::Named(id) = field {
-                    out.methods.push(id.name.clone());
-                }
+                out.methods.push(id.name.clone());
             }
             walk_expr(callee, out);
             for arg in args {

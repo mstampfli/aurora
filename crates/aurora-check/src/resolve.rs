@@ -97,12 +97,7 @@ pub(crate) fn resolve(module: &Module, diags: &mut Vec<Diagnostic>) {
                     // system: `after(sim::guard_tick)` names `sim::guard_tick`.
                     // Resolving on the last segment alone could not find it, and
                     // would have accepted a same-named system in any module.
-                    let named = p
-                        .segments
-                        .iter()
-                        .map(|s| s.ident.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::");
+                    let named = p.joined();
                     if !tables.systems.contains(&named) {
                         diags.push(
                             Diagnostic::error(format!(

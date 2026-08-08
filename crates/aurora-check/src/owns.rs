@@ -104,11 +104,13 @@ fn assigns_plain_field(body: &aurora_ast::Block, boxes: &BTreeSet<String>) -> bo
     impl<'ast> Visitor<'ast> for Find<'_> {
         fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
             if let aurora_ast::ExprKind::Assign(_, lhs, _) = &e.kind {
-                if let aurora_ast::ExprKind::Field { field, .. } = &lhs.kind {
-                    if let aurora_ast::FieldAccess::Named(id) = field {
-                        if !self.boxes.contains(&id.name) {
-                            self.hit = true;
-                        }
+                if let aurora_ast::ExprKind::Field {
+                    field: aurora_ast::FieldAccess::Named(id),
+                    ..
+                } = &lhs.kind
+                {
+                    if !self.boxes.contains(&id.name) {
+                        self.hit = true;
                     }
                 }
             }
@@ -128,13 +130,7 @@ fn query_writes(body: &aurora_ast::Block) -> BTreeSet<String> {
     for q in &found.queries {
         for t in &q.terms {
             if let aurora_ast::QTerm::Write(p) | aurora_ast::QTerm::OptWrite(p) = t {
-                out.insert(
-                    p.segments
-                        .iter()
-                        .map(|s| s.ident.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::"),
-                );
+                out.insert(p.joined());
             }
         }
     }

@@ -134,9 +134,9 @@ fn stored(span: Span, what: &str) -> Diagnostic {
 ///
 /// Two shapes, and they are different questions. A FIELD, a variant field and a
 /// `const` are storage in their own right, so a slice AT that position is
-/// refused. Everything else - a parameter, a return, a `let` annotation, a cast
-/// - may be a slice at the top level and may not CONTAIN one, which is the
-/// `nested_slices` half and applies to every type anywhere in the module.
+/// refused. Everything else - a parameter, a return, a `let` annotation, a
+/// cast - may be a slice at the top level and may not CONTAIN one, which is
+/// the `nested_slices` half and applies to every type anywhere in the module.
 fn storage_positions(module: &Module, diags: &mut Vec<Diagnostic>) {
     struct Nested<'a> {
         diags: &'a mut Vec<Diagnostic>,
@@ -369,12 +369,7 @@ fn from_outliving_storage(e: &Expr, safe: &Safe, sigs: &HashMap<String, Sig>) ->
 /// is mangled to `m::f` by module flattening, so try the joined name first and
 /// the bare one second.
 fn lookup_sig<'a>(p: &aurora_ast::Path, sigs: &'a HashMap<String, Sig>) -> Option<&'a Sig> {
-    let joined = p
-        .segments
-        .iter()
-        .map(|s| s.ident.name.as_str())
-        .collect::<Vec<_>>()
-        .join("::");
+    let joined = p.joined();
     sigs.get(&joined)
         .or_else(|| sigs.get(p.segments.last()?.ident.name.as_str()))
 }

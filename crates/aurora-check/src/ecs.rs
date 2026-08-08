@@ -385,13 +385,7 @@ fn directed_of(sys: &SystemDecl, want_after: bool) -> BTreeSet<String> {
         // module flattening called `sim::tick`, and matching on `tick` alone
         // would miss it, or match a same-named system in another module.
         for p in paths {
-            set.insert(
-                p.segments
-                    .iter()
-                    .map(|s| s.ident.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::"),
-            );
+            set.insert(p.joined());
         }
     }
     set
@@ -407,13 +401,7 @@ fn comp_name(path: &aurora_ast::Path) -> Option<String> {
     if path.segments.is_empty() {
         return None;
     }
-    Some(
-        path.segments
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::"),
-    )
+    Some(path.joined())
 }
 
 /// A single query may not borrow the same component twice when one borrow is
