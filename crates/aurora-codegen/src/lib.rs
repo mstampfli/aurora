@@ -762,18 +762,12 @@ impl Env {
     /// the enum name. A path that names no known enum yields `None`, which leaves
     /// it to be resolved as an ordinary call/path.
     fn enum_variant(&self, path: &aurora_ast::Path) -> Option<(String, usize)> {
-        if path.segments.len() < 2 {
-            return None;
-        }
-        let (var_seg, enum_segs) = path.segments.split_last()?;
-        let enm = enum_segs
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
-        let var = &var_seg.ident.name;
+        // Every segment but the last names the ENUM - `Path::split_tail`, which
+        // also answers `None` for a single segment, since that names no enum for
+        // a variant to hang off.
+        let (enm, var) = path.split_tail()?;
         let layout = self.enums.get(&enm)?;
-        let idx = layout.variants.iter().position(|v| &v.name == var)?;
+        let idx = layout.variants.iter().position(|v| v.name == var)?;
         Some((enm, idx))
     }
 }

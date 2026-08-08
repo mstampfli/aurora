@@ -85,7 +85,7 @@ impl Path {
     ///     bit pattern as an integer and `loop { break m::half(5.0) }` truncated
     ///     2.5 to 2. No diagnostic anywhere - the program ran and was wrong.
     ///
-    /// This is the ONE implementation. Seventeen hand-rolled copies of it were
+    /// This is the ONE implementation. Twenty-two hand-rolled copies of it were
     /// folded in here, and the reason they are worth folding rather than leaving
     /// alone is that every entry above is a copy that was written correctly and
     /// then found to have a sibling that was not.
@@ -95,6 +95,31 @@ impl Path {
             .map(|s| s.ident.name.as_str())
             .collect::<Vec<_>>()
             .join("::")
+    }
+
+    /// Split `E::Variant` - or `m::E::Variant` - into the ITEM's mangled name
+    /// and the name hanging off it.
+    ///
+    /// Every segment but the last names the item, because that is how the
+    /// flattener spells it; the last is a variant or an associated function and
+    /// is not part of the item's name. `None` for a single-segment path, which
+    /// names no item for anything to hang off.
+    ///
+    /// The sibling rule to [`Path::joined`], and it needs saying separately
+    /// because reaching for `joined` here is exactly the mistake: it would fold
+    /// the variant into the enum's name. Two passes wrote this out by hand and
+    /// then disagreed about it.
+    pub fn split_tail(&self) -> Option<(String, &str)> {
+        let (last, rest) = self.segments.split_last()?;
+        if rest.is_empty() {
+            return None;
+        }
+        let head = rest
+            .iter()
+            .map(|s| s.ident.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        Some((head, last.ident.name.as_str()))
     }
 }
 

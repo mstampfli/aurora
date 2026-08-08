@@ -2341,30 +2341,25 @@ impl Typeck {
 
     /// Resolve `E::Variant` (or `mod::E::Variant`) against the enum table.
     ///
-    /// Modelled on `aurora-codegen`'s `Env::enum_variant`, which joins every
-    /// segment but the last - that is how the flattener spells a module's enum -
-    /// with a fallback to the single preceding segment. One rule for reading a
-    /// variant path, not a second one written here.
+    /// `Path::split_tail`, which `aurora-codegen`'s `Env::enum_variant` also
+    /// calls - ONE rule, rather than this doc claiming to be modelled on that
+    /// one. It said so and was wrong: it tried a second candidate, the single
+    /// segment before the variant, which codegen has never had.
+    ///
+    /// Removing it is not a tidy-up. An enum's key is its full mangled path, so
+    /// the joined prefix matches whenever anything does; the extra candidate
+    /// could only ever have fired for a path with two or more segments before
+    /// the variant resolving to a BARE key - that is, `a::E::V` binding to a
+    /// top-level `E` that the path does not name. Codegen would then refuse the
+    /// same program, so the fallback bought a typecheck the backend rejects.
+    ///
+    /// Measured before removing it: the whole gate, 130 test binaries, hit the
+    /// second candidate zero times.
     fn resolve_variant_path(&self, path: &aurora_ast::Path) -> Option<(String, VariantDef)> {
-        if path.segments.len() < 2 {
-            return None;
-        }
-        let (last, rest) = path.segments.split_last()?;
-        let variant = &last.ident.name;
-        let joined = rest
-            .iter()
-            .map(|s| s.ident.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
-        let candidates = [joined, rest.last().map(|s| s.ident.name.clone())?];
-        for enum_name in candidates {
-            if let Some(def) = self.enums.get(&enum_name) {
-                if let Some(v) = def.variants.iter().find(|v| &v.name == variant) {
-                    return Some((enum_name, v.clone()));
-                }
-            }
-        }
-        None
+        let (enum_name, variant) = path.split_tail()?;
+        let def = self.enums.get(&enum_name)?;
+        let v = def.variants.iter().find(|v| v.name == variant)?;
+        Some((enum_name, v.clone()))
     }
 
     /// The enum type a variant of `enum_name` produces, with fresh arguments,
