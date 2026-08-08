@@ -1965,6 +1965,13 @@ fn cmd_clocks(path: &str) -> ExitCode {
             println!("  {name}   reads and writes {comp}");
             println!("      frame: {}", route(path));
         }
+        // COUNTED, like every other section. `shown` decides whether the report
+        // ends by saying it found nothing, and a tier that prints a section about
+        // your code and then lets the report call itself empty is a report that
+        // contradicts its own body - which is what a reader who scans for the
+        // verdict line would believe. Being too coarse to DECIDE is not the same
+        // as having nothing to say.
+        shown += rmw.len();
         println!();
     }
 
@@ -2091,6 +2098,11 @@ fn cmd_clocks(path: &str) -> ExitCode {
         for n in &my_unreached {
             println!("  {n}");
         }
+        // Counted for the same reason the tier above is. On the game this pass
+        // was written for, this list runs to hundreds of names under a heading
+        // that calls them dead code, and the report then ended by saying there
+        // was nothing to report.
+        shown += my_unreached.len();
     }
     if shown == 0 {
         println!("\nnothing to report in `{path}`");
