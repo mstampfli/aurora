@@ -738,6 +738,76 @@ impl Typeck {
         self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
 
+    /// An assignment may not reach its target THROUGH A SHARED REFERENCE.
+    ///
+    /// `&T` versus `&mut T` is exactly what §6.2 race freedom is decided on:
+    /// two systems are ordered only when one of them declares a WRITE, so two
+    /// that both say `query<&T>` are held to be independent and the scheduler
+    /// may run them at the same time. Nothing checked that a declared read WAS
+    /// one. `system a { for h in query<&Health> { h.hp = h.hp + 1 } }` beside an
+    /// identical `b` passed E0202 with no complaint at all - the guarantee was
+    /// being enforced against a declaration the compiler never made the code
+    /// honour, which is the one kind of guarantee that is worse than none.
+    ///
+    /// The same hole let a `&T` FUNCTION PARAMETER be written through, and that
+    /// is where it had already reached real code: poly-souls' `guard_tick` binds
+    /// `&Player` and assigns `p.scramble` twice.
+    ///
+    /// Only a write THROUGH the reference is refused. Rebinding the local itself
+    /// (`h = other`) mutates nobody else's memory, so it is left alone.
+    fn check_assign_through_shared(&mut self, place: &Expr) {
+        // Walk to the root of the place expression. Written as `if let` rather
+        // than a `match` on purpose: a new catch-all match over `ExprKind` is a
+        // census violation, and this only cares about the three ways a place
+        // nests.
+        let mut cur = place;
+        let mut through_ref = false;
+        loop {
+            if let ExprKind::Field { base, .. } = &cur.kind {
+                through_ref = true;
+                cur = base;
+            } else if let ExprKind::Index { base, .. } = &cur.kind {
+                through_ref = true;
+                cur = base;
+            } else if let ExprKind::Paren(inner) = &cur.kind {
+                cur = inner;
+            } else {
+                break;
+            }
+        }
+        if !through_ref {
+            return;
+        }
+        let ExprKind::Path(p) = &cur.kind else {
+            return;
+        };
+        if !p.is_single() {
+            return;
+        }
+        let name = &p.segments[0].ident.name;
+        let Some(ty) = self.lookup(name) else {
+            return;
+        };
+        if let Ty::Ref {
+            mutable: false,
+            inner,
+        } = self.cx.resolve_deep(&ty)
+        {
+            let what = inner.display();
+            self.diags.push(
+                Diagnostic::error(format!(
+                    "cannot assign through `{name}`, which is a shared reference"
+                ))
+                .with_code("E0331")
+                .primary(place.span, "this writes through a `&` binding")
+                .note(format!(
+                    "declare it `&mut {what}` - a shared borrow is what tells the \
+                     scheduler that two systems touching `{what}` may run at once"
+                )),
+            );
+        }
+    }
+
     // --- diagnostics ---------------------------------------------------------
 
     /// Check an expression against a DECLARED type.
@@ -939,6 +1009,7 @@ impl Typeck {
             ExprKind::Assign(_, lhs, rhs) => {
                 let lt = self.infer(lhs);
                 let rt = self.infer(rhs);
+                self.check_assign_through_shared(lhs);
                 // Lenient: only flag when both sides are known and incompatible.
                 if !is_unknown(&self.cx.resolve_deep(&lt))
                     && !is_unknown(&self.cx.resolve_deep(&rt))
