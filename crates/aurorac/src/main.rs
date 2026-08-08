@@ -1300,17 +1300,35 @@ fn cmd_build(path: &str, flags: &[String], rest: &[String]) -> ExitCode {
     // The compiler's own options, from either side of the path.
     let mut out: Option<String> = None;
     let mut opts = aurora_codegen::BuildOpts::release();
+    // ITERATION OR SHIPPING, and the default is shipping.
+    //
+    // Measured on the game this compiler was written for: a rebuild is 12.0s, of
+    // which 0.5s is Aurora compiling the program and 11.5s is cargo relinking the
+    // shim - and 10.8s of THAT is thin LTO re-running over wgpu, rapier,
+    // symphonia and cranelift. The same work, every build, because only the
+    // user's object changed and the object is not part of it.
+    //
+    // Turning it off is not free: the binary grows 22.8MB to 25.8MB and the
+    // runtime library loses its cross-crate inlining, which is frame time in a
+    // game. So it stays on unless asked, and this flag is the ask.
+    let mut fast = false;
     let all: Vec<String> = flags.iter().chain(rest.iter()).cloned().collect();
     let mut i = 0;
     while i < all.len() {
         match all[i].as_str() {
+            "--fast" => {
+                fast = true;
+                i += 1;
+            }
             "-o" | "--output" => {
                 if let Some(v) = all.get(i + 1) {
                     out = Some(v.clone());
                     i += 2;
                     continue;
                 }
-                eprintln!("usage: aurorac build [--debug|--release] [--trace] <file> [-o <out>]");
+                eprintln!(
+                    "usage: aurorac build [--debug|--release] [--trace] [--fast] <file> [-o <out>]"
+                );
                 return ExitCode::from(2);
             }
             other if apply_build_flag(&mut opts, other) => {
@@ -1387,7 +1405,11 @@ fn cmd_build(path: &str, flags: &[String], rest: &[String]) -> ExitCode {
     } else {
         "aurora-exe"
     };
-    let built = root.join("target").join("release").join(exe_name);
+    // One name for both, because the directory cargo writes to IS the profile.
+    // Reading the binary out of `release` after building `release-fast` is the
+    // shape that ships yesterday's binary and blames the compiler.
+    let profile = if fast { "release-fast" } else { "release" };
+    let built = root.join("target").join(profile).join(exe_name);
     let out_path = out.unwrap_or_else(|| {
         if cfg!(windows) {
             format!("{stem}.exe")
@@ -1415,7 +1437,7 @@ fn cmd_build(path: &str, flags: &[String], rest: &[String]) -> ExitCode {
 
     let status = std::process::Command::new("cargo")
         .current_dir(&root)
-        .args(["build", "--release", "-p", "aurora-exe"])
+        .args(["build", "--profile", profile, "-p", "aurora-exe"])
         .env("AURORA_OBJ", &obj_path)
         .status();
     match status {

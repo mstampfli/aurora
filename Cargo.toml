@@ -60,6 +60,22 @@ lto = "thin"
 # Same opt-level, so the timing-sensitive tests (frame_clock, fixed_stage) still
 # measure an optimized build. `debug-assertions` stays on because a test is
 # exactly where an overflow should abort rather than wrap.
+# `aurorac build --fast`: the shipping profile without the link-time optimization.
+#
+# Measured on the game: a rebuild is 12.0s, of which 11.5s is cargo relinking the
+# shim and 10.8s of that is thin LTO re-running across wgpu, rapier, symphonia
+# and cranelift. Nothing in that graph changed - only the user's object did, and
+# the object is not part of LTO - so an iteration build pays ten seconds for a
+# result identical to the last one.
+#
+# It is a REAL trade and that is why it is not the default: without LTO the
+# binary grows 22.8MB to 25.8MB and the runtime loses its cross-crate inlining,
+# which is frame time in a game. Ship with `aurorac build`; iterate with
+# `--fast`.
+[profile.release-fast]
+inherits = "release"
+lto = false
+
 [profile.release-test]
 inherits = "release"
 lto = false

@@ -644,6 +644,60 @@ fn a_built_executable_echoes_its_own_arguments() {
     );
 }
 
+/// `--fast` builds the same program through a profile without link-time
+/// optimization, and the binary still has to WORK.
+///
+/// Measured on the game this compiler was written for: a rebuild is 12.0s, of
+/// which 0.5s is Aurora compiling the program and 11.5s is cargo relinking the
+/// shim - 10.8s of that being thin LTO re-run across wgpu, rapier, symphonia and
+/// cranelift, over a graph in which nothing changed. With `--fast` the same
+/// rebuild is 1.2s.
+///
+/// The failure this guards is not the flag being ignored - it is the flag
+/// working and the binary being read from the wrong place. cargo writes
+/// `--profile release-fast` to `target/release-fast`, so a copy from
+/// `target/release` would ship whatever was built LAST and blame the compiler
+/// for running yesterday's program.
+#[test]
+fn a_fast_build_produces_a_working_executable() {
+    let _lock = build_lock();
+    let entry = program(
+        "fastbuild",
+        &[("main.aur", "fn main() { println(\"fast \" + str(6 * 7)) }")],
+    );
+    let exe = entry.with_file_name(if cfg!(windows) { "fast.exe" } else { "fast" });
+    let build = Command::new(env!("CARGO_BIN_EXE_aurorac"))
+        .args([
+            "build",
+            "--fast",
+            entry.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ])
+        .env("AURORA_HEADLESS", "1")
+        .output()
+        .expect("run aurorac build --fast");
+    assert!(
+        build.status.success(),
+        "fast build failed: {}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let out = Command::new(&exe)
+        .env("AURORA_HEADLESS", "1")
+        .output()
+        .expect("run the fast-built executable");
+    assert!(
+        out.status.success(),
+        "fast exe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+        "fast 42\n"
+    );
+}
+
 // --- terrain end to end ------------------------------------------------------
 
 /// Exercises the terrain builtins that need no GPU: generate, the documented
