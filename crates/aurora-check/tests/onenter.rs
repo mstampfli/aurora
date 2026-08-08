@@ -149,6 +149,26 @@ fn a_plain_struct_carrying_the_enum_does_not_count() {
     );
 }
 
+/// A frame-clock system is refused, and this is a real gap rather than a
+/// tidiness rule: entered states are collected and cleared per FIXED tick, so a
+/// system on the frame clock would read a set nobody empties and fire again,
+/// every frame, on entities that entered ticks ago.
+#[test]
+fn on_enter_requires_the_simulation_clock() {
+    let e = errors(
+        "enum Phase { Ready, Active }
+         component Act { phase: Phase, t: i64 }
+         system on_active() on_enter(Phase::Active) {
+             for a in query<&mut Act> { a.t = 0 }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        e.iter().any(|m| m.contains("simulation clock")),
+        "a frame-clock `on_enter` must be refused: {e:?}"
+    );
+}
+
 /// THE CROSS-MODULE CASE. A variant belongs to its type and its type belongs to
 /// its module, so `on_enter` must mangle like `owns` and not stay global like
 /// `job`. If it did not, the enum would resolve to nothing and every correct

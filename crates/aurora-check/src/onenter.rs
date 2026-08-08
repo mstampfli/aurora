@@ -90,6 +90,26 @@ pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
                 );
                 continue;
             }
+            // THE ENTERED SETS ARE CLEARED PER FIXED STEP, so a system on the
+            // frame clock would be handed a set nobody empties: entities that
+            // entered ticks ago would still be in it, and the system would fire
+            // on them again every frame for ever. The alternative was to invent
+            // a second clearing point and with it a cross-clock rule about which
+            // transitions a frame sees; a state machine is simulation, so it is
+            // refused instead.
+            if aurora_ast::stage_of(sys) != aurora_ast::FIXED_STAGE {
+                diags.push(
+                    Diagnostic::error(format!(
+                        "`{}` reacts to a state but does not run on the simulation clock",
+                        sys.name.name
+                    ))
+                    .with_code(E_ON_ENTER)
+                    .primary(path.span, "`on_enter` needs `stage(FixedUpdate)`")
+                    .note(
+                        "entered states are collected and cleared per fixed tick, so a                          frame-clock system would keep firing on entities that entered                          ticks ago",
+                    ),
+                );
+            }
             if !carried.contains_key(&ty) {
                 diags.push(
                     Diagnostic::error(format!(
