@@ -178,8 +178,9 @@ fn a_same_line_missing_comma_reports_once_and_keeps_the_function() {
 
 /// `starts_item` was a second hand-written list beside `parse_item`'s dispatch,
 /// and it omitted `const` and the contextual `arena`. Measured: `fn good1() {}`
-/// + `%` + `const GOOD2: i64 = 2` + `fn good3() {}` parsed to exactly TWO items
-/// with exactly ONE diagnostic - the const was gone and nothing said so. The
+/// then `%` then `const GOOD2: i64 = 2` then `fn good3() {}` parsed to exactly
+/// TWO items with exactly ONE diagnostic - the const was gone and nothing said
+/// so. The
 /// `struct`, `use` and `pub const` forms survived, which is what made it look
 /// like recovery worked.
 #[test]

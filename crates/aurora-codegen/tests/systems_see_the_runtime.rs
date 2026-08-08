@@ -77,7 +77,8 @@ fn run_traced(src: &str) -> i64 {
 /// and would pass while routed to nothing.
 #[test]
 fn a_system_in_a_parallel_layer_reaches_the_write_trace() {
-    let n = run_traced("
+    let n = run_traced(
+        "
          component Ask { v: i64 }
          component Other { v: i64 }
 
@@ -95,7 +96,8 @@ fn a_system_in_a_parallel_layer_reaches_the_write_trace() {
              run_systems()
              trace_end()
              trace_len()
-         }");
+         }",
+    );
     assert_eq!(
         n, 2,
         "two systems each wrote one component and the trace holds {n} records: \

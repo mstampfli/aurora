@@ -76,9 +76,9 @@ fn an_abort_whose_diagnostic_does_not_match_is_rejected() {
 }
 
 /// The one that keeps a dispatcher honest: if the case never runs - a renamed
-/// case, an environment that did not reach the child, a `return` before the body
-/// - the child exits 0 with no marker, and that must fail rather than look like
-/// "it simply did not abort".
+/// case, an environment that did not reach the child, a `return` before the
+/// body - the child exits 0 with no marker, and that must fail rather than look
+/// like "it simply did not abort".
 #[test]
 fn a_case_that_never_ran_is_rejected() {
     let why = rejects(|| {

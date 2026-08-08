@@ -25,7 +25,7 @@
 //! names an entity that is not in the file's own live list, so saving it would
 //! be a second defect quietly taking the first one's place.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A component id, the way codegen makes one (FNV-1a of the name); any stable
 /// number will do here.
@@ -37,7 +37,7 @@ fn scene_path(name: &str) -> PathBuf {
     p
 }
 
-fn save(path: &PathBuf) -> i64 {
+fn save(path: &Path) -> i64 {
     let s = path.to_string_lossy().into_owned();
     unsafe { aurora_runtime::aurora_scene_save(s.as_ptr(), s.len() as i64) }
 }

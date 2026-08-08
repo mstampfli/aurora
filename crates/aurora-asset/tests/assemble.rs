@@ -2,9 +2,9 @@
 //!
 //! A modular pack ships no whole body and no skeleton file: every part carries
 //! only the bones it deforms with, plus the chain above them to hang from. The
-//! rig exists only as the union, so these cover what that union has to get right
-//! - and what it has to refuse, because a part quietly averaged onto the wrong
-//! bone is a seam that opens in some poses and not others.
+//! rig exists only as the union, so these cover what that union has to get
+//! right - and what it has to refuse, because a part quietly averaged onto the
+//! wrong bone is a seam that opens in some poses and not others.
 
 use aurora_asset::model::{Joint, Skeleton};
 use glam::{Mat4, Quat, Vec3};

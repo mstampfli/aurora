@@ -56,8 +56,8 @@ pub const fn asan_visible() -> bool {
 }
 
 // 3D physics (Rapier 3D) and 3D pathfinding (voxel grid + navmesh) builtins.
-mod nav3d;
 mod clips;
+mod nav3d;
 mod phys3d;
 pub use nav3d::*;
 pub use phys3d::*;
@@ -1157,14 +1157,17 @@ pub extern "C" fn aurora_region_release(r: i64, mark: i64) {
 // strings (concat, int/float formatting) from the `#frame` arena and write the
 // resulting `[ptr, len]` into a caller-provided 2-slot aggregate `out`.
 
+/// Interned byte strings: the KEY owns the bytes, the value is the `[ptr, len]`
+/// pair handed out for them.
+type InternMap = std::collections::HashMap<Box<[u8]>, (usize, usize)>;
+
 thread_local! {
     /// Every distinct string the program has built, and where its bytes live.
     ///
     /// The KEY owns the bytes; the value points into that allocation. A `Box`
     /// moving as the map rehashes does not move the heap buffer it points to, so
     /// a pointer handed out stays valid for the life of the program.
-    static INTERN: RefCell<std::collections::HashMap<Box<[u8]>, (usize, usize)>> =
-        RefCell::new(std::collections::HashMap::new());
+    static INTERN: RefCell<InternMap> = RefCell::new(InternMap::new());
 }
 
 /// Write a `[ptr, len]` pair into `out`, interning the bytes.
@@ -3669,7 +3672,7 @@ pub extern "C" fn aurora_entity_count() -> i64 {
 pub extern "C" fn aurora_world_hash_of(tid: i64) -> i64 {
     with_world(|w| {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |b: u8, h: &mut u64| {
+        let mix = |b: u8, h: &mut u64| {
             *h ^= b as u64;
             *h = h.wrapping_mul(0x100_0000_01b3);
         };
@@ -3711,7 +3714,7 @@ pub extern "C" fn aurora_world_hash() -> i64 {
         // Two hashes in one codebase both calling themselves FNV must not
         // disagree about what FNV is.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |b: u8, h: &mut u64| {
+        let mix = |b: u8, h: &mut u64| {
             *h ^= b as u64;
             *h = h.wrapping_mul(0x100_0000_01b3);
         };
@@ -4252,7 +4255,13 @@ pub extern "C" fn aurora_trace_end() {
         t.on = false;
         t.recs.sort_by_key(|r| {
             (
-                r.tick, r.system, r.component, r.entity, r.field, r.before, r.after,
+                r.tick,
+                r.system,
+                r.component,
+                r.entity,
+                r.field,
+                r.before,
+                r.after,
             )
         });
     });
@@ -4882,7 +4891,7 @@ pub fn prof_report() -> Vec<ProfRow> {
                 nanos,
             })
             .collect();
-        rows.sort_by(|a, b| b.nanos.cmp(&a.nanos));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.nanos));
         rows
     })
 }
@@ -8044,12 +8053,9 @@ fn decode_compressed_mono(path: &str) -> Option<(Vec<f32>, u32)> {
     // One scratch buffer, reused for every packet: copy_to_vec_interleaved resizes
     // rather than appending, so this decodes a whole track with no per-packet alloc.
     let mut inter: Vec<f32> = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            // End of stream, or a container that ends mid-packet: keep what decoded.
-            Ok(None) | Err(_) => break,
-        };
+    // Ends at the end of the stream, and at a container that stops mid-packet:
+    // either way what decoded so far is kept.
+    while let Ok(Some(packet)) = format.next_packet() {
         if packet.track_id != track_id {
             continue;
         }

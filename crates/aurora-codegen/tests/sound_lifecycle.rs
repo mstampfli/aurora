@@ -2,11 +2,11 @@
 //! resource in the builtin table already had: a release, and a handle that stops
 //! resolving once you use it.
 //!
-//! `load_sound` had NEITHER. It was the only resource with no deallocator at all,
-//! and it never deduped, so a game that reloaded its bank leaked the previous one
-//! - measured at 85.8 KB per load of a single 44 KB wav, exactly linear over 1200
-//! loads, and 54.1 MB for each reload of a real 34-file bank. It is reached by
-//! ordinary game code every frame.
+//! `load_sound` had NEITHER. It was the only resource with no deallocator at
+//! all, and it never deduped, so a game that reloaded its bank leaked the
+//! previous one - measured at 85.8 KB per load of a single 44 KB wav, exactly
+//! linear over 1200 loads, and 54.1 MB for each reload of a real 34-file bank.
+//! It is reached by ordinary game code every frame.
 //!
 //! The other half is the audio counters. `audio_plays`, `audio_last_sound`,
 //! `music_now` and `music_starts` exist so a headless run can tell "the fight

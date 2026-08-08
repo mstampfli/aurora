@@ -601,6 +601,21 @@ pub extern "C" fn aurora_phys3d_add_character(x: f64, y: f64, z: f64, hh: f64, r
 /// would lift a character off the ground or push it through one, and standing
 /// on someone's head is not a thing this resolves.
 ///
+/// One character capsule, as it stood before any of them were corrected.
+///
+/// A named row and not a six-wide tuple: it carries two `Real`s and two `bool`s
+/// side by side, and in a tuple nothing but position tells `half_height` from
+/// `radius`, or `solid` from `blocking`.
+#[derive(Clone, Copy)]
+struct CharSnapshot {
+    key: Key<Body3>,
+    at: Vector<Real>,
+    half_height: Real,
+    radius: Real,
+    solid: bool,
+    blocking: bool,
+}
+
 /// Answers how many pairs it separated, so a test can assert it did something.
 #[no_mangle]
 pub extern "C" fn aurora_phys3d_separate_characters() -> i64 {
@@ -609,7 +624,7 @@ pub extern "C" fn aurora_phys3d_separate_characters() -> i64 {
         let Some(p) = p.as_mut() else { return 0 };
         // Snapshot first: the correction below writes positions, and reading
         // them while writing would make the result depend on iteration order.
-        let mut chars: Vec<(Key<Body3>, Vector<Real>, Real, Real, bool, bool)> = Vec::new();
+        let mut chars: Vec<CharSnapshot> = Vec::new();
         for (k, b) in p.registry.iter() {
             let Some((hh, r)) = b.capsule else { continue };
             let Some(rb) = p.bodies.get(b.body) else {
@@ -620,14 +635,25 @@ pub extern "C" fn aurora_phys3d_separate_characters() -> i64 {
                 .get(b.collider)
                 .map(|c| c.collision_groups().memberships.contains(Group::GROUP_2))
                 .unwrap_or(false);
-            chars.push((k, *rb.translation(), hh, r, b.solid, blocking));
+            chars.push(CharSnapshot {
+                key: k,
+                at: *rb.translation(),
+                half_height: hh,
+                radius: r,
+                solid: b.solid,
+                blocking,
+            });
         }
         let mut moved: Vec<(Key<Body3>, Vector<Real>)> = Vec::new();
         let mut pairs = 0i64;
         for i in 0..chars.len() {
             for j in (i + 1)..chars.len() {
-                let (ka, pa, hha, ra, sa, ba) = chars[i];
-                let (kb, pb, hhb, rb_, sb, bb) = chars[j];
+                let a = chars[i];
+                let b = chars[j];
+                let (ka, pa, hha, ra, sa, ba) =
+                    (a.key, a.at, a.half_height, a.radius, a.solid, a.blocking);
+                let (kb, pb, hhb, rb_, sb, bb) =
+                    (b.key, b.at, b.half_height, b.radius, b.solid, b.blocking);
                 // Neither gives way: they are meant to pass through each other.
                 if !sa && !sb {
                     continue;
@@ -795,10 +821,11 @@ pub extern "C" fn aurora_phys3d_character_solid(h: i64, on: i64) {
 /// setting the first can express the second.
 ///
 /// Collapsing the two is a real cost either way round. With only the mover's
-/// flag, a body can never be made transparent: a game whose creatures block the
-/// player - so a boss stops at you instead of walking through and swallowing you
-/// - cannot then let you walk over a corpse, because the corpse goes on blocking
-/// whatever anyone sets. Measured downstream: three dead soldiers sealed a
+/// flag, a body can never be made transparent: a game whose creatures block
+/// the player - so a boss stops at you instead of walking through and
+/// swallowing you - cannot then let you walk over a corpse, because the corpse
+/// goes on blocking whatever anyone sets. Measured downstream: three dead
+/// soldiers sealed a
 /// courtyard and the boss behind them could not be reached, 20000 ticks, nobody
 /// landed a blow. Making the flag symmetric instead just moves the loss - a
 /// crowd of non-solid bots would stop stopping the player, which is the whole

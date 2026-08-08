@@ -1185,7 +1185,7 @@ fn every_builtin_arm_debt_only_shrinks() {
             continue;
         };
         checked += 1;
-        let src = generated_call(&b);
+        let src = generated_call(b);
         let (module, diags) = aurora_parser::parse_str(&src);
         // A snippet that does not PARSE must FAIL, never quietly count as
         // covered - that is how a probe passes by not looking.
@@ -1236,7 +1236,7 @@ fn every_builtin_arm_debt_only_shrinks() {
             stale.push(name);
             continue;
         };
-        let (module, diags) = aurora_parser::parse_str(&generated_call(&b));
+        let (module, diags) = aurora_parser::parse_str(&generated_call(b));
         if diags.iter().any(|d| d.is_error()) {
             continue;
         }

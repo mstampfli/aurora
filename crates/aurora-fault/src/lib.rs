@@ -227,10 +227,10 @@ pub fn run(child_test: &str, case: &str) -> Outcome {
 /// Child side: which case this process was launched for, or `None` in a normal
 /// test run.
 ///
-/// The low-level form, for a dispatcher whose bodies are not plain `fn` pointers
-/// - one that has to build a program from a scratch directory, say. Use it with
-/// [`running`] and [`ran_without_aborting`]; [`dispatch`] is those three
-/// together and is what most dispatchers want.
+/// The low-level form, for a dispatcher whose bodies are not plain `fn`
+/// pointers - one that has to build a program from a scratch directory, say.
+/// Use it with [`running`] and [`ran_without_aborting`]; [`dispatch`] is those
+/// three together and is what most dispatchers want.
 pub fn selected() -> Option<String> {
     std::env::var(ENV).ok()
 }

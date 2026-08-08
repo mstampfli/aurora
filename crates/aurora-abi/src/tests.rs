@@ -764,6 +764,10 @@ fn every_builtin_call_in_the_docs_passes_the_right_arguments() {
     );
 }
 
+/// One call a reader can see in a snippet: its name, and how many arguments it
+/// was passed - `None` where the list is elided rather than empty.
+type ScannedCall<'a> = (&'a str, Option<usize>);
+
 /// The scanner itself, on inputs whose right answer is written here rather than
 /// derived from the docs.
 ///
@@ -772,7 +776,7 @@ fn every_builtin_call_in_the_docs_passes_the_right_arguments() {
 /// comments, an elided list, a definition, and a call split over two lines.
 #[test]
 fn the_call_scanner_counts_what_a_reader_sees() {
-    let cases: &[(&str, &[(&str, Option<usize>)])] = &[
+    let cases: &[(&str, &[ScannedCall])] = &[
         ("f()", &[("f", Some(0))]),
         ("f(1)", &[("f", Some(1))]),
         ("f(1, 2, 3)", &[("f", Some(3))]),

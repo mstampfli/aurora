@@ -41,9 +41,9 @@ fn run_ok(tag: &str, body: &str) -> String {
 
 /// Run a program that must ABORT through `fatal`, and return its stderr.
 ///
-/// `fatal` flushes stdout, writes one `panic: <message>` line to stderr and exits
-/// 101. All three are asserted, so a Rust panic inside the driver - which also
-/// exits 101 - cannot pass as the program's own diagnostic.
+/// `fatal` flushes stdout, writes one `panic: <message>` line to stderr and
+/// exits with 101. All three are asserted, so a Rust panic inside the driver -
+/// which also exits 101 - cannot pass as the program's own diagnostic.
 fn run_fatal(tag: &str, body: &str, expect: &[&str]) -> String {
     let entry = program(tag, &[("main.aur", body)]);
     let out = match aurorac_bounded("run", &entry, Duration::from_secs(120)) {
