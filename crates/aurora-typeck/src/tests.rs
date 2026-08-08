@@ -777,6 +777,35 @@ fn an_undefined_value_is_caught() {
     );
 }
 
+/// AND THE SAME NAME AT THE HEAD OF A DOTTED ACCESS.
+///
+/// `nowhere.field` checked clean for as long as the check existed: the head of a
+/// dotted access was excused entirely, because it "may be a type or module". That
+/// excused every misspelled local too. Found by a real refactor that wrote
+/// `a.state` into four functions which never bound `a`, with no complaint from
+/// the compiler.
+#[test]
+fn an_undefined_head_of_a_field_access_is_caught() {
+    let errs = errors("fn main() { let a = 1\n let b = nowhere.field }");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("cannot find value `nowhere`")),
+        "an undefined dotted head must be reported, got {errs:?}"
+    );
+}
+
+/// THE CONTROL: a head that IS a value must still be read as one, or the fix
+/// above would simply ban field access.
+#[test]
+fn a_defined_head_of_a_field_access_is_left_alone() {
+    let errs =
+        errors("struct P { x: i64 }\n         fn main() { let p = P { x: 1 }\n let y = p.x }");
+    assert!(
+        !errs.iter().any(|e| e.contains("cannot find value")),
+        "a bound head was reported as unknown: {errs:?}"
+    );
+}
+
 /// Using a local BEFORE it is declared is the same mistake and must also be caught.
 #[test]
 fn a_value_used_before_declaration_is_caught() {

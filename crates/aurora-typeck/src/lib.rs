@@ -960,11 +960,18 @@ impl Typeck {
                 self.infer_index(&base_ty, &idx_ty, base.span, index.span)
             }
             ExprKind::Field { base, field } => {
-                // The head of a dotted access may be a type or module with no CPU
-                // declaration, so a bare name here is not judged.
-                self.lenient_names += 1;
+                // The head of a dotted access USED TO BE UNJUDGED ENTIRELY, on the
+                // grounds that it may be a type or module with no CPU declaration.
+                // That excused every misspelled local in the language: `nowhere.field`
+                // checked clean, and a real refactor wrote `a.state` into four
+                // functions that never bound `a` without a word from the compiler.
+                //
+                // It is not needed. `report_unknown_value` already excludes type
+                // names, `const`s, functions, `@extern` and `use` imports and
+                // builtins - every legitimate head - and a module-qualified name
+                // like `sim::Foo` arrives as a `Path` with segments, never as a
+                // `Field`. So the head is judged like any other value.
                 let base_ty = self.infer(base);
-                self.lenient_names -= 1;
                 match field {
                     aurora_ast::FieldAccess::Named(id) => self.infer_field(&base_ty, id, e.span),
                     aurora_ast::FieldAccess::Index(i) => {
