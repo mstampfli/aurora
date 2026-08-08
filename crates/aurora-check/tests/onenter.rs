@@ -219,6 +219,58 @@ fn a_writer_that_runs_first_is_left_alone() {
     );
 }
 
+/// A WRITER THAT CANNOT ENTER THE STATE NEEDS NO ORDERING.
+///
+/// `clear` writes the component every tick, but only ever sets `Ready` - it can
+/// never produce an `Active` transition, so demanding it run before the reaction
+/// is a false constraint. This is not a nicety: in poly-souls the boss's strike
+/// writes the act only to reset it on death, while ALSO having to run after the
+/// reaction because the two conflict over another component. Ordered one way by
+/// this check and the other by section 6.2, a correct program could not be
+/// written at all.
+#[test]
+fn a_writer_that_cannot_enter_the_state_needs_no_ordering() {
+    let e = errors(
+        "enum Phase { Ready, Active }
+         component Act { phase: Phase }
+         component Hits { n: i64 }
+         system react() stage(FixedUpdate) on_enter(Phase::Active) {
+             for h in query<&mut Hits> { h.n = h.n + 1 }
+         }
+         system clear() stage(FixedUpdate) after(react) {
+             for a in query<&mut Act> { a.phase = Phase::Ready }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        !e.iter().any(|m| m.contains("does not run before")),
+        "a writer that only ever sets another variant was ordered against: {e:?}"
+    );
+}
+
+/// And the refinement must not blunt the real case: a writer that DOES name the
+/// state is still refused when it runs too late.
+#[test]
+fn a_writer_that_sets_the_state_is_still_refused() {
+    let e = errors(
+        "enum Phase { Ready, Active }
+         component Act { phase: Phase }
+         component Hits { n: i64 }
+         system react() stage(FixedUpdate) on_enter(Phase::Active) {
+             for h in query<&mut Hits> { h.n = h.n + 1 }
+         }
+         system flip() stage(FixedUpdate) after(react) {
+             for a in query<&mut Act> { a.phase = Phase::Active }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        e.iter()
+            .any(|m| m.contains("does not run before") && m.contains("flip")),
+        "a writer that enters the state must still be refused: {e:?}"
+    );
+}
+
 /// THE CROSS-MODULE CASE. A variant belongs to its type and its type belongs to
 /// its module, so `on_enter` must mangle like `owns` and not stay global like
 /// `job`. If it did not, the enum would resolve to nothing and every correct

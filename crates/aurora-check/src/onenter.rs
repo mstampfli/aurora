@@ -25,11 +25,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aurora_ast::{ItemKind, Module, SysSched};
+use aurora_ast::{visit, ItemKind, Module, SysSched};
 use aurora_diag::Diagnostic;
 
 /// `on_enter` names something that cannot be entered.
 pub const E_ON_ENTER: &str = "E0217";
+
+/// The system at `index` in declaration order - the index space `writers_of` and
+/// `parallel_layers_in` both use.
+fn decls_of(module: &Module, index: usize) -> &aurora_ast::SystemDecl {
+    module
+        .items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            ItemKind::System(s) => Some(s),
+            _ => None,
+        })
+        .nth(index)
+        .expect("writer index came from this same list")
+}
 
 /// Which layer of the fixed schedule each system lands in.
 ///
@@ -64,6 +78,54 @@ fn writers_of(module: &Module) -> Vec<(usize, String, BTreeSet<String>)> {
             (i, s.name.name.clone(), a.writes)
         })
         .collect()
+}
+
+/// Does this system, or anything it calls, NAME the state `enum::variant`?
+///
+/// The ordering rule exists because a transition recorded after the reaction has
+/// looked is dropped. But a system that never names the watched variant cannot
+/// record that transition at all - it may write the component all day setting it
+/// to something else. Demanding an ordering from it is not caution, it is a
+/// false constraint, and a false constraint can make a CORRECT program
+/// unwriteable: poly-souls hit exactly that, where the boss's strike writes the
+/// act only to reset it on death, yet must run AFTER the flask heal because the
+/// two also conflict over the player's guard. Ordered one way by this check and
+/// the other way by section 6.2, the program could not be written at all.
+///
+/// The residual is a write of the variant through a VARIABLE rather than by
+/// name. That is the same case the write hook itself cannot see, and it is
+/// reported there rather than guessed at here.
+fn names_variant(module: &Module, sys: &aurora_ast::SystemDecl, want: &str) -> bool {
+    struct Names<'a> {
+        want: &'a str,
+        found: bool,
+    }
+    impl<'ast, 'a> visit::Visitor<'ast> for Names<'a> {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            if let aurora_ast::ExprKind::Path(p) = &e.kind {
+                if p.joined() == self.want {
+                    self.found = true;
+                }
+            }
+            visit::walk_expr(self, e)
+        }
+    }
+    let mut bodies: Vec<&aurora_ast::Block> = vec![&sys.body];
+    let called = aurora_ast::reachable_calls(module, &sys.body);
+    for item in &module.items {
+        if let ItemKind::Fn(f) = &item.kind {
+            if called.iter().any(|c| c == &f.name.name) {
+                if let Some(b) = &f.body {
+                    bodies.push(b);
+                }
+            }
+        }
+    }
+    let mut v = Names { want, found: false };
+    for b in bodies {
+        visit::Visitor::visit_block(&mut v, b);
+    }
+    v.found
 }
 
 pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
@@ -165,8 +227,14 @@ pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
                 let Some(&mine) = layer_of.get(&sys_index) else {
                     continue;
                 };
+                let want = format!("{ty}::{variant}");
                 for (wi, wname, writes) in &writers {
                     if *wi == sys_index || !writes.contains(comp) {
+                        continue;
+                    }
+                    // Only a writer that can ENTER this state can drop a
+                    // transition of it - see `names_variant`.
+                    if !names_variant(module, decls_of(module, *wi), &want) {
                         continue;
                     }
                     let Some(&theirs) = layer_of.get(wi) else {
