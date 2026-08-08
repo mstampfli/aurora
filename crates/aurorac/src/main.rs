@@ -1288,6 +1288,42 @@ impl Drop for LinkLock {
     }
 }
 
+/// Implementations per JOB, printed every build.
+///
+/// One implementation per job is the rule the whole design rests on, and nothing
+/// could COUNT them: "how many things move an entity" was answered by reading the
+/// tree, which is how a codebase ends up with a player mover and an enemy mover
+/// that agreed when they were written and drifted afterwards. Every defect of
+/// that shape in the game this compiler serves was found by playing it, months
+/// later.
+///
+/// Silent for a program that declares no jobs, so it costs nothing to nobody, and
+/// it NAMES the systems as soon as a job has more than one - a bare count tells
+/// you there is drift without telling you where.
+fn print_census(module: &aurora_ast::Module) {
+    use std::collections::BTreeMap;
+    let mut by_job: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in &module.items {
+        if let aurora_ast::ItemKind::System(s) = &item.kind {
+            if let Some((job, _)) = aurora_ast::job_of(s) {
+                by_job.entry(job).or_default().push(s.name.name.clone());
+            }
+        }
+    }
+    if by_job.is_empty() {
+        return;
+    }
+    println!("census: implementations per job");
+    for (job, systems) in &by_job {
+        println!("  {:>3}  {job}", systems.len());
+        if systems.len() > 1 {
+            for s in systems {
+                println!("       {s}");
+            }
+        }
+    }
+}
+
 /// Compile an Aurora program to a standalone native executable.
 ///
 /// Pipeline: parse + check → emit a native object (`aurora-codegen::build_object`)
@@ -1356,6 +1392,8 @@ fn cmd_build(path: &str, flags: &[String], rest: &[String]) -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
+
+    print_census(&module);
 
     // Emit the native object file.
     let (obj, failed) = match aurora_codegen::build_object_with(&module, &opts) {

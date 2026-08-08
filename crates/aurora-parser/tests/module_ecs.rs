@@ -119,3 +119,49 @@ mod sim {
         "the stage name was mangled:\n{text}"
     );
 }
+
+/// A JOB NAME IS GLOBAL, and every other schedule clause in this list is not.
+///
+/// `after`/`before` name systems and `owns` names a component, so both are
+/// mangled per module or two modules' `Body` fuse into one owner. A job is
+/// neither: it is a role the program names for itself, and the census counting
+/// implementations per job exists precisely to see that `sim`'s mover and
+/// `boss`'s mover are two implementations of ONE job. Qualifying the name per
+/// module would give each module a job of its own and every count would be one -
+/// the census would report perfect health on the exact drift it was built to
+/// find.
+#[test]
+fn a_job_name_is_not_qualified_by_its_module() {
+    let out = dump(
+        "mod sim {
+             component Motion { x: f64 }
+             system move_one() stage(FixedUpdate) job(move) owns(Motion) {
+                 for m in query<&mut Motion> { m.x = m.x + 1.0 }
+             }
+         }
+         mod boss {
+             system move_two() stage(FixedUpdate) job(move) {
+                 let n = 1
+             }
+         }",
+    );
+    // The systems and the owned component are qualified...
+    assert!(
+        out.contains("sim::move_one") && out.contains("boss::move_two"),
+        "systems must be mangled per module: {out}"
+    );
+    assert!(
+        out.contains("sim::Motion"),
+        "an owned component must be mangled per module: {out}"
+    );
+    // ...and the job name is not, in either module.
+    assert!(
+        !out.contains("sim::move\"") && !out.contains("boss::move\""),
+        "a job name was qualified by its module: {out}"
+    );
+    assert_eq!(
+        out.matches("Job(Ident { name: \"move\"").count(),
+        2,
+        "both systems must land on the same job name: {out}"
+    );
+}

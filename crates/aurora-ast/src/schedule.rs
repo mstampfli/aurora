@@ -27,7 +27,8 @@ use std::collections::BTreeSet;
 pub use aurora_abi::WorldAccess;
 
 use crate::{
-    Block, Expr, ExprKind, ItemKind, Module, Path, QTerm, QueryExpr, Stmt, SysSched, SystemDecl,
+    Block, Expr, ExprKind, ItemKind, Module, Path, QTerm, QueryExpr, Span, Stmt, SysSched,
+    SystemDecl,
 };
 
 /// What a system touches, for the section 6.2 race-freedom proof.
@@ -326,6 +327,18 @@ pub fn stage_of(sys: &SystemDecl) -> String {
 pub fn run_condition(sys: &SystemDecl) -> Option<String> {
     sys.schedule.iter().find_map(|s| match s {
         SysSched::RunIf(p) => Some(p.joined()),
+        _ => None,
+    })
+}
+
+/// The JOB a system declares it implements, or `None`.
+///
+/// A bare name, deliberately not joined to a module: two modules declaring
+/// `job(move)` are two implementations of ONE job, which is the drift the census
+/// exists to count. Qualifying it per module would make every count one.
+pub fn job_of(sys: &SystemDecl) -> Option<(String, Span)> {
+    sys.schedule.iter().find_map(|s| match s {
+        SysSched::Job(id) => Some((id.name.clone(), id.span)),
         _ => None,
     })
 }

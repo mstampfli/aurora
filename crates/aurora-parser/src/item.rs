@@ -481,6 +481,12 @@ impl Parser {
                 let p = self.parse_path();
                 self.expect(&TokenKind::RParen);
                 schedule.push(SysSched::RunIf(p));
+            } else if self.at_ctx("job") {
+                self.bump();
+                self.expect(&TokenKind::LParen);
+                let id = self.ident();
+                self.expect(&TokenKind::RParen);
+                schedule.push(SysSched::Job(id));
             } else if self.at_ctx("owns") {
                 self.bump();
                 self.expect(&TokenKind::LParen);

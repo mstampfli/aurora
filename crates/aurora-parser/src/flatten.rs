@@ -326,7 +326,17 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
                     // `query<&mut Body>` must produce the same mangled name, or
                     // two modules' `Body` fuse into one owner.
                     aurora_ast::SysSched::Owns(p) => rewrite_path(p, cx),
-                    aurora_ast::SysSched::Stage(_) => {}
+                    // THE JOB NAME IS GLOBAL, and that is the whole point of
+                    // it. `sim::move` and `boss::move` both declaring `job(move)`
+                    // is exactly the drift the census exists to make visible, so
+                    // prefixing the name per module would give each module a job
+                    // of its own and the count would always be one.
+                    //
+                    // Same reasoning as the stage beside it, arrived at from the
+                    // opposite direction: a stage is a schedule the runtime owns,
+                    // a job is a role the program names for itself, and neither
+                    // is an item in this module.
+                    aurora_ast::SysSched::Job(_) | aurora_ast::SysSched::Stage(_) => {}
                 }
             }
             rewrite_block(&mut s.body, cx);

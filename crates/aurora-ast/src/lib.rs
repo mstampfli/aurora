@@ -23,10 +23,10 @@ pub mod visit;
 pub use visit::{forwarded_values, Visitor};
 mod schedule;
 pub use schedule::{
-    access_of_body, calls_of, direct_access, methods_by_name, owned_components, parallel_layers,
-    parallel_layers_in, reachable, reachable_access, reachable_calls, reachable_queries,
-    run_condition, stage_of, Access, Collected, Conflict, Reach, WorldAccess, DEFAULT_STAGE,
-    FIXED_STAGE,
+    access_of_body, calls_of, direct_access, job_of, methods_by_name, owned_components,
+    parallel_layers, parallel_layers_in, reachable, reachable_access, reachable_calls,
+    reachable_queries, run_condition, stage_of, Access, Collected, Conflict, Reach, WorldAccess,
+    DEFAULT_STAGE, FIXED_STAGE,
 };
 
 // ---------------------------------------------------------------------------
@@ -429,6 +429,18 @@ pub enum SysSched {
     /// of every body - a branch on global state inside a system rather than a
     /// property of the schedule.
     RunIf(Path),
+    /// `job(name)` - which JOB this system implements.
+    ///
+    /// One implementation per job is the rule the whole design rests on, and
+    /// nothing could count them: "how many things move an entity" was answered by
+    /// reading the tree, which is how a codebase ends up with a player mover and
+    /// an enemy mover that agreed when written and drifted afterwards. The census
+    /// this feeds prints the count every build, so the drift is visible on day one
+    /// rather than after a playthrough.
+    ///
+    /// A NAME, not a path: a job is a role the program names for itself
+    /// (`job(move)`, `job(draw)`), not an item that has to exist somewhere.
+    Job(Ident),
     /// `owns(C)` - this system is the ONLY writer of component `C`.
     ///
     /// "Who writes this component" stops being a question you answer by reading
