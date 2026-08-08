@@ -25,8 +25,8 @@ mod schedule;
 pub use schedule::{
     access_of_body, calls_of, direct_access, job_of, methods_by_name, owned_components,
     parallel_layers, parallel_layers_in, reachable, reachable_access, reachable_calls,
-    reachable_queries, run_condition, stage_of, Access, Collected, Conflict, Reach, WorldAccess,
-    DEFAULT_STAGE, FIXED_STAGE,
+    reachable_queries, run_condition, spawn_args, stage_of, structural_component, Access,
+    Collected, Conflict, Reach, WorldAccess, DEFAULT_STAGE, FIXED_STAGE,
 };
 
 // ---------------------------------------------------------------------------
@@ -361,6 +361,13 @@ pub struct StructDecl {
     pub name: Ident,
     pub generics: Vec<GenericParam>,
     pub body: StructBody,
+    /// `component Body requires Shown` - components an entity carrying THIS one
+    /// must also carry, checked where entities are made.
+    ///
+    /// Empty for a plain `struct`, and empty there because the PARSER refuses the
+    /// clause on one rather than because nobody writes it: a field whose
+    /// emptiness rests on convention is a field that fills up.
+    pub requires: Vec<Path>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

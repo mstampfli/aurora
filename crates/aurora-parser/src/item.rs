@@ -35,7 +35,7 @@ impl Parser {
             TokenKind::Kw(Keyword::Enum) => ItemKind::Enum(self.parse_enum()),
             TokenKind::Kw(Keyword::Component) => {
                 self.bump();
-                ItemKind::Component(self.parse_struct_after_kw())
+                ItemKind::Component(self.parse_struct_after_kw(true))
             }
             TokenKind::Kw(Keyword::System) => ItemKind::System(self.parse_system()),
             TokenKind::Kw(Keyword::Trait) => ItemKind::Trait(self.parse_trait()),
@@ -319,13 +319,39 @@ impl Parser {
 
     fn parse_struct_decl(&mut self) -> StructDecl {
         self.bump(); // struct
-        self.parse_struct_after_kw()
+        self.parse_struct_after_kw(false)
     }
 
     /// Parse the body of a struct/component after its introducer keyword.
-    fn parse_struct_after_kw(&mut self) -> StructDecl {
+    fn parse_struct_after_kw(&mut self, is_component: bool) -> StructDecl {
         let name = self.ident();
         let generics = self.parse_generics();
+        // `component Body requires Shown, Solid` - a CO-REQUIREMENT.
+        //
+        // Parsed for a plain `struct` too, and then refused, so the clause gets a
+        // diagnostic that says what is wrong instead of "expected `{`" pointing
+        // at a word the author meant. Consuming it either way keeps the rest of
+        // the file parsing.
+        let mut requires = Vec::new();
+        if self.at_ctx("requires") {
+            let span = self.cur_span();
+            self.bump();
+            loop {
+                requires.push(self.parse_path());
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            if !is_component {
+                self.error(
+                    span,
+                    "only a `component` may require another: a `struct` is a value, \
+                     and nothing owns one the way an entity carries a component",
+                    "`requires` belongs on a `component`",
+                );
+                requires.clear();
+            }
+        }
         let body = if self.at(&TokenKind::LBrace) {
             StructBody::Named(self.parse_named_fields())
         } else if self.at(&TokenKind::LParen) {
@@ -348,6 +374,7 @@ impl Parser {
             name,
             generics,
             body,
+            requires,
         }
     }
 

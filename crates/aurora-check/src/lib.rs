@@ -46,6 +46,7 @@
 /// disagree with the compiler about what is refused, and it is the thing people
 /// consult first when they get an E0330.
 pub mod clocks;
+mod corequire;
 mod ecs;
 mod escape;
 mod externs;
@@ -71,6 +72,7 @@ pub fn check(module: &Module) -> Vec<Diagnostic> {
     clocks::check_clocks(module, &mut diags);
     owns::check_owners(module, &mut diags);
     partition::check_partition(module, &mut diags);
+    corequire::check_corequire(module, &mut diags);
     moves::check_moves(module, &mut diags);
     regions::check_regions(module, &mut diags);
     escape::check_escapes(module, &mut diags);

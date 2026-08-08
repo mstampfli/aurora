@@ -255,6 +255,13 @@ fn rewrite_item(item: &mut Item, cx: &Cx) {
             }
         }
         ItemKind::Struct(s) | ItemKind::Component(s) => {
+            // `requires` NAMES COMPONENTS, so it is mangled per module exactly like
+            // `owns` - a sibling component is written unqualified and has to resolve
+            // to the flattened name. (`job(name)` is the opposite case and stays
+            // global: it names a job, and a job spans modules.)
+            for r in &mut s.requires {
+                rewrite_path(r, cx);
+            }
             if let aurora_ast::StructBody::Named(fields) = &mut s.body {
                 for fd in fields {
                     rewrite_type(&mut fd.ty, cx);

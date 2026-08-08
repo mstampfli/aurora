@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 pub use aurora_abi::WorldAccess;
 
 use crate::{
-    Block, Expr, ExprKind, ItemKind, Module, Path, QTerm, QueryExpr, Span, Stmt, SysSched,
+    Arg, Block, Expr, ExprKind, ItemKind, Module, Path, QTerm, QueryExpr, Span, Stmt, SysSched,
     SystemDecl,
 };
 
@@ -233,7 +233,48 @@ struct SysInfo {
 /// Measured, both ways: the same two systems with the component at top level -
 /// where the two spellings coincide - are correctly refused as an unordered
 /// conflict, and with the component in a module they were accepted in silence.
-fn structural_component(e: &Expr) -> Option<String> {
+/// The arguments of a `spawn`, WHICHEVER SHAPE IT ARRIVES IN.
+///
+/// `spawn` has two representations and only one of them is real today: the
+/// parser builds an ordinary `Call` whose callee is named `spawn`, and the
+/// backend special-cases that name at lowering, while `ExprKind::Spawn` exists
+/// in the AST and is handled by every walker without anything ever building
+/// one. A check written against the node alone matches nothing and passes its
+/// own tests by finding no spawns at all.
+///
+/// So the question gets ONE answer, here. Anything asking "does this expression
+/// make an entity?" asks this, and stays correct whichever way the answer is
+/// spelled.
+/// Written as positive tests rather than a `match` with a catch-all ON PURPOSE.
+/// A blind `match` over `ExprKind` promises that every form invented later is
+/// handled correctly by doing nothing, which is the debt the catch-all census
+/// measures and refuses to let grow. Naming all fifty variants to answer a
+/// two-form question would be noise that rots instead. What makes a new
+/// entity-creating form discoverable is that there is exactly ONE function to
+/// update, and this is it.
+pub fn spawn_args(e: &Expr) -> Option<&[Arg]> {
+    if let ExprKind::Spawn(args) = &e.kind {
+        return Some(args);
+    }
+    if let ExprKind::Call { callee, args, .. } = &e.kind {
+        if callee_name(callee).as_deref() == Some("spawn") {
+            return Some(args);
+        }
+    }
+    None
+}
+
+/// The component an expression NAMES, in the one place that decides it.
+///
+/// `spawn(Hull { .. })` and `attach(e, Hull)` both name `Hull`, and a query that
+/// mentions `sim::Hull` names the same column. This returning `Path::joined` -
+/// rather than the last segment - is what makes those two agree once the name
+/// crosses a module boundary; they disagreed once, and two systems writing one
+/// column were accepted in silence as a result.
+///
+/// It is public so that every check asking "which component is this?" asks HERE.
+/// A second implementation of this question is exactly how that bug happened.
+pub fn structural_component(e: &Expr) -> Option<String> {
     match &e.kind {
         ExprKind::Struct { path, .. } => Some(path.joined()),
         ExprKind::Path(p) => Some(p.joined()),
@@ -691,7 +732,7 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Collected<'a>) {
                 // other walker handles it, so the arm below handles it too - but
                 // nothing in the parser builds one today.)
                 let skip = usize::from(name == "attach" || name == "detach");
-                if skip == 1 || name == "spawn" {
+                if skip == 1 || spawn_args(e).is_some() {
                     for arg in args.iter().skip(skip) {
                         if let Some(c) = structural_component(&arg.value) {
                             out.attaches.push(c);
