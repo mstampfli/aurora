@@ -4611,11 +4611,6 @@ pub unsafe extern "C" fn aurora_run_fixed(
         // Incrementing BEFORE the step means `tick_count()` is the tick being
         // simulated right now, and the value after the frame is unchanged.
         FIXED.with(|f| f.borrow_mut().ticks += 1);
-        // A NEW TICK IS A NEW SET OF TRANSITIONS. Cleared per STEP and not per
-        // frame for the same reason the counter above it is: at three ticks per
-        // frame, a per-frame clear would let a state entered on the first step
-        // dispatch again on the second and third.
-        entered_clear();
         let mut at = 0usize;
         for &len in lens {
             let len = len.max(0) as usize;
@@ -4633,6 +4628,20 @@ pub unsafe extern "C" fn aurora_run_fixed(
             }
             at += len;
         }
+        // A NEW TICK IS A NEW SET OF TRANSITIONS, and this is the END of a step
+        // rather than the start of one ON PURPOSE.
+        //
+        // Per step and not per frame for the same reason the counter above is:
+        // at three ticks per frame, a per-frame clear would let a state entered
+        // on the first step dispatch again on the second and third.
+        //
+        // At the END because a transition can be recorded when no step is
+        // running - an entity SPAWNED straight into a state during setup, or by
+        // the frame schedule. Clearing on the way in threw those away before the
+        // first system could ever see them, so an entity that started in a state
+        // never entered it. Clearing on the way out lets them survive into the
+        // step that follows, which is the first moment anything could react.
+        entered_clear();
     }
     IN_FIXED.with(|f| f.set(was_in_fixed));
     steps

@@ -5725,6 +5725,8 @@ fn tr_call(
             let size = b.ins().iconst(types::I64, nbytes as i64);
             let sf = m.declare_func_in_func(env.hosts["store_component"], b.func);
             b.ins().call(sf, &[e, tid, cptr, size]);
+            let cname = cname.clone();
+            note_enter_on_store(m, b, env, &cname, cptr, e);
         }
         return Ok(Term::Val(e, Cty::I64));
     }
@@ -5747,6 +5749,8 @@ fn tr_call(
             let size = b.ins().iconst(types::I64, nbytes as i64);
             let sf = m.declare_func_in_func(env.hosts["store_component"], b.func);
             b.ins().call(sf, &[e, tid, cptr, size]);
+            let cname = cname.clone();
+            note_enter_on_store(m, b, env, &cname, cptr, e);
         }
         return Ok(Term::Val(e, Cty::I64));
     }
@@ -6329,6 +6333,57 @@ fn assign(
 }
 
 /// Byte offset + type of a struct field or tuple element.
+/// Record any `on_enter` state a component arrives already in.
+///
+/// `spawn(Act { phase: Phase::Active })` and `attach(e, Act { .. })` hand the
+/// runtime a BLOB - the whole component value at once, with no field assignment
+/// for the write hook to hang off - so without this an entity that starts in a
+/// state never enters it, and its `on_enter` system never runs for it. Silently:
+/// the program is correct-looking and the effect simply never happens.
+///
+/// Done here rather than by teaching the runtime a table of watched fields,
+/// because everything needed is already in hand at this call site: the component
+/// pointer and its name. One mechanism, in the place that already knows.
+///
+/// There is no "before" to compare against. For `spawn` the entity did not
+/// exist, so arriving in the state IS entering it. For `attach` the entity may
+/// already carry the component in that same state, and this fires anyway: within
+/// a tick `note_enter` dedupes it, and across ticks a re-attach counting as a
+/// fresh entry is the honest reading of "this component was just put on".
+fn note_enter_on_store(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    env: &Env,
+    cname: &str,
+    cptr: Value,
+    ent: Value,
+) {
+    for ((comp, field), states) in &env.watched {
+        if comp != cname {
+            continue;
+        }
+        let Some((off, _)) = struct_field(env, cname, field) else {
+            continue;
+        };
+        // The tag is slot 0 of the enum, at the field's own offset.
+        let tag_now = load_b(b, cptr, off, types::I64);
+        for (key, tag) in states {
+            let is_now = b.ins().icmp_imm(IntCC::Equal, tag_now, *tag);
+            let note_b = b.create_block();
+            let cont_b = b.create_block();
+            b.ins().brif(is_now, note_b, &[], cont_b, &[]);
+            b.switch_to_block(note_b);
+            b.seal_block(note_b);
+            let f = m.declare_func_in_func(env.hosts["note_enter"], b.func);
+            let kv = b.ins().iconst(types::I64, *key);
+            b.ins().call(f, &[kv, ent]);
+            b.ins().jump(cont_b, &[]);
+            b.switch_to_block(cont_b);
+            b.seal_block(cont_b);
+        }
+    }
+}
+
 fn field_offset(env: &Env, cty: &Cty, field: &FieldAccess) -> Result<(u32, Cty), String> {
     match (cty, field) {
         (Cty::Struct(name), FieldAccess::Named(id)) => struct_field(env, name, &id.name)
