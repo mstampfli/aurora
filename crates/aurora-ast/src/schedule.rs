@@ -22,7 +22,7 @@
 //!    declaration order. No pair inside a layer can race, which is what makes a
 //!    layer safe to hand to the thread pool.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use aurora_abi::WorldAccess;
 
@@ -394,6 +394,98 @@ pub fn job_of(sys: &SystemDecl) -> Option<(String, Span)> {
         SysSched::Job(id) => Some((id.name.clone(), id.span)),
         _ => None,
     })
+}
+
+/// Every enum a COMPONENT carries, as `enum name -> [(component, field)]`.
+///
+/// This is the one fact `on_enter` rests on, and it is here rather than in
+/// either caller because BOTH need it and they must not disagree: the check
+/// refuses `on_enter(P::V)` when no component carries a `P`, and codegen decides
+/// which field writes to instrument from the same list. Two implementations of
+/// "which component carries this state" would drift exactly the way two
+/// implementations of "which component does this expression name" already did.
+///
+/// Type ARGUMENTS count: a field written `Option<Phase>` still means the entity
+/// carries the state. A plain `struct` does not appear at all - entities carry
+/// components, and nothing enters a state by being a value.
+pub fn enum_carriers(module: &Module) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut enums: BTreeSet<String> = BTreeSet::new();
+    for item in &module.items {
+        if let ItemKind::Enum(e) = &item.kind {
+            enums.insert(e.name.name.clone());
+        }
+    }
+    let mut out: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for item in &module.items {
+        let ItemKind::Component(s) = &item.kind else {
+            continue;
+        };
+        let crate::StructBody::Named(fields) = &s.body else {
+            continue;
+        };
+        for f in fields {
+            let mut names = Vec::new();
+            type_names(&f.ty, &mut names);
+            for n in names {
+                if enums.contains(&n) {
+                    out.entry(n)
+                        .or_default()
+                        .push((s.name.name.clone(), f.name.name.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every type name a type mentions, outermost first, following type arguments.
+fn type_names(ty: &crate::Type, out: &mut Vec<String>) {
+    match &ty.kind {
+        crate::TypeKind::Path(p) => {
+            out.push(p.joined());
+            for seg in &p.segments {
+                for a in &seg.args {
+                    type_names(a, out);
+                }
+            }
+        }
+        crate::TypeKind::Owned(inner) | crate::TypeKind::Ref { inner, .. } => {
+            type_names(inner, out)
+        }
+        crate::TypeKind::Array { elem, .. } => type_names(elem, out),
+        crate::TypeKind::Tuple(ts) => {
+            for t in ts {
+                type_names(t, out)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The states some system declares `on_enter` for, as `(enum, variant, span)`.
+///
+/// Deduplicated: two systems reacting to the same state is ordinary, and codegen
+/// wants to instrument that state's writes once.
+pub fn on_enter_states(module: &Module) -> Vec<(String, String, Span)> {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in &module.items {
+        let ItemKind::System(sys) = &item.kind else {
+            continue;
+        };
+        for sched in &sys.schedule {
+            let SysSched::OnEnter(p) = sched else {
+                continue;
+            };
+            let Some((ty, variant)) = p.split_tail() else {
+                continue;
+            };
+            if seen.insert((ty.clone(), variant.to_string())) {
+                out.push((ty, variant.to_string(), p.span));
+            }
+        }
+    }
+    out
 }
 
 /// The components a system declares it OWNS, with the span that declared each.

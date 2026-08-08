@@ -25,38 +25,11 @@
 
 use std::collections::BTreeMap;
 
-use aurora_ast::{ItemKind, Module, StructBody, SysSched, Type, TypeKind};
+use aurora_ast::{ItemKind, Module, SysSched};
 use aurora_diag::Diagnostic;
 
 /// `on_enter` names something that cannot be entered.
 pub const E_ON_ENTER: &str = "E0217";
-
-/// The enum a type mentions, if it names one plainly.
-///
-/// A field written `phase: Phase` names it; so does `Option<Phase>` in the sense
-/// that matters here, because the entity still carries the state. Anything more
-/// elaborate is not decoded - see the note on the last check for why that only
-/// ever loses a diagnostic, never invents one.
-fn named_types(ty: &Type, out: &mut Vec<String>) {
-    match &ty.kind {
-        TypeKind::Path(p) => {
-            out.push(p.joined());
-            for seg in &p.segments {
-                for a in &seg.args {
-                    named_types(a, out);
-                }
-            }
-        }
-        TypeKind::Owned(inner) | TypeKind::Ref { inner, .. } => named_types(inner, out),
-        TypeKind::Array { elem, .. } => named_types(elem, out),
-        TypeKind::Tuple(ts) => {
-            for t in ts {
-                named_types(t, out)
-            }
-        }
-        _ => {}
-    }
-}
 
 pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
     // What enums exist, and what each one's variants are called.
@@ -70,24 +43,11 @@ pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
         }
     }
 
-    // Which enums are actually carried by a component. A state no entity holds
-    // is a state nothing can enter.
-    let mut carried: BTreeMap<String, String> = BTreeMap::new();
-    for item in &module.items {
-        if let ItemKind::Component(s) = &item.kind {
-            if let StructBody::Named(fields) = &s.body {
-                for f in fields {
-                    let mut names = Vec::new();
-                    named_types(&f.ty, &mut names);
-                    for n in names {
-                        if enums.contains_key(&n) {
-                            carried.entry(n).or_insert_with(|| s.name.name.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Which enums a component actually carries. A state no entity holds is a
+    // state nothing can enter. Asked of `aurora_ast` so that this check and the
+    // codegen that instruments those same fields cannot disagree about which
+    // ones they are.
+    let carried = aurora_ast::enum_carriers(module);
 
     for item in &module.items {
         let ItemKind::System(sys) = &item.kind else {

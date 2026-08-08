@@ -397,6 +397,15 @@ struct Env {
     struct_defaults: HashMap<String, HashMap<String, Expr>>,
     /// Enum name -> layout.
     enums: HashMap<String, EnumLayout>,
+    /// `(component, field)` -> the `on_enter` states written through it, as
+    /// `(state key, variant tag)`.
+    ///
+    /// Only fields some system actually declares an `on_enter` for are in here,
+    /// so a program that declares none emits not one extra instruction. Built
+    /// from `aurora_ast::enum_carriers` and `aurora_ast::on_enter_states`, the
+    /// same two answers the check uses, so the fields instrumented here are
+    /// exactly the fields it validated.
+    watched: HashMap<(String, String), Vec<(i64, i64)>>,
     /// Top-level `const` name -> its initializer expression. A const is not a
     /// runtime global: each use lowers the initializer inline, so a literal folds
     /// to an immediate (no load, and no initialization order to get wrong) and a
@@ -1729,6 +1738,35 @@ fn lower(
         }
     }
 
+    // WHICH FIELD WRITES CAN BE A STATE TRANSITION.
+    //
+    // A state is `Enum::Variant`; the field carrying it is whatever component
+    // field has that enum's type. Both facts come from `aurora_ast` rather than
+    // being worked out again here - the check refuses a state no component
+    // carries using the same list, so the two cannot disagree about what is
+    // instrumented and what was validated.
+    let mut watched: HashMap<(String, String), Vec<(i64, i64)>> = HashMap::new();
+    {
+        let carriers = aurora_ast::enum_carriers(module);
+        for (ety, variant, _) in aurora_ast::on_enter_states(module) {
+            // The tag is the variant's INDEX in declaration order, which is what
+            // codegen stores in slot 0 everywhere else.
+            let Some(layout) = enums.get(&ety) else {
+                continue;
+            };
+            let Some(tag) = layout.variants.iter().position(|v| v.name == variant) else {
+                continue;
+            };
+            let key = comp_id(&format!("{ety}::{variant}"));
+            for (comp, field) in carriers.get(&ety).into_iter().flatten() {
+                watched
+                    .entry((comp.clone(), field.clone()))
+                    .or_default()
+                    .push((key, tag as i64));
+            }
+        }
+    }
+
     let system_layers = aurora_ast::parallel_layers_in(module, aurora_ast::DEFAULT_STAGE);
     let fixed_layers = aurora_ast::parallel_layers_in(module, aurora_ast::FIXED_STAGE);
 
@@ -1739,6 +1777,7 @@ fn lower(
         components,
         struct_defaults,
         enums,
+        watched,
         consts,
         const_stack: std::cell::RefCell::new(std::collections::HashSet::new()),
         methods,
@@ -6051,6 +6090,26 @@ fn assign(
                 // does not fit the scalar `before`/`after` slots, so it is
                 // recorded as a DIGEST of the bytes - which compares, where "a
                 // write happened, value unknown" would not.
+                // A STATE TRANSITION IS AN AGGREGATE WRITE, and this is the only
+                // branch it can take. An enum is `Cty::Enum`, which `is_scalar`
+                // is not, so `act.phase = Active` arrives HERE and the scalar
+                // path below - the one that computes before/after values for the
+                // trace - never sees it. Instrumenting that path instead would
+                // compile, run, and never fire once.
+                //
+                // Read before the copy and after it, at the field's own offset:
+                // an enum is a tag in slot 0 plus payload, and the tag is the
+                // variant's index in declaration order.
+                let watch = match (&cty, l.cur_entity, field) {
+                    (Cty::Struct(sname), Some(ent), aurora_ast::FieldAccess::Named(fname)) => env
+                        .watched
+                        .get(&(sname.clone(), fname.name.clone()))
+                        .map(|states| (states.clone(), ent)),
+                    // A tuple field carries no name for a component field to be
+                    // declared under, so it can hold no declared state.
+                    _ => None,
+                };
+                let before = watch.as_ref().map(|_| load_b(b, ptr, off, types::I64));
                 let agg = trace_agg_setup(
                     m,
                     b,
@@ -6064,6 +6123,29 @@ fn assign(
                 );
                 copy_agg(b, env, ptr, off, rv, &fcty); // rv is the rhs pointer
                 trace_agg_finish(m, b, env, agg);
+                if let (Some((states, ent)), Some(before)) = (watch, before) {
+                    let after = load_b(b, ptr, off, types::I64);
+                    for (key, tag) in states {
+                        // ENTERED, not merely IS: a write that leaves the state
+                        // where it already was is not a transition, and firing on
+                        // it would run an effect every tick the machine sits
+                        // still.
+                        let is_now = b.ins().icmp_imm(IntCC::Equal, after, tag);
+                        let was_then = b.ins().icmp_imm(IntCC::Equal, before, tag);
+                        let entered = b.ins().band_not(is_now, was_then);
+                        let note_b = b.create_block();
+                        let cont_b = b.create_block();
+                        b.ins().brif(entered, note_b, &[], cont_b, &[]);
+                        b.switch_to_block(note_b);
+                        b.seal_block(note_b);
+                        let f = m.declare_func_in_func(env.hosts["note_enter"], b.func);
+                        let kv = b.ins().iconst(types::I64, key);
+                        b.ins().call(f, &[kv, ent]);
+                        b.ins().jump(cont_b, &[]);
+                        b.switch_to_block(cont_b);
+                        b.seal_block(cont_b);
+                    }
+                }
                 return Ok(());
             }
             let newv = match op {

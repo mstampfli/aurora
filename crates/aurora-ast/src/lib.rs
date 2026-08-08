@@ -23,10 +23,11 @@ pub mod visit;
 pub use visit::{forwarded_values, Visitor};
 mod schedule;
 pub use schedule::{
-    access_of_body, calls_of, direct_access, job_of, methods_by_name, owned_components,
-    parallel_layers, parallel_layers_in, reachable, reachable_access, reachable_calls,
-    reachable_queries, run_condition, spawn_args, stage_of, structural_component, Access,
-    Collected, Conflict, Reach, WorldAccess, DEFAULT_STAGE, FIXED_STAGE,
+    access_of_body, calls_of, direct_access, enum_carriers, job_of, methods_by_name,
+    on_enter_states, owned_components, parallel_layers, parallel_layers_in, reachable,
+    reachable_access, reachable_calls, reachable_queries, run_condition, spawn_args, stage_of,
+    structural_component, Access, Collected, Conflict, Reach, WorldAccess, DEFAULT_STAGE,
+    FIXED_STAGE,
 };
 
 // ---------------------------------------------------------------------------
