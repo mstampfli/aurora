@@ -327,3 +327,60 @@ fn a_run_condition_may_not_clear_the_world() {
         "a run condition that clears the world must be refused, got {errs:?}"
     );
 }
+
+/// A COMPONENT NAMED FROM OUTSIDE ITS MODULE IS THE SAME COMPONENT.
+///
+/// `spawn`/`attach`/`detach` record what they touch into the same access set that
+/// queries fill, so both have to spell the component the same way. They did not:
+/// queries join the path (`sim::Hull`) and structural access read only the last
+/// segment, which agree inside the module - the flattener collapses the path to
+/// one segment there - and differ the moment the component is named from outside
+/// it.
+///
+/// The cost was a data race the analysis could not see. These two systems write
+/// one column; with the component at TOP LEVEL, where the two spellings coincide,
+/// the conflict is correctly refused (the control below). With it in a module, it
+/// was accepted in silence and the two were free to share a parallel layer.
+#[test]
+fn a_module_components_name_is_the_same_in_a_query_and_in_a_spawn() {
+    let errs = errors(
+        "mod sim {
+             component Hull { x: i64 }
+             system tick() stage(FixedUpdate) {
+                 for b in query<&mut Hull> { b.x = b.x + 1 }
+             }
+         }
+         system outside() stage(FixedUpdate) {
+             let e = spawn(sim::Hull { x: 0 })
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("conflict on component `sim::Hull`")),
+        "a spawn naming another module's component must conflict with a query on \
+         it, exactly as it does when the names happen to coincide: {errs:?}"
+    );
+}
+
+/// THE CONTROL that made the above measurable: the identical shape with the
+/// component at top level, where the last segment and the joined path are the
+/// same string. This was refused before the fix and must stay refused.
+#[test]
+fn the_same_conflict_is_refused_when_the_names_coincide() {
+    let errs = errors(
+        "component Hull { x: i64 }
+         system tick() stage(FixedUpdate) {
+             for b in query<&mut Hull> { b.x = b.x + 1 }
+         }
+         system outside() stage(FixedUpdate) {
+             let e = spawn(Hull { x: 0 })
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("conflict on component `Hull`")),
+        "the top-level case must remain refused: {errs:?}"
+    );
+}

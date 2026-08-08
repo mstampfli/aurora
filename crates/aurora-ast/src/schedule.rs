@@ -220,11 +220,23 @@ struct SysInfo {
 ///
 /// `attach` is given a value - `attach(e, Shown { .. })` - and `detach` is given
 /// the TYPE, `detach(e, Shown)`, because there is nothing to take apart. Both
-/// forms end in a path whose last segment is the component's name.
+/// forms end in a path naming the component.
+///
+/// JOINED, because this name goes into the same `Access::writes` set that
+/// queries fill with `Path::joined`, and the two have to be the same string for
+/// one component. Reading the last segment instead made them differ the moment a
+/// component was named from OUTSIDE its module: a query in `sim` recorded
+/// `sim::Hull` while `spawn(sim::Hull { .. })` in another system recorded `Hull`,
+/// the conflict analysis saw two unrelated components, and the two systems were
+/// free to share a parallel layer while racing on one column.
+///
+/// Measured, both ways: the same two systems with the component at top level -
+/// where the two spellings coincide - are correctly refused as an unordered
+/// conflict, and with the component in a module they were accepted in silence.
 fn structural_component(e: &Expr) -> Option<String> {
     match &e.kind {
-        ExprKind::Struct { path, .. } => path.segments.last().map(|s| s.ident.name.to_string()),
-        ExprKind::Path(p) => p.segments.last().map(|s| s.ident.name.to_string()),
+        ExprKind::Struct { path, .. } => Some(path.joined()),
+        ExprKind::Path(p) => Some(p.joined()),
         _ => None,
     }
 }
