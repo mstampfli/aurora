@@ -23,13 +23,48 @@
 //! - an enum no component carries, because a state no entity holds is a system
 //!   that can never fire.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aurora_ast::{ItemKind, Module, SysSched};
 use aurora_diag::Diagnostic;
 
 /// `on_enter` names something that cannot be entered.
 pub const E_ON_ENTER: &str = "E0217";
+
+/// Which layer of the fixed schedule each system lands in.
+///
+/// `parallel_layers_in` yields layers of indices into the module's systems in
+/// declaration order, which is the same index space codegen schedules from - so
+/// "runs before" here means what it means at runtime.
+fn fixed_layer_of(module: &Module) -> BTreeMap<usize, usize> {
+    let mut out = BTreeMap::new();
+    for (n, layer) in aurora_ast::parallel_layers_in(module, aurora_ast::FIXED_STAGE)
+        .iter()
+        .enumerate()
+    {
+        for &si in layer {
+            out.insert(si, n);
+        }
+    }
+    out
+}
+
+/// Every system, by its index in declaration order, with what it writes.
+fn writers_of(module: &Module) -> Vec<(usize, String, BTreeSet<String>)> {
+    module
+        .items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            ItemKind::System(s) => Some(s),
+            _ => None,
+        })
+        .enumerate()
+        .map(|(i, s)| {
+            let a = aurora_ast::access_of_body(module, &s.body);
+            (i, s.name.name.clone(), a.writes)
+        })
+        .collect()
+}
 
 pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
     // What enums exist, and what each one's variants are called.
@@ -49,9 +84,17 @@ pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
     // ones they are.
     let carried = aurora_ast::enum_carriers(module);
 
+    let layer_of = fixed_layer_of(module);
+    let writers = writers_of(module);
+    let mut sys_index = 0usize;
     for item in &module.items {
         let ItemKind::System(sys) = &item.kind else {
             continue;
+        };
+        let sys_index = {
+            let i = sys_index;
+            sys_index += 1;
+            i
         };
         for sched in &sys.schedule {
             let SysSched::OnEnter(path) = sched else {
@@ -109,6 +152,43 @@ pub(crate) fn check_on_enter(module: &Module, diags: &mut Vec<Diagnostic>) {
                         "entered states are collected and cleared per fixed tick, so a                          frame-clock system would keep firing on entities that entered                          ticks ago",
                     ),
                 );
+            }
+            // AND THE WRITER MUST RUN FIRST.
+            //
+            // The entered set is filled by whoever writes the state and emptied
+            // at the end of the step. A writer scheduled into the SAME layer or a
+            // later one therefore records a transition after this system has
+            // already looked, and the effect is dropped - silently, every tick,
+            // for as long as the program runs. `after(..)` fixes it; being told
+            // is the whole point.
+            for (comp, _) in carried.get(&ty).into_iter().flatten() {
+                let Some(&mine) = layer_of.get(&sys_index) else {
+                    continue;
+                };
+                for (wi, wname, writes) in &writers {
+                    if *wi == sys_index || !writes.contains(comp) {
+                        continue;
+                    }
+                    let Some(&theirs) = layer_of.get(wi) else {
+                        continue;
+                    };
+                    if theirs >= mine {
+                        diags.push(
+                            Diagnostic::error(format!(
+                                "`{}` writes `{comp}` but does not run before `{}` reacts to it",
+                                wname, sys.name.name
+                            ))
+                            .with_code(E_ON_ENTER)
+                            .primary(path.span, "this reaction can miss the transition")
+                            .note(format!(
+                                "entered states are cleared at the end of each tick, so a \
+                                 transition `{wname}` records after this system has looked is \
+                                 never seen by it"
+                            ))
+                            .note(format!("order it: `after({wname})` on `{}`", sys.name.name)),
+                        );
+                    }
+                }
             }
             if !carried.contains_key(&ty) {
                 diags.push(

@@ -169,6 +169,56 @@ fn on_enter_requires_the_simulation_clock() {
     );
 }
 
+/// A WRITER SCHEDULED AFTER THE REACTION IS REFUSED.
+///
+/// The entered set is emptied at the end of the tick, so a system that writes
+/// the state into a later layer records a transition this system has already
+/// looked past - the effect is dropped silently, every tick, for as long as the
+/// program runs.
+#[test]
+fn a_writer_that_runs_after_the_reaction_is_refused() {
+    let e = errors(
+        "enum Phase { Ready, Active }
+         component Act { phase: Phase }
+         component Hits { n: i64 }
+         system react() stage(FixedUpdate) on_enter(Phase::Active) {
+             for h in query<&mut Hits> { h.n = h.n + 1 }
+         }
+         system flip() stage(FixedUpdate) after(react) {
+             for a in query<&mut Act> { a.phase = Phase::Active }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        e.iter()
+            .any(|m| m.contains("does not run before") && m.contains("flip")),
+        "a writer ordered after the reaction must be refused: {e:?}"
+    );
+}
+
+/// THE CONTROL: the same two systems, ordered the right way round. Without it a
+/// check that reported every `on_enter` beside a writer would pass the test
+/// above and make the feature unusable.
+#[test]
+fn a_writer_that_runs_first_is_left_alone() {
+    let e = errors(
+        "enum Phase { Ready, Active }
+         component Act { phase: Phase }
+         component Hits { n: i64 }
+         system flip() stage(FixedUpdate) {
+             for a in query<&mut Act> { a.phase = Phase::Active }
+         }
+         system react() stage(FixedUpdate) after(flip) on_enter(Phase::Active) {
+             for h in query<&mut Hits> { h.n = h.n + 1 }
+         }
+         fn main() { run_systems() }",
+    );
+    assert!(
+        !e.iter().any(|m| m.contains("does not run before")),
+        "a correctly ordered writer was reported: {e:?}"
+    );
+}
+
 /// THE CROSS-MODULE CASE. A variant belongs to its type and its type belongs to
 /// its module, so `on_enter` must mangle like `owns` and not stay global like
 /// `job`. If it did not, the enum would resolve to nothing and every correct
