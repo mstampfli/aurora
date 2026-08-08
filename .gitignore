@@ -14,6 +14,10 @@ Thumbs.db
 *.exe
 *.obj
 *.o
+# `aurorac build` with no -o names its output after the entry file, so a
+# cli test building a `main.aur` drops a `main` executable in whatever
+# directory cargo ran it from. One was committed before this line existed.
+/crates/aurorac/main
 
 # Generated render dumps
 *.ppm
