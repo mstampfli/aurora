@@ -6,6 +6,9 @@
 //! * A definition `mod m { fn f }` becomes a top-level `fn` named `m::f`.
 //! * A reference to a sibling (`f` â†’ `m::f`) or a submodule path (`s::g` â†’
 //!   `m::s::g`) inside the module is rewritten to the mangled name.
+//! * A path that reaches THROUGH an item keeps what hangs off it: `s::E::V`
+//!   becomes `m::s::E` plus a separate `V`, because the definition is mangled
+//!   to `m::s::E` and the variant is not part of its name.
 //! * Qualified references from *outside* (`m::f`) are resolved by the backend,
 //!   which joins multi-segment call paths with `::`.
 //!
@@ -31,12 +34,31 @@ pub fn flatten_modules_tracked(items: Vec<Item>) -> (Vec<Item>, Vec<(String, Str
     (out, refs)
 }
 
+/// Every module in `items`, by its full path, so a path can be walked as far as
+/// it stays modules. Collected before anything is flattened, because flattening
+/// consumes the `mod` items that carry the structure.
+fn module_paths(items: &[Item], prefix: &str, out: &mut HashSet<String>) {
+    for item in items {
+        if let ItemKind::Mod(name, Some(inner)) = &item.kind {
+            let path = if prefix.is_empty() {
+                name.name.clone()
+            } else {
+                format!("{prefix}::{}", name.name)
+            };
+            module_paths(inner, &path, out);
+            out.insert(path);
+        }
+    }
+}
+
 fn flatten_modules_into(items: Vec<Item>, refs: &mut Vec<(String, String, Span)>) -> Vec<Item> {
+    let mut modules = HashSet::new();
+    module_paths(&items, "", &mut modules);
     let mut out = Vec::new();
     for item in items {
         match item.kind {
             ItemKind::Mod(name, Some(inner)) => {
-                out.extend(flatten_mod_into(&name.name, inner, refs))
+                out.extend(flatten_mod_into(&name.name, inner, refs, &modules))
             }
             // A bodiless `mod NAME;` carries no items of its own: the file module
             // loader (`modload.rs`) has already appended `NAME.aur` as an inline
@@ -53,6 +75,7 @@ fn flatten_mod_into(
     prefix: &str,
     items: Vec<Item>,
     refs: &mut Vec<(String, String, Span)>,
+    modules: &HashSet<String>,
 ) -> Vec<Item> {
     let mut flat = Vec::new();
     let mut own = Vec::new();
@@ -69,6 +92,7 @@ fn flatten_mod_into(
                     &format!("{prefix}::{}", sub.name),
                     inner,
                     refs,
+                    modules,
                 ));
             }
             // Resolved by the file module loader into a top-level block (see above).
@@ -90,6 +114,7 @@ fn flatten_mod_into(
             refs: &seen,
             locals: &locals,
             submods: &submods,
+            modules,
             bound: HashSet::new(),
         };
         rewrite_item(&mut item, &cx);
@@ -107,6 +132,12 @@ struct Cx<'a> {
     /// Module-level item names (functions/structs/enums/consts) defined here.
     locals: &'a HashSet<String>,
     submods: &'a HashSet<String>,
+    /// Every module in the PROGRAM, by its full path (`outer`, `outer::inner`).
+    ///
+    /// `submods` answers "is this one of my children"; this answers "how far
+    /// down does a path stay modules", which is what separates the item's name
+    /// from a variant or associated function hanging off it.
+    modules: &'a HashSet<String>,
     /// Names bound by enclosing params / `let`s / closure params / pattern
     /// binders. A reference to one of these is a LOCAL, not a module item, so
     /// it must NOT be module-qualified even if it shares a name with an item.
@@ -123,6 +154,7 @@ impl<'a> Cx<'a> {
             refs: self.refs,
             locals: self.locals,
             submods: self.submods,
+            modules: self.modules,
             bound,
         }
     }
@@ -425,9 +457,41 @@ fn rewrite_path(p: &mut aurora_ast::Path, cx: &Cx) {
             p.segments[0].ident.name = format!("{}::{}", cx.prefix, n);
         }
     } else if cx.submods.contains(&p.segments[0].ident.name) {
-        let joined = p.joined();
+        // A path REACHING INTO a submodule: `s::g` names `prefix::s::g`.
+        //
+        // ONLY THE SEGMENTS THAT NAME THE ITEM ARE JOINED. This used to join the
+        // whole path and truncate to one segment, which is right for `s::g` and
+        // wrong for anything that names something THROUGH an item: `s::E::V` was
+        // collapsed into the single identifier `prefix::s::E::V`, so the variant
+        // stopped being a variant and the checker reported it as an undefined
+        // bare name. The same enum written from outside the module compiled, and
+        // so did `s::g()` beside it - only reaching a variant through a
+        // submodule was broken, which is a shape nothing in the tree used yet.
+        //
+        // The sibling-item branch below already had this right and says so: the
+        // definition is mangled to `prefix::E`, so the variant or associated
+        // function stays a segment of its own. This is that rule, for a name one
+        // or more modules further down.
+        let mut mods = 0;
+        let mut walked = cx.prefix.to_string();
+        while mods < p.segments.len() {
+            let deeper = format!("{walked}::{}", p.segments[mods].ident.name);
+            if !cx.modules.contains(&deeper) {
+                break;
+            }
+            walked = deeper;
+            mods += 1;
+        }
+        // `mods` segments named modules; the next one names the item. Whatever
+        // follows it belongs to the item, not to its name.
+        let item_end = (mods + 1).min(p.segments.len());
+        let joined = p.segments[..item_end]
+            .iter()
+            .map(|s| s.ident.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
         p.segments[0].ident.name = format!("{}::{}", cx.prefix, joined);
-        p.segments.truncate(1);
+        p.segments.drain(1..item_end);
     } else if p.segments.len() > 1
         && !cx.locals.contains(&p.segments[0].ident.name)
         && !cx.bound.contains(&p.segments[0].ident.name)
