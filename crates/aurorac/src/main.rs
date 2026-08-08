@@ -1238,12 +1238,65 @@ impl Drop for TempFile {
 struct LinkLock(std::path::PathBuf);
 
 impl LinkLock {
-    const STALE: std::time::Duration = std::time::Duration::from_secs(900);
-    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+    /// A lock older than this was left by a build that died, and is broken.
+    ///
+    /// A legitimate hold is the inner `cargo build -p aurora-exe`, measured at
+    /// 11-15 seconds; this is twenty times that, so a LIVE holder is never
+    /// mistaken for a dead one even on a cold cache or a loaded machine.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(300);
+    /// And this is how long a waiter tries before giving up with an error.
+    ///
+    /// It was 1800 seconds. That is not a timeout, it is a hang: a suite that
+    /// wedged here went quiet for THIRTY MINUTES and took two gate runs with it
+    /// before anybody looked at `ps`. A wait this long cannot be distinguished
+    /// from a deadlock by the person watching, so it should not be possible to
+    /// wait it. Seven minutes is far past any real queue and short enough to
+    /// read as a failure rather than a mystery.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(420);
+    /// After this much waiting, SAY SO. Silence is what made the wedge expensive
+    /// to find, not the waiting itself.
+    const ANNOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Is the process that wrote this lock still alive?
+    ///
+    /// AGE IS A GUESS; LIVENESS IS THE QUESTION. A build killed by a signal
+    /// never runs `Drop`, so its lock file outlives it - and every later build
+    /// then waited out `STALE` for a holder that had not existed for minutes.
+    /// That is not hypothetical: it was caught in the act, a suite futex-waiting
+    /// on `link.lock` whose recorded pid was dead, at 0% CPU, silent.
+    ///
+    /// The pid is already in the file, so asking is free. `/proc/<pid>` is the
+    /// Linux answer; anywhere else this says "cannot tell" and the age rule
+    /// still applies, which is why `STALE` stays.
+    fn holder_is_gone(path: &std::path::Path) -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            return false;
+        };
+        // Our own pid is obviously alive, and a lock we hold is not an orphan.
+        if pid == std::process::id() {
+            return false;
+        }
+        !std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    /// Whoever wrote the lock file, for a message that names them.
+    fn holder(path: &std::path::Path) -> String {
+        match std::fs::read_to_string(path) {
+            Ok(s) if !s.trim().is_empty() => format!("pid {}", s.trim()),
+            _ => "an unknown process".to_string(),
+        }
+    }
 
     fn acquire(dir: &std::path::Path) -> Result<LinkLock, String> {
         let path = dir.join("link.lock");
         let start = std::time::Instant::now();
+        let mut announced = false;
         loop {
             match std::fs::OpenOptions::new()
                 .write(true)
@@ -1256,6 +1309,12 @@ impl LinkLock {
                     return Ok(LinkLock(path));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A lock whose owner is GONE is broken at once, without
+                    // waiting out the clock.
+                    if Self::holder_is_gone(&path) {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
                     // Break a lock left behind by a build that died mid-link.
                     if let Ok(md) = std::fs::metadata(&path) {
                         if let Ok(age) = md.modified().and_then(|m| {
@@ -1270,9 +1329,21 @@ impl LinkLock {
                     }
                     if start.elapsed() > Self::TIMEOUT {
                         return Err(format!(
-                            "timed out waiting for the link lock at {}",
-                            path.display()
+                            "timed out after {}s waiting for the link lock at {}, held by {}",
+                            Self::TIMEOUT.as_secs(),
+                            path.display(),
+                            Self::holder(&path)
                         ));
+                    }
+                    if !announced && start.elapsed() > Self::ANNOUNCE {
+                        announced = true;
+                        eprintln!(
+                            "waiting for the link lock at {} (held by {}); \
+                             giving up after {}s",
+                            path.display(),
+                            Self::holder(&path),
+                            Self::TIMEOUT.as_secs()
+                        );
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
@@ -2220,5 +2291,175 @@ fn cmd_parse(path: &str) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// The link lock, whose failure mode used to be a THIRTY MINUTE silence.
+///
+/// These do not test the timeout by waiting it out - that would make the suite
+/// pay for the bug. They test the two behaviours that make a wedge survivable:
+/// a lock left by a dead build is broken rather than waited on, and the lock
+/// names its holder so the message can too.
+#[cfg(test)]
+mod link_lock_tests {
+    use super::LinkLock;
+    use std::time::{Duration, SystemTime};
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("aurora_linklock_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_free_lock_is_taken_and_released() {
+        let d = tmpdir("free");
+        let path = d.join("link.lock");
+        {
+            let _g = LinkLock::acquire(&d).expect("acquire");
+            assert!(path.exists(), "the lock file should exist while held");
+        }
+        assert!(!path.exists(), "dropping the guard must remove the lock");
+    }
+
+    /// The holder is named, because "waiting" without a subject is what made the
+    /// original wedge cost two gate runs to understand.
+    #[test]
+    fn the_lock_names_its_holder() {
+        let d = tmpdir("holder");
+        let _g = LinkLock::acquire(&d).expect("acquire");
+        let who = LinkLock::holder(&d.join("link.lock"));
+        assert_eq!(who, format!("pid {}", std::process::id()), "got {who}");
+    }
+
+    #[test]
+    fn an_unreadable_lock_still_yields_a_sayable_holder() {
+        let d = tmpdir("nobody");
+        let path = d.join("link.lock");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(LinkLock::holder(&path), "an unknown process");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A build that died mid-link leaves a lock behind. It must be BROKEN, not
+    /// waited on - otherwise one crash wedges every later build on the machine.
+    ///
+    /// THE AGE IS ABSOLUTE, AND THAT IS THE WHOLE POINT. The first version of
+    /// this test aged the lock by `LinkLock::STALE + 60s` - it took its expected
+    /// value FROM THE CONSTANT UNDER TEST, so setting STALE to 99999 seconds left
+    /// it passing. It was decorative, and it was caught by mutating STALE to see
+    /// the test fail, which it did not. An hour is a claim the code does not
+    /// own: whatever STALE is, it is at most an hour.
+    #[test]
+    fn a_lock_an_hour_old_is_broken_rather_than_waited_on() {
+        let d = tmpdir("stale");
+        let path = d.join("link.lock");
+        // OUR OWN pid, which is alive, so the LIVENESS rule cannot decide this
+        // and the AGE rule is tested on its own. Written with a dead pid, this
+        // passed for the wrong reason the moment liveness was added - and the
+        // ten-second control failed, which is how it was noticed.
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(f);
+
+        // BOUNDED, because the failure mode matters as much as the pass. Calling
+        // `acquire` straight would WAIT for TIMEOUT when the rule is wrong - the
+        // mutation run proved that, failing by a 300-second harness timeout
+        // instead of an assertion. A check that takes minutes to go red is one
+        // people switch off, so this gives it two seconds and judges it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dd = d.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(LinkLock::acquire(&dd).is_ok());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => {}
+            Ok(false) => panic!("acquire failed on a lock that should have been broken"),
+            Err(_) => panic!("a lock an hour old was WAITED on rather than broken"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A lock whose owner is DEAD is broken AT ONCE - not after `STALE`.
+    ///
+    /// This is the failure that was caught live: a suite futex-waiting on a
+    /// `link.lock` whose recorded pid had not existed for minutes, at 0% CPU,
+    /// silent. The lock is FRESH here, so only liveness can explain a pass -
+    /// the age rule would still be waiting.
+    #[test]
+    fn a_lock_held_by_a_dead_process_is_broken_at_once() {
+        let d = tmpdir("dead");
+        let path = d.join("link.lock");
+        // A pid that cannot be running: above the kernel's maximum.
+        std::fs::write(&path, "4194304\n").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dd = d.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(LinkLock::acquire(&dd).is_ok());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => {}
+            Ok(false) => panic!("acquire failed on a lock whose owner is dead"),
+            Err(_) => panic!("a lock held by a DEAD process was waited on, not broken"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// And a lock held by a LIVE process is not broken, however fresh the rule
+    /// makes it tempting. Our own pid is the one process we know is running.
+    #[test]
+    fn a_lock_held_by_a_live_process_is_not_broken() {
+        let d = tmpdir("live");
+        let path = d.join("link.lock");
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dd = d.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(LinkLock::acquire(&dd).is_ok());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(700)).is_err(),
+            "a lock held by a LIVE process must be waited on, not broken"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// And a FRESH lock is not broken - the control. A staleness rule that broke
+    /// live locks would pass the test above while reintroducing the race the
+    /// lock exists to prevent.
+    ///
+    /// Ten seconds is again an ABSOLUTE claim, not one read back from STALE: a
+    /// lock that young belongs to a live build, so STALE must exceed it.
+    #[test]
+    fn a_ten_second_old_lock_is_not_broken() {
+        let d = tmpdir("fresh");
+        let path = d.join("link.lock");
+        // A LIVE holder again, isolating the age rule from the liveness one.
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let recent = SystemTime::now() - Duration::from_secs(10);
+            f.set_times(std::fs::FileTimes::new().set_modified(recent))
+                .unwrap();
+        }
+        // Acquire must NOT succeed instantly; it should still be waiting.
+        let start = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dd = d.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(LinkLock::acquire(&dd).is_ok());
+        });
+        let got = rx.recv_timeout(Duration::from_millis(700));
+        assert!(
+            got.is_err(),
+            "a fresh lock must be waited on, not broken (elapsed {:?})",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
