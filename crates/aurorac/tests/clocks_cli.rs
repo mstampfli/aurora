@@ -10,7 +10,8 @@
 //! code and then ended with "nothing to report", because `rmw` and the
 //! unreached-name list were the only sections that never counted toward the
 //! verdict. On the game, that meant hundreds of names printed under a heading
-//! calling them dead code, followed by the report calling itself empty.
+//! calling them dead code, followed by the report calling itself empty. Both
+//! halves of that were wrong and both are fixed: the count, and the claim.
 
 mod harness;
 use harness::{aurorac, program};
@@ -90,6 +91,37 @@ fn a_report_that_found_something_does_not_call_itself_empty() {
     assert!(
         !out.contains("nothing to report"),
         "the report listed a finding and then said it had nothing to report:\n{out}"
+    );
+}
+
+/// A name this program does not call. In one file that really is unused - but the
+/// pass cannot tell it from a module tree's worth of functions another script
+/// uses, because it only ever sees one program.
+const UNCALLED: &str = "component Rope { pull: i64 }\n\
+     fn used() { for r in query<&mut Rope> { r.pull = r.pull + 1 } }\n\
+     fn spare() { for r in query<&mut Rope> { r.pull = 0 } }\n\
+     fn main() { spawn(Rope { pull: 0 })\n used() }";
+
+/// The report must not state a verdict it cannot support.
+///
+/// This list was headed "dead code, or an entry point nothing declares", which
+/// its own field doc contradicts in as many words: "not an error ... the set the
+/// rule is BLIND to".
+///
+/// Measured on the game this was written for: `mod` compiles a whole module tree,
+/// so a 60-line script importing two modules put 452 names here - among them the
+/// function that advances every animation clock, which another script calls on
+/// every frame and which that project's gate proves has a caller.
+#[test]
+fn the_blind_spot_list_is_not_called_dead_code() {
+    let out = clocks("clocks_uncalled", UNCALLED);
+    assert!(
+        out.contains("spare"),
+        "precondition: an uncalled name must land in the blind-spot list:\n{out}"
+    );
+    assert!(
+        !out.contains("dead code"),
+        "the report stated a verdict it cannot support from one program:\n{out}"
     );
 }
 

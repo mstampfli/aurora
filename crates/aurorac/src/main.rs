@@ -2092,9 +2092,28 @@ fn cmd_clocks(path: &str) -> ExitCode {
         r.rmw.len()
     );
     if !my_unreached.is_empty() {
+        // WHAT THIS LIST IS, stated as what the pass knows rather than as a
+        // verdict it cannot support.
+        //
+        // It used to be headed "dead code, or an entry point nothing declares".
+        // The pass sees ONE program: `mod` compiles a whole module tree, so a
+        // script that calls two functions from it builds all of them, and every
+        // name it does not reach lands here. Measured on the game this was
+        // written for, a 60-line script produced 452 of them - among them the
+        // function that advances every animation clock, which another script
+        // calls on every frame and which that project's own gate proves has a
+        // caller.
+        //
+        // The field's own doc had it right all along - "not an error ... the set
+        // the rule is BLIND to" - and only this heading disagreed with it.
         println!(
-            "\nYOURS, REACHED BY NEITHER CLOCK - dead code, or an entry point nothing declares"
+            "\nYOURS, REACHED BY NO ENTRY POINT HERE - the blind spot counted above, not a verdict"
         );
+        println!(
+            "  `mod` compiles a whole module tree, so everything this program does not call is \
+             listed."
+        );
+        println!("  Another entry point may use them: this pass sees one program at a time.");
         for n in &my_unreached {
             println!("  {n}");
         }
