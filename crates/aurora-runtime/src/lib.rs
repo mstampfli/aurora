@@ -2949,6 +2949,15 @@ struct QFrame {
     /// And WHICH world it was computed against, so a frame can never be handed
     /// to a different world that reached the same structure count.
     world: u64,
+    /// Built under an `on_enter` restriction, so it describes the entities that
+    /// entered a state THIS TICK rather than everything the query selects.
+    ///
+    /// Such a frame is never cached and never served from the cache. The cache
+    /// key is (world, structure, required, excluded) and a restriction is in
+    /// none of those, so a restricted frame stored under it would be handed to
+    /// an ordinary query - which would then silently see only the entities that
+    /// happened to change state.
+    restricted: bool,
 }
 
 thread_local! {
@@ -3147,7 +3156,14 @@ pub(crate) const CELL_TRACE: usize = 13;
 /// The clip store. Asset data the SIMULATION asks about - see `clips.rs` for
 /// why it may not live behind the frontend's thread-local.
 pub(crate) const CELL_CLIPS: usize = 14;
-pub(crate) const ROUTED_CELLS: usize = 15;
+/// The entered-state sets behind `on_enter`. Routed for exactly the reason the
+/// note above this list gives, and for the reason `CELL_TRACE` records: a
+/// transition recorded by a system in a MULTI-SYSTEM layer would otherwise land
+/// in a worker thread's freshly zeroed map and be dropped in silence, and the
+/// `on_enter` system would then simply not run - a legal-looking answer that
+/// every caller handles.
+pub(crate) const CELL_ENTERED: usize = 15;
+pub(crate) const ROUTED_CELLS: usize = 16;
 
 /// A `*const ParWorld` that may be sent to a pool worker.
 ///
@@ -3398,64 +3414,95 @@ pub unsafe extern "C" fn aurora_query_begin(
     // components every tick and changes no membership - which is most of them -
     // pays for the walk once instead of sixty times a second.
     let (world, version) = with_world(|w| (w.id, w.structure));
-    let cached = QCACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let hit = c.iter().position(|f| {
-            f.world == world && f.built_at == version && f.required == ids && f.excluded == excl
-        });
-        hit.map(|i| c.swap_remove(i))
-    });
+    // `on_enter` narrows this system to the entities that entered a state this
+    // tick. The answer changes every tick by construction, so a restricted frame
+    // is neither taken from the cache nor put back into it.
+    let restrict = RESTRICT.with(|r| r.get());
+    let cached = if restrict.is_some() {
+        None
+    } else {
+        QCACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            let hit = c.iter().position(|f| {
+                f.world == world && f.built_at == version && f.required == ids && f.excluded == excl
+            });
+            hit.map(|i| c.swap_remove(i))
+        })
+    };
     if let Some(frame) = cached {
         let len = frame.ents.len() as i64;
         QUERY.with(|q| q.borrow_mut().push(frame));
         return len;
     }
 
-    let matches: Vec<i64> = with_world(|w| {
-        // DRIVEN BY THE SMALLEST REQUIRED COLUMN, not by every entity in the
-        // world. The old query walked all entities and hash-probed each one for
-        // every required component; this walks the shortest dense column and
-        // indexes the others. A query for a component two entities carry no
-        // longer costs anything proportional to a world of ten thousand.
-        let Some(&drive) = ids
-            .iter()
-            .min_by_key(|t| w.stores.get(t).map_or(0, |s| s.live))
-        else {
-            // No required components: every live entity matches, minus the
-            // excluded ones.
-            return (0..w.gen.len())
-                .filter(|&i| w.live[i])
-                .map(|i| ent_id(i as u32, w.gen[i]))
+    let matches: Vec<i64> = if let Some(state) = restrict {
+        // DRIVEN BY WHAT ENTERED, which is the whole performance argument for
+        // `on_enter`: a handful of entities changed state, so the loop costs the
+        // handful and not the world. The component filters still apply - the
+        // system's query is still its query.
+        let entered = entered_of(state);
+        with_world(|w| {
+            entered
+                .into_iter()
+                .filter(|&e| w.alive(e))
                 .filter(|&e| {
                     let idx = ent_index(e);
+                    ids.iter()
+                        .all(|t| w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
+                        && !excl
+                            .iter()
+                            .any(|t| w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
+                })
+                .collect()
+        })
+    } else {
+        with_world(|w| {
+            // DRIVEN BY THE SMALLEST REQUIRED COLUMN, not by every entity in the
+            // world. The old query walked all entities and hash-probed each one for
+            // every required component; this walks the shortest dense column and
+            // indexes the others. A query for a component two entities carry no
+            // longer costs anything proportional to a world of ten thousand.
+            let Some(&drive) = ids
+                .iter()
+                .min_by_key(|t| w.stores.get(t).map_or(0, |s| s.live))
+            else {
+                // No required components: every live entity matches, minus the
+                // excluded ones.
+                return (0..w.gen.len())
+                    .filter(|&i| w.live[i])
+                    .map(|i| ent_id(i as u32, w.gen[i]))
+                    .filter(|&e| {
+                        let idx = ent_index(e);
+                        !excl
+                            .iter()
+                            .any(|t| w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
+                    })
+                    .collect();
+            };
+            let Some(driver) = w.stores.get(&drive) else {
+                return Vec::new();
+            };
+            driver
+                // A vacated row belongs to nobody. Removal leaves the row in place
+                // rather than swapping the last one into it, because moving a row
+                // moves it out from under a pointer some open loop is holding - so
+                // `owner` has holes, and `live_rows` is the one place that knows it.
+                .live_rows()
+                .map(|(_, idx)| idx)
+                .filter(|&idx| {
+                    ids.iter().all(|t| {
+                        *t == drive || w.stores.get(t).is_some_and(|s| s.row(idx).is_some())
+                    })
+                })
+                .filter(|&idx| {
                     !excl
                         .iter()
                         .any(|t| w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
                 })
-                .collect();
-        };
-        let Some(driver) = w.stores.get(&drive) else {
-            return Vec::new();
-        };
-        driver
-            // A vacated row belongs to nobody. Removal leaves the row in place
-            // rather than swapping the last one into it, because moving a row
-            // moves it out from under a pointer some open loop is holding - so
-            // `owner` has holes, and `live_rows` is the one place that knows it.
-            .live_rows()
-            .map(|(_, idx)| idx)
-            .filter(|&idx| {
-                ids.iter()
-                    .all(|t| *t == drive || w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
-            })
-            .filter(|&idx| {
-                !excl
-                    .iter()
-                    .any(|t| w.stores.get(t).is_some_and(|s| s.row(idx).is_some()))
-            })
-            .map(|idx| ent_id(idx, w.gen[idx as usize]))
-            .collect()
-    });
+                .map(|idx| ent_id(idx, w.gen[idx as usize]))
+                .collect()
+        })
+    };
     let len = matches.len() as i64;
     // AND THE POINTERS, once, here - instead of one host call per entity per
     // component from the compiled loop.
@@ -3499,6 +3546,7 @@ pub unsafe extern "C" fn aurora_query_begin(
             excluded: excl.to_vec(),
             built_at: version,
             world,
+            restricted: restrict.is_some(),
         });
     });
     len
@@ -3582,7 +3630,7 @@ pub extern "C" fn aurora_query_end() {
     // liveness bytes a despawn cleared are gone with it - so a frame that did not
     // survive its own body is dropped rather than cached.
     let (world, version) = with_world(|w| (w.id, w.structure));
-    if frame.built_at == version && frame.world == world {
+    if !frame.restricted && frame.built_at == version && frame.world == world {
         QCACHE.with(|c| {
             let mut c = c.borrow_mut();
             // One frame per shape: replace an older one for the same query
@@ -4121,6 +4169,115 @@ impl TraceSlot {
 
 const TRACE: TraceSlot = TraceSlot;
 
+/// WHICH ENTITIES ENTERED WHICH STATE THIS TICK - the whole of `on_enter`.
+///
+/// A state key is `comp_id("Enum::Variant")`, the same name-hash space component
+/// ids live in, so the enum name the flattener already mangled per module is
+/// what both sides agree on.
+#[derive(Default)]
+struct Entered {
+    /// State key -> the entities that entered it, IN WRITE ORDER. Order is part
+    /// of the answer: this engine hashes its world and replays tapes, so a set
+    /// that iterated differently between two runs would break determinism for
+    /// no reason.
+    by_state: std::collections::HashMap<i64, Vec<i64>>,
+    /// `(state, entity)` already recorded this tick.
+    ///
+    /// A machine that leaves a state and re-enters it inside one tick has
+    /// entered it once as far as anything observable goes, and dispatching twice
+    /// would run an effect twice. Kept as a set rather than scanning `by_state`
+    /// so a tick that transitions ten thousand entities stays linear.
+    seen: HashSet<(i64, i64)>,
+}
+
+thread_local! {
+    static ENTERED_OWN: RefCell<Entered> = RefCell::new(Entered::default());
+}
+
+/// The entered sets, routed to the batch owner's while this thread is a worker.
+/// See `ROUTED_CELLS` and `CELL_ENTERED`.
+struct EnteredSlot;
+
+impl EnteredSlot {
+    fn with<R>(&self, f: impl FnOnce(&RefCell<Entered>) -> R) -> R {
+        let batch = par_batch();
+        if batch.is_null() {
+            return ENTERED_OWN.with(f);
+        }
+        // SAFETY: as for every other routed cell - the owner is blocked in
+        // `Latch::wait` until this job reports done, so its cell is alive.
+        unsafe {
+            with_par_cell(
+                batch,
+                par_cell(batch, CELL_ENTERED) as *const RefCell<Entered>,
+                f,
+            )
+        }
+    }
+}
+
+const ENTERED: EnteredSlot = EnteredSlot;
+
+thread_local! {
+    /// The state THIS thread's currently-running system is restricted to.
+    ///
+    /// Per-thread and NOT routed, which is the opposite of `ENTERED` and is the
+    /// point: a parallel layer runs several systems at once, each with its own
+    /// (or no) restriction, so one shared slot would narrow a system's
+    /// neighbours to a state they never asked about. One worker runs one system,
+    /// so the running system's restriction is exactly a property of the thread -
+    /// the same reason the query stack and the frame arena are per-thread.
+    static RESTRICT: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record that `e` entered `state`. Emitted by codegen at a watched component
+/// write, never called from Aurora source.
+///
+/// # Safety
+/// Takes no pointers; `extern "C"` for the JIT.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_note_enter(state: i64, e: i64) {
+    ENTERED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.seen.insert((state, e)) {
+            c.by_state.entry(state).or_default().push(e);
+        }
+    });
+}
+
+/// Restrict this thread's queries to the entities that entered `state`.
+///
+/// # Safety
+/// Takes no pointers; `extern "C"` for the JIT.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_restrict_enter(state: i64) {
+    RESTRICT.with(|r| r.set(Some(state)));
+}
+
+/// Lift the restriction. Always paired with `aurora_restrict_enter`, including
+/// on the paths where the system returns early.
+///
+/// # Safety
+/// Takes no pointers; `extern "C"` for the JIT.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_restrict_clear() {
+    RESTRICT.with(|r| r.set(None));
+}
+
+/// Everything that entered `state` this tick, in write order.
+fn entered_of(state: i64) -> Vec<i64> {
+    ENTERED.with(|c| c.borrow().by_state.get(&state).cloned().unwrap_or_default())
+}
+
+/// Drop every entered set. Called once per FIXED STEP.
+fn entered_clear() {
+    ENTERED.with(|c| {
+        let mut c = c.borrow_mut();
+        c.by_state.clear();
+        c.seen.clear();
+    });
+}
+
 /// Append one write. Emitted by codegen at a component field store, never
 /// called from Aurora source - which is why its row is `internal`.
 ///
@@ -4454,6 +4611,11 @@ pub unsafe extern "C" fn aurora_run_fixed(
         // Incrementing BEFORE the step means `tick_count()` is the tick being
         // simulated right now, and the value after the frame is unchanged.
         FIXED.with(|f| f.borrow_mut().ticks += 1);
+        // A NEW TICK IS A NEW SET OF TRANSITIONS. Cleared per STEP and not per
+        // frame for the same reason the counter above it is: at three ticks per
+        // frame, a per-frame clear would let a state entered on the first step
+        // dispatch again on the second and third.
+        entered_clear();
         let mut at = 0usize;
         for &len in lens {
             let len = len.max(0) as usize;
@@ -4499,6 +4661,7 @@ fn routed_cells() -> [*const (); ROUTED_CELLS] {
     c[CELL_PADS] = aurora_window::pad::own_cell();
     c[CELL_TRACE] = TRACE_OWN.with(|t| t as *const _ as *const ());
     c[CELL_CLIPS] = crate::clips::own_cell();
+    c[CELL_ENTERED] = ENTERED_OWN.with(|t| t as *const _ as *const ());
     c
 }
 
