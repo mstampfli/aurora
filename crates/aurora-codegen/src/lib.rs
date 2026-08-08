@@ -125,6 +125,7 @@ enum Term {
     Diverged,
 }
 
+#[derive(Clone)]
 struct FnInfo {
     id: FuncId,
     /// Codegen types of the (non-self for methods are included) parameters.
@@ -416,6 +417,13 @@ struct Env {
     /// the bitcasting closure ABI in `compile_lambda`; absent => the plain
     /// all-i64 path. `RefCell` because it's filled while bodies compile.
     closure_sigs: std::cell::RefCell<HashMap<String, ClosureSig>>,
+    /// A named function used as a VALUE -> the shim that carries it.
+    ///
+    /// A closure value is the pair `[fn_ptr, env_ptr]`, called with the env
+    /// pointer first and every argument in a raw i64 slot. A top-level function
+    /// has neither, so its address cannot be handed over directly; the shim is
+    /// that translation and nothing else.
+    fn_value_shims: HashMap<String, String>,
     /// Systems in declaration order (compiled fn keys), for `run_systems()`.
     /// Struct names that are COMPONENTS, not plain structs.
     ///
@@ -770,6 +778,28 @@ impl Env {
         let idx = layout.variants.iter().position(|v| v.name == var)?;
         Some((enm, idx))
     }
+}
+
+/// A named function as a VALUE: the closure pair `[shim_ptr, 0]`.
+///
+/// The null environment is the whole difference from a closure, and the indirect
+/// call passes it straight back to the shim, which ignores it.
+fn fn_value(
+    m: &mut dyn Module,
+    b: &mut FunctionBuilder,
+    env: &Env,
+    name: &str,
+) -> Option<(Value, Cty)> {
+    let shim = env.fn_value_shims.get(name)?;
+    let info = env.fns.get(name)?;
+    let sid = env.fns.get(shim)?.id;
+    let fref = m.declare_func_in_func(sid, b.func);
+    let faddr = b.ins().func_addr(env.ptr_ty, fref);
+    let cl = alloc(b, env, 2);
+    store_at(b, cl, 0, faddr);
+    let zero = b.ins().iconst(env.ptr_ty, 0);
+    store_at(b, cl, 1, zero);
+    Some((cl, Cty::Fn(info.params.clone(), Box::new(info.ret.clone()))))
 }
 
 /// JIT-compile and call an **all-integer** entry function.
@@ -1530,7 +1560,7 @@ fn lower(
     let mut closures: HashMap<aurora_span::Span, String> = HashMap::new();
     let mut lambda_captures: HashMap<String, Vec<String>> = HashMap::new();
     let mut lambdas: Vec<(String, Vec<String>, Vec<String>, &Expr)> = Vec::new();
-    let mut found: Vec<&Expr> = Vec::new();
+    let mut found = Lifted::default();
     for item in &module.items {
         match &item.kind {
             ItemKind::Fn(f) => {
@@ -1556,7 +1586,7 @@ fn lower(
     for bn in builtin_names() {
         exclude.insert(bn.to_string());
     }
-    for (n, ce) in found.iter().enumerate() {
+    for (n, ce) in found.closures.iter().enumerate() {
         if let ExprKind::Closure { params, body } = &ce.kind {
             let name = format!("__lambda_{n}");
             let pnames: Vec<String> = params
@@ -1575,6 +1605,42 @@ fn lower(
             lambda_captures.insert(name.clone(), captures.clone());
             lambdas.push((name, pnames, captures, body));
         }
+    }
+
+    // A NAMED FUNCTION USED AS A VALUE needs a shim carrying the closure ABI.
+    //
+    // `apply(|x| x * 2, 5)` runs today and `apply(twice, 5)` does not, which is
+    // one feature with a hole rather than two features: a `fn(i64) -> i64`
+    // parameter is called indirectly through `[fn_ptr, env_ptr]`, and a
+    // top-level function has no environment and a signature of its own declared
+    // types. The shim reinterprets each raw slot, calls the real function, and
+    // returns the result as bits - so the call site keeps ONE indirect path and
+    // never learns which kind of function it holds.
+    //
+    // Only functions the program actually uses as a value get one, and only
+    // those returning a scalar: an aggregate return travels by an sret pointer
+    // that the closure convention has no slot for, and those keep the error they
+    // already had rather than getting a shim that would quietly mis-marshal.
+    let mut fn_value_shims: HashMap<String, String> = HashMap::new();
+    let mut shim_list: Vec<(String, String)> = Vec::new();
+    for pth in &found.fn_values {
+        let target = pth.joined();
+        if fn_value_shims.contains_key(&target) {
+            continue;
+        }
+        let Some(info) = fns.get(&target) else {
+            continue;
+        };
+        if info.sret {
+            continue;
+        }
+        let arity = info.params.len();
+        let shim = format!("__fnval_{}", fn_value_shims.len());
+        let mut sig_ctys = vec![Cty::I64];
+        sig_ctys.extend(std::iter::repeat_n(Cty::I64, arity));
+        declare(jmod, &mut fns, &shim, sig_ctys, Cty::I64)?;
+        fn_value_shims.insert(target.clone(), shim.clone());
+        shim_list.push((target, shim));
     }
 
     // Systems compile to zero-arg functions; `run_systems()` calls them in order.
@@ -1643,6 +1709,7 @@ fn lower(
         build_profile,
         trait_types,
         line_starts,
+        fn_value_shims,
     };
 
     // A second pass, now that `env` can evaluate consts the AST pass could not
@@ -1687,6 +1754,24 @@ fn lower(
         let id = env.fns[name].id;
         jmod.define_function(id, &mut ctx)
             .map_err(|e| format!("define `{name}`: {e}"))?;
+        jmod.clear_context(&mut ctx);
+    }
+
+    // Compile the fn-value shims.
+    for (target, shim) in &shim_list {
+        let info = env.fns[target].clone();
+        let mut ctys = vec![Cty::I64];
+        ctys.extend(std::iter::repeat_n(Cty::I64, info.params.len()));
+        set_sig(&mut ctx, &*jmod, &ctys, &Cty::I64, p);
+        if let Err(e) = compile_fn_value_shim(jmod, &mut ctx, &info) {
+            jmod.clear_context(&mut ctx);
+            set_sig(&mut ctx, &*jmod, &ctys, &Cty::I64, p);
+            stub_body(&mut ctx, false, &Cty::I64, p);
+            failed.insert(shim.clone(), e);
+        }
+        let id = env.fns[shim].id;
+        jmod.define_function(id, &mut ctx)
+            .map_err(|e| format!("define `{shim}`: {e}"))?;
         jmod.clear_context(&mut ctx);
     }
 
@@ -1924,6 +2009,41 @@ fn compile_body(
 }
 
 /// Compile a lambda-lifted closure (no captures): i64 params -> i64 body.
+/// The body of a named function's value shim: unpack, call, repack.
+///
+/// Slot 0 is the environment pointer the closure convention always passes and a
+/// named function has none, so it is ignored. Every other slot arrives as raw
+/// i64 bits and is reinterpreted to the parameter's real type - which is what
+/// makes an `f64` parameter survive the trip - and the result goes back the same
+/// way.
+///
+/// There is no user code here, so nothing can fail to lower: the shim is a
+/// translation between two calling conventions.
+fn compile_fn_value_shim(
+    jmod: &mut dyn Module,
+    ctx: &mut codegen::Context,
+    info: &FnInfo,
+) -> Result<(), String> {
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let mut argv = Vec::with_capacity(info.params.len());
+    for (i, pc) in info.params.iter().enumerate() {
+        let raw = b.block_params(entry)[1 + i];
+        argv.push(from_i64_bits(&mut b, raw, pc));
+    }
+    let fref = jmod.declare_func_in_func(info.id, b.func);
+    let call = b.ins().call(fref, &argv);
+    let ret = b.inst_results(call)[0];
+    let raw = to_i64_bits(&mut b, ret, &info.ret);
+    b.ins().return_(&[raw]);
+    b.finalize();
+    Ok(())
+}
+
 fn compile_lambda(
     jmod: &mut dyn Module,
     ctx: &mut codegen::Context,
@@ -3111,9 +3231,13 @@ fn tr_expr(
             let name = &p.segments[0].ident.name;
             match l.scope.get(name).cloned() {
                 Some((var, cty)) => (b.use_var(var), cty),
-                // Not a local, so it may be a `const` (a module's const was
-                // mangled to the single name `m::NAME`), lowered inline.
-                None => return tr_const(m, b, l, env, name),
+                // Not a local, so it is a named function READ rather than called,
+                // or a `const` (a module's const was mangled to the single name
+                // `m::NAME`) lowered inline.
+                None => match fn_value(m, b, env, name) {
+                    Some(v) => v,
+                    None => return tr_const(m, b, l, env, name),
+                },
             }
         }
         ExprKind::Path(p) => {
@@ -3123,6 +3247,10 @@ fn tr_expr(
                 let joined = p.joined();
                 if env.consts.contains_key(&joined) {
                     return tr_const(m, b, l, env, &joined);
+                }
+                // A module's function, read rather than called.
+                if let Some(v) = fn_value(m, b, env, &joined) {
+                    return Ok(Term::Val(v.0, v.1));
                 }
                 return Err("unsupported path expression in JIT".into());
             };
@@ -6916,7 +7044,22 @@ fn fn_abi(f: &aurora_ast::FnDecl) -> (Vec<Cty>, Cty) {
 // which closures are dangerous.
 
 /// Collect every closure expression reachable from `block` (for lambda lifting).
-fn collect_closures<'a>(block: &'a Block, out: &mut Vec<&'a Expr>) {
+/// What a body needs LIFTED out of it before it can be compiled.
+///
+/// ONE walk collects both, because two walks over the same expression tree would
+/// have to agree about every form the language has, and the next form added
+/// would be taught to only one of them.
+#[derive(Default)]
+struct Lifted<'a> {
+    /// Closure expressions; each compiles to a function of its own.
+    closures: Vec<&'a Expr>,
+    /// Paths naming something used AS A VALUE rather than called. A named
+    /// function in this position needs a shim carrying the closure ABI - see
+    /// `fn_value_shims`.
+    fn_values: Vec<&'a aurora_ast::Path>,
+}
+
+fn collect_closures<'a>(block: &'a Block, out: &mut Lifted<'a>) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Let(le) => {
@@ -6932,12 +7075,16 @@ fn collect_closures<'a>(block: &'a Block, out: &mut Vec<&'a Expr>) {
     }
 }
 
-fn cc_expr<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+fn cc_expr<'a>(e: &'a Expr, out: &mut Lifted<'a>) {
     match &e.kind {
         ExprKind::Closure { body, .. } => {
-            out.push(e);
+            out.closures.push(e);
             cc_expr(body, out);
         }
+        // A PATH IN VALUE POSITION. Every path that is not the callee of a call
+        // reaches here, so a named function used as a value is visible before
+        // any body is compiled - which is when its shim has to be declared.
+        ExprKind::Path(p) => out.fn_values.push(p),
         ExprKind::Paren(x) | ExprKind::Unary(_, x) | ExprKind::Cast(x, _) | ExprKind::Try(x) => {
             cc_expr(x, out)
         }
@@ -6947,10 +7094,17 @@ fn cc_expr<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
         }
         ExprKind::Pipe { value, func } => {
             cc_expr(value, out);
-            cc_expr(func, out);
+            // `x |> f` calls `f`; the same rule as a call's callee.
+            if !matches!(func.kind, ExprKind::Path(_)) {
+                cc_expr(func, out);
+            }
         }
         ExprKind::Call { callee, args, .. } => {
-            cc_expr(callee, out);
+            // A path callee is CALLED, not read - it needs no shim. Any other
+            // callee shape is an ordinary value and is walked.
+            if !matches!(callee.kind, ExprKind::Path(_)) {
+                cc_expr(callee, out);
+            }
             for a in args {
                 cc_expr(&a.value, out);
             }
