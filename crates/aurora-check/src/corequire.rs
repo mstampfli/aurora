@@ -26,16 +26,23 @@
 //! an entity spawned without a component it needs.
 //!
 //! **A spawn whose components are not all named literally is not enforced, and
-//! says so.** If an argument is a call or a variable, this pass cannot know
-//! which component it produces, so the set it can see is incomplete and any
-//! "missing" it reported would be a guess - a check that cries wolf gets
-//! switched off. It warns instead, and only when one of the components it CAN
-//! read carries a requirement, because a skip nobody is told about reads
-//! exactly like a pass.
+//! says so.** If an argument is an expression this pass cannot resolve, the set
+//! it can see is incomplete and any "missing" it reported would be a guess - a
+//! check that cries wolf gets switched off. It warns instead, and only when one
+//! of the components it CAN read carries a requirement, because a skip nobody
+//! is told about reads exactly like a pass.
+//!
+//! **A CALL is resolved through its return type**, because that is not a guess:
+//! `fn shown() -> Shown` can return nothing else. Without this, hoisting the
+//! components every spawn shares into one helper - which is what stops four
+//! spawn sites drifting apart - silently downgraded the whole site to the
+//! warning above, and it took FOUR requirements with it. A rule that punishes
+//! the very deduplication the rest of the design asks for is a rule that gets
+//! worked around.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aurora_ast::{visit, Expr, ItemKind, Module, Path};
+use aurora_ast::{visit, Expr, ExprKind, ItemKind, Module, Path, TypeKind};
 use aurora_diag::Diagnostic;
 use aurora_span::Span;
 
@@ -93,6 +100,25 @@ struct SpawnSite {
 #[derive(Default)]
 struct Spawns {
     sites: Vec<SpawnSite>,
+    /// Which component each function PROVABLY produces, from its return type.
+    ///
+    /// `fn shown() -> Shown` can return nothing else, so counting its call as a
+    /// `Shown` is not the guess this pass refuses to make - it is the signature
+    /// read literally, which is the same standard a named component meets.
+    returns: BTreeMap<String, String>,
+}
+
+impl Spawns {
+    /// The component a CALL produces, or `None` if its callee is not a function
+    /// whose return type names one.
+    fn produced_by_call(&self, e: &Expr) -> Option<String> {
+        if let ExprKind::Call { callee, .. } = &e.kind {
+            if let ExprKind::Path(p) = &callee.kind {
+                return self.returns.get(&p.joined()).cloned();
+            }
+        }
+        None
+    }
 }
 
 impl<'ast> visit::Visitor<'ast> for Spawns {
@@ -104,7 +130,9 @@ impl<'ast> visit::Visitor<'ast> for Spawns {
             let mut named = BTreeSet::new();
             let mut complete = true;
             for a in args {
-                match aurora_ast::structural_component(&a.value) {
+                match aurora_ast::structural_component(&a.value)
+                    .or_else(|| self.produced_by_call(&a.value))
+                {
                     Some(n) => {
                         named.insert(n);
                     }
@@ -164,7 +192,28 @@ pub(crate) fn check_corequire(module: &Module, diags: &mut Vec<Diagnostic>) {
         }
     }
 
-    let mut spawns = Spawns::default();
+    // WHAT EACH FUNCTION PRODUCES, from its signature.
+    //
+    // Built after `components`, because a return type only counts when it names
+    // a component - `fn hp() -> i64` produces nothing an entity carries.
+    let mut returns: BTreeMap<String, String> = BTreeMap::new();
+    for item in &module.items {
+        if let ItemKind::Fn(f) = &item.kind {
+            if let Some(t) = &f.ret {
+                if let TypeKind::Path(p) = &t.kind {
+                    let named = p.joined();
+                    if components.contains(&named) {
+                        returns.insert(f.name.name.clone(), named);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut spawns = Spawns {
+        returns,
+        ..Default::default()
+    };
     visit::Visitor::visit_module(&mut spawns, module);
 
     for site in &spawns.sites {

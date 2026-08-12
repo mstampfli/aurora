@@ -142,14 +142,23 @@ fn a_plain_struct_may_not_require_anything() {
 
 #[test]
 fn a_spawn_this_pass_cannot_read_is_not_guessed_at() {
-    // One argument is a call, so the set of components is not fully known. The
-    // check must stay quiet: a false "you are missing Shown" on a spawn that
+    // One argument is a call whose return type is NOT a component, so the set of
+    // components is not fully known.
+    // The check must stay quiet: a false "you are missing Shown" on a spawn that
     // supplies it dynamically would get the whole check switched off.
+    //
+    // This said `shown()` until calls gained a return-type resolution, at which
+    // point the fixture stopped demonstrating anything - the spawn became fully
+    // readable AND satisfied, so the assertion passed for a reason that had
+    // nothing to do with guessing. A call that yields no component is what this
+    // pass still cannot see - and a BINDING is not, because a bare identifier is
+    // read as a component NAME, which is its own defect and not this one.
     let e = errors(
         "component Shown { vis: i64 }
          component Hull2 requires Shown { hp: i64 }
-         fn shown() -> Shown { Shown { vis: 1 } }
-         fn make() { spawn(Hull2 { hp: 1 }, shown()) }
+         fn hp() -> i64 { 1 }
+         fn other() -> i64 { 2 }
+         fn make() { spawn(Hull2 { hp: hp() }, other()) }
          fn main() { make() }",
     );
     assert!(
@@ -167,8 +176,9 @@ fn a_spawn_it_cannot_read_is_reported_as_unchecked() {
     let (module, _) = parse_str(
         "component Shown { vis: i64 }
          component Hull2 requires Shown { hp: i64 }
-         fn shown() -> Shown { Shown { vis: 1 } }
-         fn make() { spawn(Hull2 { hp: 1 }, shown()) }
+         fn hp() -> i64 { 1 }
+         fn other() -> i64 { 2 }
+         fn make() { spawn(Hull2 { hp: hp() }, other()) }
          fn main() { make() }",
     );
     let warnings: Vec<String> = check(&module)
@@ -239,5 +249,65 @@ fn an_unmet_requirement_is_still_caught_across_module_flattening() {
     assert!(
         e.iter().any(|m| m.contains("Shown")),
         "an unmet requirement inside a module was not caught: {e:?}"
+    );
+}
+
+// --- a component reached through a helper is still a component --------------
+//
+// Hoisting the components a set of spawns share into one function is how they
+// stop drifting apart, and it used to cost the whole site its check: one
+// computed argument downgraded every requirement at that spawn to a warning.
+// A return type is not a guess, so it does not have to.
+
+#[test]
+fn a_component_returned_by_a_helper_is_still_checked() {
+    let e = errors(
+        "component Shown { vis: i64 }
+         component Hull requires Shown { hp: i64 }
+         fn hull() -> Hull { Hull { hp: 1 } }
+         fn make() { spawn(hull()) }
+         fn main() { make() }",
+    );
+    assert!(
+        e.iter()
+            .any(|m| m.contains("`Hull`") && m.contains("`Shown`")),
+        "a spawn whose component comes from a helper must still be checked: {e:?}"
+    );
+}
+
+#[test]
+fn two_helpers_that_satisfy_the_requirement_are_accepted() {
+    let e = errors(
+        "component Shown { vis: i64 }
+         component Hull requires Shown { hp: i64 }
+         fn hull() -> Hull { Hull { hp: 1 } }
+         fn shown() -> Shown { Shown { vis: 1 } }
+         fn make() { spawn(hull(), shown()) }
+         fn main() { make() }",
+    );
+    assert!(
+        e.is_empty(),
+        "the requirement IS satisfied, through helpers: {e:?}"
+    );
+}
+
+#[test]
+fn a_call_that_returns_no_component_still_suppresses_the_check() {
+    // The honest limit stays honest: a function whose return type is not a
+    // component tells this pass nothing, so the site is still incomplete.
+    let (module, _) = parse_str(
+        "component Shown { vis: i64 }
+         component Hull requires Shown { hp: i64 }
+         fn hp() -> i64 { 1 }
+         fn make() { spawn(Hull { hp: hp() }, other()) }
+         fn other() -> i64 { 2 }
+         fn main() { make() }",
+    );
+    let warned = check(&module)
+        .into_iter()
+        .any(|d| !d.is_error() && d.message.contains("NOT checked"));
+    assert!(
+        warned,
+        "an argument this pass cannot resolve must still be reported as unchecked"
     );
 }
