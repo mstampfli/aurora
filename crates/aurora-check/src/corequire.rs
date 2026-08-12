@@ -100,6 +100,15 @@ struct SpawnSite {
 #[derive(Default)]
 struct Spawns {
     sites: Vec<SpawnSite>,
+    /// Every component the module declares.
+    ///
+    /// `structural_component` answers "which component does this expression
+    /// NAME", and for a bare path it can only answer with the path - it has no
+    /// way to tell a component NAME from a VARIABLE that happens to be in scope.
+    /// That is right for `attach(e, Hull)` and wrong for `spawn(hull, c)`, and
+    /// the caller that can tell them apart is this one, because it is the only
+    /// one holding the declared set.
+    components: BTreeSet<String>,
     /// Which component each function PROVABLY produces, from its return type.
     ///
     /// `fn shown() -> Shown` can return nothing else, so counting its call as a
@@ -131,6 +140,7 @@ impl<'ast> visit::Visitor<'ast> for Spawns {
             let mut complete = true;
             for a in args {
                 match aurora_ast::structural_component(&a.value)
+                    .filter(|c| self.components.contains(c))
                     .or_else(|| self.produced_by_call(&a.value))
                 {
                     Some(n) => {
@@ -211,6 +221,7 @@ pub(crate) fn check_corequire(module: &Module, diags: &mut Vec<Diagnostic>) {
     }
 
     let mut spawns = Spawns {
+        components: components.clone(),
         returns,
         ..Default::default()
     };

@@ -311,3 +311,39 @@ fn a_call_that_returns_no_component_still_suppresses_the_check() {
         "an argument this pass cannot resolve must still be reported as unchecked"
     );
 }
+
+#[test]
+fn a_component_supplied_through_a_binding_is_not_reported_missing() {
+    // A bare identifier is a VARIABLE. Reading it as a component NAMED `c` made
+    // this pass report a requirement as unmet on a spawn that plainly meets it -
+    // the cries-wolf failure its own header is written against. Found while
+    // re-aiming an unrelated fixture, which is the only reason anyone looked.
+    let e = errors(
+        "component Shown { vis: i64 }
+         component Hull3 requires Shown { hp: i64 }
+         fn shown() -> Shown { Shown { vis: 1 } }
+         fn make() { let c = shown(); spawn(Hull3 { hp: 1 }, c) }
+         fn main() { make() }",
+    );
+    assert!(
+        !e.iter().any(|m| m.contains("requires")),
+        "a spawn supplying its requirement through a binding was reported as missing it: {e:?}"
+    );
+}
+
+#[test]
+fn a_spawn_naming_a_component_by_bare_path_is_still_read() {
+    // The control. Narrowing to declared names must not stop a bare component
+    // name from counting, or the fix would trade one blind spot for another.
+    let e = errors(
+        "component Shown { vis: i64 }
+         component Hull4 requires Shown { hp: i64 }
+         fn make() { spawn(Hull4 { hp: 1 }) }
+         fn main() { make() }",
+    );
+    assert!(
+        e.iter()
+            .any(|m| m.contains("`Hull4`") && m.contains("`Shown`")),
+        "a spawn missing its requirement must still be caught: {e:?}"
+    );
+}
