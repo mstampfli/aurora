@@ -1544,12 +1544,127 @@ fn mangle(name: &str, args: &[String]) -> String {
     format!("{name}${}", args.join("$"))
 }
 
+/// The type a bare name denotes, for a concrete argument that IS just a name.
+fn path_type(name: &str, span: crate::Span) -> Type {
+    Type {
+        kind: TypeKind::Path(crate::Path {
+            segments: vec![crate::PathSeg {
+                ident: crate::Ident {
+                    name: name.to_string(),
+                    span,
+                },
+                args: Vec::new(),
+            }],
+            span,
+        }),
+        span,
+    }
+}
+
+/// An array length, as a name fragment - and `None` for a length this pass
+/// cannot name UNAMBIGUOUSLY.
+///
+/// `len` is an EXPRESSION, not a number, so `[i64; SQUAD_COUNT]` is as legal as
+/// `[i64; 3]`. Naming the const by its spelling would give ONE type TWO names
+/// the moment a program writes both, and two names for one type means two
+/// specializations whose fields are identical and whose mangled struct names are
+/// not - a mismatch between a value built as one and annotated as the other.
+/// So only an integer literal is named here, and anything else keeps the
+/// behaviour this function was written to fix: no name, no specialization, and
+/// the compiler's existing honest refusal rather than silently wrong code.
+///
+/// A SLICE (`[T]`, `len: None`) is named apart from every array, because a slice
+/// is a different type and sharing a spelling with `[T; 0]` would alias them.
+///
+/// `if let` RATHER THAN A `match` WITH A CATCH-ALL, and the catch-all census is
+/// right to want it that way: this asks whether the length is ONE thing, and a
+/// new `ExprKind` variant can never change that answer. A `match` here would be
+/// blind dispatch spelled as a question.
+fn array_len(len: &Option<Box<Expr>>) -> Option<String> {
+    let Some(e) = len else {
+        return Some("slice".to_string());
+    };
+    if let ExprKind::Int(v, _) = &e.kind {
+        return Some(v.to_string());
+    }
+    None
+}
+
+/// The TYPE a canonical name denotes - the inverse of `type_head`.
+///
+/// The whole of monomorphization speaks in type-argument NAMES: `Inst`, `Wanted`
+/// and `mangle` all key on strings, and `specialize_fn`, `specialize_struct`,
+/// `specialize_enum_decl` and `impl_subst` each hold nothing but names by the
+/// time they build a substitution. An array cannot be written by renaming an
+/// identifier, so the substitution needs the type back - and because the name
+/// `type_head` gives an array carries its length and its element, it IS the type,
+/// losslessly. Decoding here beats carrying a second table threaded through
+/// every one of those builders.
+///
+/// `$` IS THE MARKER AND THAT IS DELIBERATE: an Aurora identifier cannot contain
+/// one, so no user type can ever be named `arr$3$i64` and be mistaken for an
+/// array. `mangle` already uses `$` to join, and nothing anywhere SPLITS a
+/// mangled name, so a `$` inside one argument is safe.
+///
+/// Anything that is not an encoded array is a plain name, which is what every
+/// concrete type argument was before this.
+fn decode_type(name: &str, span: crate::Span) -> Type {
+    if let Some(rest) = name.strip_prefix("slice$") {
+        return Type {
+            kind: TypeKind::Array {
+                elem: Box::new(decode_type(rest, span)),
+                len: None,
+            },
+            span,
+        };
+    }
+    if let Some(rest) = name.strip_prefix("arr$") {
+        if let Some((n, elem)) = rest.split_once('$') {
+            if let Ok(v) = n.parse::<u128>() {
+                return Type {
+                    kind: TypeKind::Array {
+                        elem: Box::new(decode_type(elem, span)),
+                        len: Some(Box::new(Expr {
+                            kind: ExprKind::Int(v, None),
+                            span,
+                        })),
+                    },
+                    span,
+                };
+            }
+        }
+    }
+    path_type(name, span)
+}
+
 /// The head type name of a (possibly generic) path type, e.g. `Box<i64>` → "Box".
+///
+/// AN ARRAY GETS A NAME TOO, and it has to, because monomorphization keys every
+/// specialization on a type-argument name: `Inst`, `Wanted` and `mangle` all
+/// speak in strings. Returning `None` here meant `held([1, 2, 3])` resolved no
+/// `T`, emitted no specialization, and failed codegen with "cannot find function
+/// `held`" on a program `aurorac check` had just passed - the checker resolves
+/// the generic perfectly well, so only the monomorphizer could not name the type.
+///
+/// The spelling avoids `$`, which `mangle` uses as its separator, and encodes
+/// the length so `[i64; 3]` and `[i64; 4]` cannot collide - and recurses, so
+/// `[[i64; 3]; 2]` is `arr2_arr3_i64` rather than two different types sharing a
+/// name. The real `Type` is carried beside the name in `Gen.tys`; this string is
+/// the key, not the substitution.
+///
+/// This is the THIRD gap of one shape in this pass, and the comment on
+/// `Gen.consts` already named it: "an environment that could not name something
+/// the program plainly names". A program plainly writes `[i64; 3]`.
 fn type_head(t: &Type) -> Option<String> {
     match &t.kind {
         TypeKind::Path(p) => p.segments.last().map(|s| s.ident.name.clone()),
         // A region annotation is transparent to monomorphization.
         TypeKind::Region(_, inner) => type_head(inner),
+        TypeKind::Array { elem, len } => match (array_len(len), type_head(elem)) {
+            (Some(n), Some(e)) if n == "slice" => Some(format!("slice${e}")),
+            (Some(n), Some(e)) => Some(format!("arr${n}${e}")),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1568,6 +1683,32 @@ fn guess_type(e: &Expr, gen: &Gen, vars: &HashMap<String, String>) -> Option<Str
         // nothing and the call kept its generic name, while `held(7)` resolved -
         // a generic that worked for positive numbers and not negative ones.
         ExprKind::Binary(_, a, b) => guess_type(a, gen, vars).or_else(|| guess_type(b, gen, vars)),
+        // AN ARRAY LITERAL HAS A TYPE, and without these two arms `held([1, 2, 3])`
+        // inferred nothing while `held(7)` beside it resolved - the same shape as
+        // the arm above, which exists because a negative literal is written
+        // `0 - 1`, and the same shape as `Gen.consts`. Naming the array type in
+        // `type_head` is only half of it: that half lets a `Held<[i64; 3]>`
+        // ANNOTATION resolve, and this half lets the CALL that builds one resolve
+        // without an annotation. Both halves are needed, and the first alone
+        // still failed with "cannot find function `held`".
+        //
+        // The element type comes from the first element, which is what the
+        // checker has already agreed they all share by the time this runs.
+        ExprKind::Array(xs) => xs
+            .first()
+            .and_then(|x| guess_type(x, gen, vars))
+            .map(|e| format!("arr${}${}", xs.len(), e)),
+        // `[v; N]` is only nameable when N is a literal, for the reason
+        // `array_len` gives: a const length would give one type two names. An
+        // `if let` for the same reason it uses one - this asks whether the count
+        // is ONE thing, not what kind of expression it is.
+        ExprKind::ArrayRepeat { value, count } => {
+            if let ExprKind::Int(n, _) = &count.kind {
+                guess_type(value, gen, vars).map(|e| format!("arr${n}${e}"))
+            } else {
+                None
+            }
+        }
         // A variable whose type we've tracked (parameter / `let`).
         ExprKind::Path(p) if p.segments.len() == 1 => vars
             .get(&p.segments[0].ident.name)
@@ -1728,7 +1869,15 @@ fn subst_type(t: &mut Type, subst: &HashMap<String, String>) {
         TypeKind::Path(p) => {
             if p.segments.len() == 1 {
                 if let Some(c) = subst.get(&p.segments[0].ident.name) {
-                    p.segments[0].ident.name = c.clone();
+                    // REPLACED, not renamed. This wrote the concrete name over
+                    // the generic parameter's identifier, which says everything
+                    // a NAMED type needs and nothing an array does - there is no
+                    // identifier you can spell that means `[i64; 3]`. Decoding
+                    // the name back into a type covers both: a plain name decodes
+                    // to the same single-segment path this used to produce.
+                    let c = c.clone();
+                    *t = decode_type(&c, t.span);
+                    return;
                 }
             }
             for seg in &mut p.segments {
@@ -1989,10 +2138,29 @@ fn param_types(params: &[crate::Param]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for p in params {
         if let crate::Param::Normal { name, ty, .. } = p {
-            if let TypeKind::Path(path) = &ty.kind {
-                if path.segments.len() == 1 && path.segments[0].args.is_empty() {
-                    out.insert(name.name.clone(), path.segments[0].ident.name.clone());
+            match &ty.kind {
+                TypeKind::Path(path) => {
+                    // A BARE name only. A `Box<i64>` param's head is "Box", and
+                    // the type it actually has is the specialized `Box$i64` - so
+                    // recording the head here would name the wrong type.
+                    if path.segments.len() == 1 && path.segments[0].args.is_empty() {
+                        out.insert(name.name.clone(), path.segments[0].ident.name.clone());
+                    }
                 }
+                // AN ARRAY PARAM HAS A TYPE TOO, and this is the third of three
+                // places that had to learn it. `held<T>` specialized for
+                // `[i64; 3]` has a `v: [i64; 3]`, and its body is `Held { v: v }`
+                // - so `infer_struct_args` asks `guess_type(v)`, `guess_type`
+                // asks this map, and an array param that was not in it answered
+                // nothing. The struct literal then kept its generic name and
+                // codegen said "unknown struct `Held` in JIT", which is the exact
+                // error the comment on this function was written about.
+                TypeKind::Array { .. } => {
+                    if let Some(h) = type_head(ty) {
+                        out.insert(name.name.clone(), h);
+                    }
+                }
+                _ => {}
             }
         }
     }

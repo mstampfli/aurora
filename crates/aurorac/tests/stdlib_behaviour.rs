@@ -1743,3 +1743,85 @@ fn main() {
         "and the f64 instantiation in the SAME component must be independent of it"
     );
 }
+
+/// A generic's type argument may be an ARRAY - the fifth bug of the family above.
+///
+/// Monomorphization keys every specialization on a type-argument NAME STRING
+/// (`Inst`, `Wanted` and `mangle` all speak in strings), and `type_head` answered
+/// `None` for anything that is not a path. So an array argument was never named,
+/// never specialized and never emitted, and `held([1, 2, 3])` failed with
+/// "cannot find function `held`" on a program `aurorac check` had just passed -
+/// the checker resolves the generic perfectly well; only the monomorphizer could
+/// not name the type. The module's own doc comment had carried the admission from
+/// the start: "Traits and array-of-`T` fields remain future work."
+///
+/// It behaved exactly like its four predecessors - THREE passes each had to learn
+/// the same thing, and each half looked like a whole fix because the error MOVED
+/// rather than going away: naming the type in `type_head` got as far as
+/// "unknown struct `Held` in JIT", which is bug 1's symptom arriving one step
+/// later, and `param_types` not recording an array parameter was why.
+///
+/// The three-length spread is the point: `[i64; 2]`, `[i64; 3]` and a nested
+/// `[[i64; 2]; 2]` are three DIFFERENT types, and one name shared between any two
+/// of them would mean one reading the other's storage.
+#[test]
+fn a_generic_takes_an_array_argument() {
+    let src = r#"
+component Kit { held: Held<[i64; 3]>, pair: Held<[i64; 2]> }
+
+system bump() stage(FixedUpdate) {
+    for k in query<&mut Kit> {
+        let a = k.held.get()
+        k.held.set([a[0] + 1, a[1], a[2]])
+    }
+}
+
+fn main() {
+    set_tick_rate(60.0)
+    set_fixed_dt(1.0 / 60.0)
+    spawn(Kit { held: held([7, 8, 9]), pair: held([0 - 1, 4]) })
+    let mut a = [0, 0, 0]
+    let mut p = [0, 0]
+    for k in query<&Kit> { a = k.held.get(); p = k.pair.get() }
+    println("born " + str(a[0]) + " " + str(a[2]) + " " + str(p[0]) + " " + str(p[1]))
+    run_systems()
+    for k in query<&Kit> { a = k.held.get() }
+    println("bumped " + str(a[0]) + " " + str(a[1]))
+    let n = held([[1, 2], [3, 4]])
+    let m = n.get()
+    println("nested " + str(m[1][0]))
+}
+"#;
+    let out = run_ok("generic_over_array", src);
+    let mut got = std::collections::HashMap::new();
+    for r in rows(&out) {
+        got.insert(r[0].clone(), r[1..].to_vec());
+    }
+    let born = got.get("born").expect("born row");
+    assert_eq!(
+        (
+            born[0].as_str(),
+            born[1].as_str(),
+            born[2].as_str(),
+            born[3].as_str()
+        ),
+        ("7", "9", "-1", "4"),
+        "a component field `Held<[i64; 3]>` beside a `Held<[i64; 2]>` - two array \
+         lengths are two types (got {born:?})"
+    );
+    assert_eq!(
+        got.get("bumped").expect("bumped row")[0],
+        "8",
+        "the METHOD on an array instantiation, called from a fixed system"
+    );
+    assert_eq!(
+        got.get("bumped").expect("bumped row")[1],
+        "8",
+        "and the elements it did not touch must survive the set"
+    );
+    assert_eq!(
+        got.get("nested").expect("nested row")[0],
+        "3",
+        "`[[i64; 2]; 2]` must not collide with `[i64; 2]`"
+    );
+}
