@@ -75,8 +75,6 @@ pub const E_SIM_UNOWNED: &str = "E0332";
 pub const E_FRAME_READ: &str = "E0333";
 /// A component declared as both layers.
 pub const E_TWO_LAYERS: &str = "E0334";
-/// A system declares `owns` for a component the frame is said to own.
-pub const E_FRAME_OWNED: &str = "E0335";
 
 /// Components carrying `attr`, and the span that declared it.
 fn tagged(module: &Module, attr: &str) -> BTreeMap<String, Span> {
@@ -174,8 +172,35 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
                 }
             }
         }
+        // WHAT IS NEVER WRITTEN CANNOT HAVE TWO WRITERS.
+        //
+        // The rule exists so that a value a rule depends on has ONE answer. A
+        // component written once at spawn and read for the rest of its life
+        // cannot disagree with itself, and demanding an owner for it would mean
+        // inventing one - a system nominated to write something it never writes.
+        // Immutable-after-spawn is stronger than owned, not weaker.
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        for item in &module.items {
+            // A trait method signature has no body; everything else that can
+            // hold a query does.
+            let body = match &item.kind {
+                ItemKind::System(s) => &s.body,
+                ItemKind::Fn(f) => match &f.body {
+                    Some(b) => b,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            for q in aurora_ast::reachable_queries(module, body) {
+                for t in &q.terms {
+                    if let aurora_ast::QTerm::Write(p) | aurora_ast::QTerm::OptWrite(p) = t {
+                        written.insert(p.joined());
+                    }
+                }
+            }
+        }
         for (comp, span) in &sim {
-            if owned.contains(comp) {
+            if owned.contains(comp) || !written.contains(comp) {
                 continue;
             }
             diags.push(
@@ -199,37 +224,6 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
         return;
     }
 
-    // AN OWNER FOR STATE NOTHING DEPENDS ON IS A CONTRADICTION.
-    //
-    // `owns` exists so that one system is the single authority for a value other
-    // code relies on. `@frame` says the opposite in as many words - the frame is
-    // free to write it from anywhere BECAUSE nothing depends on it. A component
-    // carrying both is not a component with two properties, it is a component
-    // whose layer was guessed.
-    for item in &module.items {
-        let ItemKind::System(s) = &item.kind else {
-            continue;
-        };
-        for (comp, _) in aurora_ast::owned_components(s) {
-            let Some(span) = frame.get(&comp) else {
-                continue;
-            };
-            diags.push(
-                Diagnostic::error(format!(
-                    "`{}` declares `owns({comp})`, but `{comp}` is declared `@frame`",
-                    s.name.name
-                ))
-                .with_code(E_FRAME_OWNED)
-                .primary(s.name.span, "frame state has no owner, because nothing depends on it")
-                .secondary(*span, "declared `@frame` here")
-                .note(
-                    "an owner is the single authority for a value other code relies on, and \
-                     `@frame` says no rule may rely on this one. If it needs an owner it is \
-                     `@sim` state",
-                ),
-            );
-        }
-    }
     for item in &module.items {
         let ItemKind::System(s) = &item.kind else {
             continue;

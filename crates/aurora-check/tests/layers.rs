@@ -124,10 +124,12 @@ fn the_frame_may_write_what_the_frame_owns() {
 }
 
 #[test]
-fn frame_state_may_not_have_an_owner() {
-    // `owns` names the single authority for a value other code relies on, and
-    // `@frame` says no rule may rely on this one. A component carrying both had
-    // its layer guessed.
+fn frame_state_may_have_an_owner() {
+    // Ownership and layer are DIFFERENT PROPERTIES. `@frame` says no rule
+    // depends on the value, which is why it may be written from anywhere; it
+    // does not say a single writer is forbidden. Someone who wants one system
+    // authoritative over the camera is asking for a real guarantee, and there is
+    // no reason to refuse it.
     let e = errors(
         "@frame
          component Cam { yaw: f64 }
@@ -136,8 +138,26 @@ fn frame_state_may_not_have_an_owner() {
          }
          fn main() {}",
     );
-    assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("owns(Cam)"), "{}", e[0]);
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn sim_state_nobody_writes_needs_no_owner() {
+    // WHAT IS NEVER WRITTEN CANNOT HAVE TWO WRITERS. The rule exists so a value
+    // a rule depends on has one answer; a component spawned once and read for
+    // the rest of its life cannot disagree with itself, and demanding an owner
+    // would mean nominating a system to write something it never writes.
+    // Measured in poly-souls: `arena::Room`, `sim::Npc` and `sim::RootMotion`
+    // are all spawn-and-read, with no `&mut` anywhere in the tree.
+    let e = errors(
+        "@sim
+         component Room { a: i64 }
+         system pick(dt: Time) stage(FixedUpdate) {
+             for r in query<&Room> { let _ = r.a }
+         }
+         fn main() {}",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
 }
 
 #[test]
