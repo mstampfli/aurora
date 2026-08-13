@@ -205,3 +205,82 @@ fn a_plain_field_beside_a_mailbox_is_still_owned() {
     );
     assert!(e.iter().any(|m| m.contains("`aim` writes `Body`")), "{e:?}");
 }
+
+// ---------------------------------------------------------------------------
+// `@places(C)` - AN AUTHORISED PLACEMENT
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_declared_placement_may_write_a_component_it_does_not_own() {
+    // A placement is not a step. A room standing up, a script staging a fight
+    // and a load restoring a save all need the body to BE somewhere before the
+    // next frame draws it, and a mailbox cannot say that - it says it NEXT TICK,
+    // which draws one frame at the old position.
+    let e = errors(
+        "component Body { x: i64 }
+         @places(Body)
+         fn put_body(d: i64) { for b in query<&mut Body> { b.x = d } }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         fn main() { put_body(2) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn the_same_write_without_the_declaration_is_still_refused() {
+    // THE PAIR. Identical source but for the attribute, so what the test proves
+    // is that the DECLARATION is doing the work - not that the check quietly
+    // stopped looking at functions shaped like this one.
+    let e = errors(
+        "component Body { x: i64 }
+         fn put_body(d: i64) { for b in query<&mut Body> { b.x = d } }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         fn main() { put_body(2) }",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`put_body` writes `Body`"), "{}", e[0]);
+}
+
+#[test]
+fn a_placement_is_authorised_for_the_component_it_names_and_no_other() {
+    // NOT A HOLE. The exemption is keyed by COMPONENT, so a function that
+    // declares it places `Body` and then also writes `Health` is refused for
+    // `Health` exactly as before. An exemption keyed by FUNCTION would have made
+    // one honest placement a licence to write anything.
+    let e = errors(
+        "component Body { x: i64 }
+         component Health { hp: i64 }
+         @places(Body)
+         fn put_body(d: i64) {
+             for b in query<&mut Body> { b.x = d }
+             for h in query<&mut Health> { h.hp = 0 }
+         }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         system heal(dt: Time) stage(FixedUpdate) owns(Health) {
+             for h in query<&mut Health> { h.hp = 1 }
+         }
+         fn main() { put_body(2) }",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`put_body` writes `Health`"), "{}", e[0]);
+}
+
+#[test]
+fn declaring_a_placement_of_an_unowned_component_says_nothing() {
+    // CONTROL. `@places` grants nothing that was not already allowed: with no
+    // owner there is no rule to be exempt from, so this is neither an error nor
+    // a way to acquire one.
+    let e = errors(
+        "component Body { x: i64 }
+         @places(Body)
+         fn put_body(d: i64) { for b in query<&mut Body> { b.x = d } }
+         fn main() { put_body(2) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}

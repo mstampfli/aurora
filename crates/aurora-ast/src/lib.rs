@@ -185,6 +185,7 @@ pub fn is_shader_stage(attrs: &[Attr]) -> bool {
 /// | `noreplicate` | `aurora-net`: a field the replicator must not send |
 /// | `quantize` | `aurora-net`: the step a replicated field is quantized to |
 /// | `tick`, `frame`, `anyclock` | [`CLOCK_ATTRS`] - `aurora-check`'s clock colouring |
+/// | `places` | `aurora-check`'s `owns`: an AUTHORISED write to a component this fn does not own |
 ///
 /// Adding an attribute means adding a consumer AND a row here; the point is that
 /// a name with no consumer cannot look supported.
@@ -199,6 +200,7 @@ pub const KNOWN_ATTRS: &[&str] = &[
     "frame",
     "anyclock",
     "harness",
+    "places",
 ];
 
 /// Which clock a function DECLARES it runs on.

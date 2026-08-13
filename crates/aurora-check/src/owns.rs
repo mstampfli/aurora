@@ -100,6 +100,68 @@ fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
     out
 }
 
+/// Every function DECLARING it places a component, and which ones - `@places(C)`.
+///
+/// # The gap this fills, and why it is a declaration rather than an exemption
+///
+/// `owns` governs who MUTATES a row, and a mailbox handles the frame handing the
+/// owner an input LATER. Neither covers the third thing a real game does: putting
+/// a body somewhere RIGHT NOW. A placement is not a step and it cannot wait for
+/// the next tick - a room that stands up, a script that stages a fight, a load
+/// that restores a save all need the body to BE there before the next frame draws
+/// it, and routing that through a mailbox draws one frame at the old position.
+///
+/// Measured on a real game: `sim::body_move` cannot declare `owns(Body)` at all
+/// today, because `put_body`, `place_body` and `set_body` write `Body` from
+/// outside it. So the component with fourteen writers and the longest drift
+/// history in the tree is the one component ownership says nothing about, purely
+/// because the mechanism had no word for "an authorised placement".
+///
+/// # Why this is not a hole in `owns`
+///
+/// It is DECLARED, on the function that does it, naming the component. So it is
+/// greppable and countable exactly the way `@anyclock`'s population is - one grep
+/// says how many authorised writers a component has, and a fourth appearing in a
+/// diff is visible in review. An exemption inferred from the shape of the code
+/// would have neither property.
+///
+/// It also does not widen: a function carrying `@places(Body)` is still refused
+/// if it writes anything ELSE that is owned, because the exemption is keyed by
+/// component, not by function.
+///
+/// Names are `joined()` exactly as [`aurora_ast::owned_components`] joins them,
+/// so `@places(sim::Body)` and `owns(sim::Body)` name the same string. Matching
+/// on the last segment instead would refuse to distinguish two modules' `Body`,
+/// which is the collision that function's own doc warns about.
+fn placing_fns(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in &module.items {
+        let name = match &item.kind {
+            ItemKind::Fn(f) => f.name.name.clone(),
+            ItemKind::System(s) => s.name.name.clone(),
+            _ => continue,
+        };
+        let mut comps = BTreeSet::new();
+        for a in &item.attrs {
+            if a.name.name != "places" {
+                continue;
+            }
+            for arg in &a.args {
+                let aurora_ast::AttrArg::Positional(e) = arg else {
+                    continue;
+                };
+                if let aurora_ast::ExprKind::Path(p) = &e.kind {
+                    comps.insert(p.joined());
+                }
+            }
+        }
+        if !comps.is_empty() {
+            out.insert(name, comps);
+        }
+    }
+    out
+}
+
 /// Does this body assign a PLAIN field - one that is not a mailbox?
 ///
 /// `b.want_x.set(v)` is a method call on a mailbox and posts to it; `b.face = f`
@@ -198,6 +260,7 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
     }
 
     let boxes_of = mailbox_fields(module);
+    let places_of = placing_fns(module);
 
     // And every DIRECT write anywhere, so the diagnostic names the function that
     // actually performs it rather than every caller above it.
@@ -227,6 +290,12 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
                 }
             }
             if sanctioned.get(&comp).is_some_and(|ok| ok.contains(name)) {
+                continue;
+            }
+            // AN AUTHORISED PLACEMENT, declared on the function that performs it.
+            // Keyed by COMPONENT, so `@places(Body)` does not excuse a write to
+            // anything else this function happens to own-violate.
+            if places_of.get(name).is_some_and(|cs| cs.contains(&comp)) {
                 continue;
             }
             diags.push(
