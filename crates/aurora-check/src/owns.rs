@@ -274,7 +274,7 @@ pub(crate) fn assigns_plain_field(
 
 /// The components this body writes THROUGH A QUERY, and through a builtin that
 /// touches storage it does not name. Not the ones it spawns.
-fn query_writes(body: &aurora_ast::Block) -> BTreeSet<String> {
+pub(crate) fn query_writes(body: &aurora_ast::Block) -> BTreeSet<String> {
     let found = aurora_ast::calls_of(body);
     let mut out = BTreeSet::new();
     for q in &found.queries {

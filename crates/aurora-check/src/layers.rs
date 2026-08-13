@@ -186,7 +186,6 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
         // way would be a second answer, and this check would demand owners for
         // components nothing writes.
         let boxes_of = crate::owns::mailbox_fields(module);
-        let empty = BTreeSet::new();
         let mut written: BTreeSet<String> = BTreeSet::new();
         for item in &module.items {
             let body = match &item.kind {
@@ -197,25 +196,34 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
                 },
                 _ => continue,
             };
-            for comp in sim.keys() {
-                if written.contains(comp) {
+            // THE SAME QUESTION `owns` ASKS, THROUGH THE SAME CODE. Start from
+            // the components this body writes THROUGH A QUERY, then drop the ones
+            // it only posts to: if every field it touches is a `Held` or an
+            // `Impulse`, it handed the owner an input rather than writing the
+            // row. `anim::give_mesh` takes `&mut Shown` to call `sh.mesh.set(..)`
+            // and touches none of its plain state.
+            //
+            // The component name comes from `query_writes` and is used unchanged
+            // for both lookups. Shortening it to the last path segment was how
+            // this went wrong: the mailbox map and the field test disagreed about
+            // which component was being asked about, and the answer went first
+            // over-strict and then silent.
+            // THE NAME COMES FROM THE SOURCE AND IS USED UNCHANGED. Measured
+            // rather than assumed: on a flattened tree `query_writes` yields
+            // `"sim::Vitals"` and `tagged` keys `"sim::Player"` - both qualified,
+            // both already agreeing. Shortening either side is what broke this
+            // twice, in opposite directions, and each time the result was a check
+            // that reported nothing at all.
+            for comp in crate::owns::query_writes(body) {
+                if !sim.contains_key(&comp) || written.contains(&comp) {
                     continue;
                 }
-                let short = comp.rsplit("::").next().unwrap_or(comp);
-                let boxes = boxes_of.get(comp).or_else(|| boxes_of.get(short)).unwrap_or(&empty);
-                // ASK ONLY BODIES THAT ACTUALLY BIND IT. `assigns_plain_field`
-                // FAILS OPEN - it answers "yes" when it cannot find the
-                // component bound here - because for `owns` the question is "is
-                // this a competing writer", where being unsure must refuse. The
-                // question here is the opposite way round: unsure would mean
-                // demanding an owner for something nothing writes, and `fn
-                // main() {}` binds nothing at all.
-                if crate::owns::bound_to(body, short).is_empty() {
-                    continue;
+                if let Some(boxes) = boxes_of.get(&comp) {
+                    if !crate::owns::assigns_plain_field(body, &comp, boxes) {
+                        continue;
+                    }
                 }
-                if crate::owns::assigns_plain_field(body, short, boxes) {
-                    written.insert(comp.clone());
-                }
+                written.insert(comp);
             }
         }
         for (comp, span) in &sim {

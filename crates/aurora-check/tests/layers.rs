@@ -142,6 +142,28 @@ fn frame_state_may_have_an_owner() {
 }
 
 #[test]
+fn a_plain_field_write_with_no_owner_is_refused() {
+    // THE CASE THAT WENT SILENT. A previous version of this check shortened the
+    // component name before looking it up, so the mailbox map and the plain-field
+    // test disagreed about which component was being asked about, and the answer
+    // came back "nothing is written" for everything. `sim::Player` - seventeen
+    // mutable sites, `p.dead = p.dead + 1`, no owner - passed clean.
+    //
+    // A component that assigns a plain field and has no owner must be refused,
+    // and that is the whole point of the rule.
+    let e = errors(
+        "@sim
+         component Player { dead: i64 }
+         system tick(dt: Time) stage(FixedUpdate) {
+             for p in query<&mut Player> { p.dead = p.dead + 1 }
+         }
+         fn main() {}",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("Player"), "{}", e[0]);
+}
+
+#[test]
 fn sim_state_nobody_writes_needs_no_owner() {
     // WHAT IS NEVER WRITTEN CANNOT HAVE TWO WRITERS. The rule exists so a value
     // a rule depends on has one answer; a component spawned once and read for
