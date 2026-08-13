@@ -1392,15 +1392,18 @@ fn lower(
         } else {
             ret_cty.clif(ptr_ty)
         }));
-        // For AOT, expose `main` as `aurora_user_main` so the entry shim wraps
-        // it instead of clashing with the C runtime's `main`.
-        let sym = if aot && key == "main" {
-            "aurora_user_main"
+        // For AOT, expose only the entry point. Every other generated Aurora
+        // function is an implementation detail of the object; exporting it can
+        // interpose C/runtime symbols from dynamically loaded libraries.
+        let (sym, linkage) = if aot && key == "main" {
+            ("aurora_user_main", Linkage::Export)
+        } else if aot {
+            (key, Linkage::Local)
         } else {
-            key
+            (key, Linkage::Export)
         };
         let id = jmod
-            .declare_function(sym, Linkage::Export, &sig)
+            .declare_function(sym, linkage, &sig)
             .map_err(|e| format!("declare `{key}`: {e}"))?;
         fns.insert(
             key.to_string(),

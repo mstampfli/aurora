@@ -33,3 +33,4 @@ aurora-interp.workspace = true
 # So a test can assert what a runtime `fatal()` abort SAYS, from the compiled
 # path: an image or blob fault exits 101 and takes the test binary with it.
 aurora-fault.workspace = true
+object = { version = "0.39.1", default-features = false, features = ["read_core", "elf", "macho", "coff", "pe", "xcoff", "std"] }

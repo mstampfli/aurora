@@ -3,6 +3,7 @@
 
 use crate::{build_object, jit_call, jit_call_f64};
 use aurora_parser::parse_str;
+use object::{Object, ObjectSymbol, SymbolKind, SymbolScope};
 
 fn compile_call(src: &str, entry: &str, args: &[i64]) -> i64 {
     let (module, diags) = parse_str(src);
@@ -14,6 +15,32 @@ fn compile_call_f64(src: &str, entry: &str, args: &[f64]) -> f64 {
     let (module, diags) = parse_str(src);
     assert!(!diags.iter().any(|d| d.is_error()), "parse failed");
     jit_call_f64(&module, entry, args).unwrap_or_else(|e| panic!("jit error: {e}"))
+}
+
+fn defined_text_symbol_scopes(obj: &[u8], name: &str) -> Vec<SymbolScope> {
+    let file = object::File::parse(obj).expect("emitted object is not parseable");
+    file.symbols()
+        .filter(|sym| sym.is_definition() && sym.kind() == SymbolKind::Text)
+        .filter_map(|sym| {
+            if sym.name().ok()? == name {
+                Some(sym.scope())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn exported_text_symbols(obj: &[u8]) -> Vec<String> {
+    let file = object::File::parse(obj).expect("emitted object is not parseable");
+    let mut out: Vec<String> = file
+        .symbols()
+        .filter(|sym| sym.is_definition() && sym.kind() == SymbolKind::Text)
+        .filter(|sym| sym.scope() != SymbolScope::Compilation)
+        .filter_map(|sym| sym.name().ok().map(str::to_owned))
+        .collect();
+    out.sort();
+    out
 }
 
 /// `assert` is a documented builtin the front end accepts, so the backend must
@@ -102,7 +129,8 @@ fn sys_builtins_read_the_process_environment() {
 #[test]
 fn build_object_emits_aot_object_with_entry_symbol() {
     // AOT path: lowering to a native object file must succeed and embed the
-    // wrapped entry symbol `aurora_user_main` (what the exe shim calls).
+    // wrapped entry symbol `aurora_user_main` (what the exe shim calls), without
+    // exporting helper/prelude symbols that can interpose libc/driver symbols.
     let src = "fn helper(n: i64) -> i64 { n * 2 }
     fn main() { println(helper(21)) }";
     let (module, diags) = parse_str(src);
@@ -122,6 +150,22 @@ fn build_object_emits_aot_object_with_entry_symbol() {
     assert!(
         obj.windows(needle.len()).any(|w| w == needle),
         "emitted object is missing the `aurora_user_main` entry symbol"
+    );
+    assert_eq!(
+        exported_text_symbols(&obj),
+        vec!["aurora_user_main"],
+        "AOT objects should export only the entry point"
+    );
+    assert_eq!(
+        defined_text_symbol_scopes(&obj, "helper"),
+        vec![SymbolScope::Compilation],
+        "non-entry Aurora functions must stay local to the object"
+    );
+    assert!(
+        defined_text_symbol_scopes(&obj, "time")
+            .into_iter()
+            .all(|scope| scope == SymbolScope::Compilation),
+        "prelude `time` must not be exported; it collides with libc time(3)"
     );
 }
 
