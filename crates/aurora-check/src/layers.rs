@@ -279,9 +279,15 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
                      first stale handle or missing clip makes the rules wrong",
                 )
                 .note(
-                    "that is also what makes the frame free to write it from anywhere - \
-                     nothing depends on the value. A rule that needs this fact needs it in \
-                     `@sim` state the simulation owns",
+                    "THE LAYER IS FIXED BY WHO PRODUCES THE VALUE, not by who consumes it. \
+                     `@frame` is state the frame both produces and consumes, and that is what \
+                     earns it the freedom to be written from anywhere in any order - nothing \
+                     is waiting on it. A fact the SIMULATION produces is `@sim` state with an \
+                     owner, and presentation reading that is the correct direction",
+                )
+                .note(
+                    "`&mut` counts here even if this system never reads the field: it GRANTS \
+                     read capability, and the rule is about what a rule may depend on",
                 ),
             );
         }
