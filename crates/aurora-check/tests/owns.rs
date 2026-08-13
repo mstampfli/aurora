@@ -573,3 +573,56 @@ fn one_post_in_one_function_is_still_one() {
     );
     assert!(e.is_empty(), "expected clean, got {e:?}");
 }
+
+#[test]
+fn two_systems_that_cannot_meet_are_not_two_posters() {
+    // THE FALSE POSITIVE THIS ANSWERS. Two systems posting to a last-wins field
+    // are only in conflict if they can reach the SAME ENTITY. In poly-souls the
+    // player's `guard_tick` requires `Intent` and a creature's `boss_tick`
+    // requires `Boss`; `Intent` is spawned only in `spawn_player`, `Boss` only in
+    // `spawn_boss_at`, and no entity carries both. They post to different rows of
+    // the same column, which is not last-wins at all - and the check flagged it.
+    //
+    // The spec calls this the partition test: analysis over declared filters.
+    let e = errors(
+        "component Mark { want: Held<f64> }
+         component Alpha { n: i64 }
+         component Beta { n: i64 }
+         fn one(v: f64) { for m in query<&mut Mark, &Alpha> { m.want.set(v) } }
+         fn two(v: f64) { for m in query<&mut Mark, &Beta> { m.want.set(v) } }
+         system step(dt: Time) stage(FixedUpdate) owns(Mark) {
+             for m in query<&mut Mark> { m.want.get() }
+         }
+         fn main() {
+             spawn(Mark { want: held(0.0) }, Alpha { n: 1 })
+             spawn(Mark { want: held(0.0) }, Beta { n: 2 })
+             one(1.0)
+             two(2.0)
+         }",
+    );
+    assert!(e.is_empty(), "queries that cannot select one entity are not rivals, got {e:?}");
+}
+
+#[test]
+fn two_systems_that_can_meet_are_still_two_posters() {
+    // THE CONTROL, and the one that matters most: an analysis that answered
+    // "disjoint" for everything would pass the test above and silently destroy
+    // the rule. Here both posters can reach the same entity - one filters on
+    // Alpha and the other filters on nothing - and a single spawn carries both,
+    // so the hazard is real and must still be refused.
+    let e = errors(
+        "component Mark { want: Held<f64> }
+         component Alpha { n: i64 }
+         fn one(v: f64) { for m in query<&mut Mark, &Alpha> { m.want.set(v) } }
+         fn two(v: f64) { for m in query<&mut Mark> { m.want.set(v) } }
+         system step(dt: Time) stage(FixedUpdate) owns(Mark) {
+             for m in query<&mut Mark> { m.want.get() }
+         }
+         fn main() {
+             spawn(Mark { want: held(0.0) }, Alpha { n: 1 })
+             one(1.0)
+             two(2.0)
+         }",
+    );
+    assert!(e.iter().any(|m| m.contains("want")), "overlapping queries are still rivals, got {e:?}");
+}

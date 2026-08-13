@@ -444,6 +444,183 @@ fn calls_with(body: &aurora_ast::Block, helper: &str, mine: &BTreeSet<String>) -
     f.hit
 }
 
+/// Which queries each posting function used to reach each component.
+///
+/// Keyed by (function, component) so the partition test can ask, of any two
+/// posters, whether one entity could satisfy both.
+fn poster_filters(module: &Module) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
+    let mut comps: BTreeSet<String> = BTreeSet::new();
+    for item in &module.items {
+        if let ItemKind::Component(sd) = &item.kind {
+            comps.insert(sd.name.name.clone());
+        }
+    }
+    let mut out: BTreeMap<(String, String), Vec<BTreeSet<String>>> = BTreeMap::new();
+    let mut scan = |who: &str, body: &aurora_ast::Block| {
+        for c in &comps {
+            let f = query_filters_binding(body, c);
+            if !f.is_empty() {
+                out.insert((who.to_string(), c.clone()), f);
+            }
+        }
+    };
+    for item in &module.items {
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                if let Some(b) = &f.body {
+                    scan(&f.name.name, b);
+                }
+            }
+            ItemKind::System(s) => scan(&s.name.name, &s.body),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every set of components born together, one entry per `spawn`.
+///
+/// Two queries can only collide on an entity that satisfies BOTH, so what an
+/// entity can be made of is the fact the partition test needs. Asks
+/// `structural_component`, which is public exactly so that "which component is
+/// this?" has one answer - its own doc records a two-writer bug that got in
+/// because a second implementation disagreed across a module boundary.
+fn spawn_sets(module: &Module) -> Vec<BTreeSet<String>> {
+    use aurora_ast::visit::{walk_expr, Visitor};
+    struct Find {
+        sets: Vec<BTreeSet<String>>,
+        attached: BTreeSet<String>,
+    }
+    impl<'ast> Visitor<'ast> for Find {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            if let Some(args) = aurora_ast::spawn_args(e) {
+                let mut set = BTreeSet::new();
+                for a in args {
+                    if let Some(c) = aurora_ast::structural_component(&a.value) {
+                        set.insert(c);
+                    }
+                }
+                if !set.is_empty() {
+                    self.sets.push(set);
+                }
+            }
+            // `attach(e, C { .. })` gives a component to an entity that already
+            // exists, so anything attached may end up beside anything at all and
+            // the spawn sets stop being the whole story for it.
+            if let aurora_ast::ExprKind::Call { callee, args, .. } = &e.kind {
+                if let aurora_ast::ExprKind::Path(p) = &callee.kind {
+                    if p.segments.last().is_some_and(|s| s.ident.name == "attach") {
+                        for a in args {
+                            if let Some(c) = aurora_ast::structural_component(&a.value) {
+                                self.attached.insert(c);
+                            }
+                        }
+                    }
+                }
+            }
+            walk_expr(self, e)
+        }
+    }
+    let mut f = Find { sets: Vec::new(), attached: BTreeSet::new() };
+    for item in &module.items {
+        match &item.kind {
+            ItemKind::Fn(fd) => {
+                if let Some(b) = &fd.body {
+                    f.visit_block(b);
+                }
+            }
+            ItemKind::System(s) => f.visit_block(&s.body),
+            _ => {}
+        }
+    }
+    // An attached component could sit beside anything, so it can never be the
+    // evidence that two queries are apart. Recorded as a set of its own that
+    // every candidate pair must avoid.
+    ATTACHED.with(|a| *a.borrow_mut() = f.attached);
+    f.sets
+}
+
+thread_local! {
+    /// Components handed out by `attach` rather than born in a `spawn`.
+    static ATTACHED: std::cell::RefCell<BTreeSet<String>> =
+        const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// The REQUIRED components of every query in this body that binds `comp`.
+///
+/// Required means a term the entity must carry: a read or a write. An optional
+/// term proves nothing about what the row is, and `Without` is the opposite
+/// claim, so neither can argue that two queries meet.
+fn query_filters_binding(body: &aurora_ast::Block, comp: &str) -> Vec<BTreeSet<String>> {
+    use aurora_ast::visit::{walk_expr, Visitor};
+    struct Find<'a> {
+        comp: &'a str,
+        short: &'a str,
+        out: Vec<BTreeSet<String>>,
+    }
+    impl<'ast> Visitor<'ast> for Find<'_> {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            if let aurora_ast::ExprKind::For { iter, .. } = &e.kind {
+                if let aurora_ast::ExprKind::Query(q) = &iter.kind {
+                    let mut req = BTreeSet::new();
+                    let mut binds_it = false;
+                    for t in &q.terms {
+                        let path = match t {
+                            aurora_ast::QTerm::Read(p) | aurora_ast::QTerm::Write(p) => Some(p),
+                            _ => None,
+                        };
+                        if let Some(p) = path {
+                            let j = p.joined();
+                            let last = j.rsplit("::").next().unwrap_or(&j).to_string();
+                            if j == self.comp || last == self.short {
+                                binds_it = true;
+                            }
+                            req.insert(j);
+                        }
+                    }
+                    if binds_it {
+                        self.out.push(req);
+                    }
+                }
+            }
+            walk_expr(self, e)
+        }
+    }
+    let short = comp.rsplit("::").next().unwrap_or(comp);
+    let mut f = Find { comp, short, out: Vec::new() };
+    f.visit_block(body);
+    f.out
+}
+
+/// Could one entity satisfy both of these queries?
+///
+/// NO only when two required components are provably apart: neither is ever
+/// attached, and no spawn puts them in the same entity. Everything else answers
+/// yes, because the check must keep flagging whenever it cannot prove otherwise.
+fn can_meet(a: &BTreeSet<String>, b: &BTreeSet<String>, spawns: &[BTreeSet<String>]) -> bool {
+    let attached = ATTACHED.with(|s| s.borrow().clone());
+    let same = |x: &String, y: &String| {
+        x == y
+            || x.rsplit("::").next() == y.rsplit("::").next()
+    };
+    for x in a {
+        for y in b {
+            if same(x, y) || attached.contains(x) || attached.contains(y) {
+                continue;
+            }
+            let together = spawns.iter().any(|s| {
+                s.iter().any(|c| same(c, x)) && s.iter().any(|c| same(c, y))
+            });
+            if !together {
+                // Two components that are never born together and never handed
+                // out later: no row carries both, so these queries partition.
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The distinct FUNCTIONS that post to each last-wins field.
 ///
 /// A set, not a count of sites. Two posts inside one body are one poster: the
@@ -592,8 +769,39 @@ fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<Str
 /// posters and said nothing, which is how a creature's guard recovery changed by
 /// a tick and went unnoticed until someone read the call sites by hand.
 pub(crate) fn check_last_wins_posters(module: &Module, diags: &mut Vec<Diagnostic>) {
+    let spawns = spawn_sets(module);
+    let filters = poster_filters(module);
     for ((comp, field), posters) in last_wins_posters(module) {
         if posters.len() < 2 {
+            continue;
+        }
+        // THE PARTITION TEST. Two posters are rivals only if one entity can
+        // satisfy both their queries. In poly-souls the player's `guard_tick`
+        // requires `Intent` and a creature's `boss_tick` requires `Boss`, and no
+        // entity carries both - they write different ROWS of the same column,
+        // which is not last-wins at all. Without this the check reported that
+        // pair and a real tree went red on a non-defect.
+        let names: Vec<&String> = posters.iter().collect();
+        let mut rivals = false;
+        'pairs: for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                let (Some(fa), Some(fb)) =
+                    (filters.get(&(names[i].clone(), comp.clone())),
+                     filters.get(&(names[j].clone(), comp.clone())))
+                else {
+                    // No recorded filter for one of them - it posts through a
+                    // helper or from outside a query, and nothing here proves
+                    // they are apart.
+                    rivals = true;
+                    break 'pairs;
+                };
+                if fa.iter().any(|a| fb.iter().any(|b| can_meet(a, b, &spawns))) {
+                    rivals = true;
+                    break 'pairs;
+                }
+            }
+        }
+        if !rivals {
             continue;
         }
         let who: Vec<&str> = posters.iter().map(String::as_str).collect();
