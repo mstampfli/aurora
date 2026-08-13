@@ -1215,6 +1215,54 @@ impl<'a> Interp<'a> {
                 Some(Value::Str(s)) => s.len() as i128,
                 _ => 0,
             })),
+            // The three string builtins below were table rows with no arm here:
+            // `is_builtin("substr")` said yes, codegen lowered it, and this
+            // interpreter fell through to `call_named` and reported "call to
+            // unknown function" - the same words it uses for a genuine typo.
+            //
+            // Written from `aurora-runtime`'s versions rather than from the
+            // obvious Rust idiom, because the obvious idiom is chars and the
+            // compiled backend is BYTES. `len` above already committed to that
+            // and says why; these are the two it names.
+            //
+            // `aurora_str_char_at`: -1 outside the string, else the byte at it.
+            "char_at" => Ok(Value::Int(match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(s)), Some(Value::Int(i))) => {
+                    if *i < 0 || *i >= s.len() as i128 {
+                        -1
+                    } else {
+                        s.as_bytes()[*i as usize] as i128
+                    }
+                }
+                _ => -1,
+            })),
+            // `aurora_str_substr`: start clamped into the string, end clamped to
+            // its length - a range past the end is empty, never a panic.
+            //
+            // One honest difference: natively the result is raw bytes, so a cut
+            // through a multi-byte character yields invalid UTF-8. A `Value::Str`
+            // is a Rust `String` and cannot hold that, so the cut is replaced
+            // rather than reproduced. Both agree for any ASCII input and for any
+            // cut on a character boundary.
+            "substr" => Ok(Value::Str(match (argv.first(), argv.get(1), argv.get(2)) {
+                (Some(Value::Str(s)), Some(Value::Int(start)), Some(Value::Int(n))) => {
+                    let bytes = s.as_bytes();
+                    let len = bytes.len() as i128;
+                    let start = (*start).clamp(0, len);
+                    let end = (start + (*n).max(0)).min(len);
+                    String::from_utf8_lossy(&bytes[start as usize..end as usize]).into_owned()
+                }
+                _ => String::new(),
+            })),
+            // `aurora_str_starts_with`: a byte-slice prefix test. Rust's
+            // `str::starts_with` agrees with it for UTF-8, so either spelling is
+            // correct here; the byte one is written to match the runtime.
+            "starts_with" => Ok(Value::Int(match (argv.first(), argv.get(1)) {
+                (Some(Value::Str(hay)), Some(Value::Str(needle))) => {
+                    hay.as_bytes().starts_with(needle.as_bytes()) as i128
+                }
+                _ => 0,
+            })),
             "entity_count" => Ok(Value::Int(self.world.entities.len() as i128)),
             "world_clear" => {
                 self.world.clear();

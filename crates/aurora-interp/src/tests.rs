@@ -647,7 +647,6 @@ const NO_INTERPRETER_ARM: &[&str] = &[
     "audio_plays",
     "audio_stop",
     "audio_volume",
-    "char_at",
     "draw_int",
     "draw_text",
     "exp",
@@ -1122,8 +1121,6 @@ const NO_INTERPRETER_ARM: &[&str] = &[
     "sound_alive",
     "sound_free",
     "srand",
-    "starts_with",
-    "substr",
     "surface_h",
     "surface_w",
     "sys_arg",
@@ -1379,6 +1376,42 @@ fn a_nested_loops_write_survives_the_outer_loop() {
     }";
     // `aurorac run`: 9.
     assert_eq!(out(src), "9\n");
+}
+
+/// The string builtins index BYTES, and clamp rather than panic.
+///
+/// Written against `aurora-runtime`'s versions, not from the obvious Rust
+/// idiom: `aurora_str_char_at` returns -1 outside the string and otherwise the
+/// BYTE at the index, and `aurora_str_substr` clamps both ends. Reaching for
+/// `chars()` here would have produced a second execution semantics, which is
+/// the one thing this crate's header says it must never be.
+#[test]
+fn the_string_builtins_index_bytes_and_clamp() {
+    assert_eq!(out(r#"fn main() { println(char_at("abc", 1)) }"#), "98\n");
+    assert_eq!(out(r#"fn main() { println(char_at("abc", 9)) }"#), "-1\n");
+    assert_eq!(
+        out(r#"fn main() { println(char_at("abc", 0 - 1)) }"#),
+        "-1\n"
+    );
+    assert_eq!(
+        out(r#"fn main() { println(substr("abcdef", 1, 3)) }"#),
+        "bcd\n"
+    );
+    // Past the end clamps to empty; the native version cannot panic and neither
+    // may this one.
+    assert_eq!(out(r#"fn main() { println(substr("abc", 9, 3)) }"#), "\n");
+    assert_eq!(
+        out(r#"fn main() { println(substr("abc", 1, 99)) }"#),
+        "bc\n"
+    );
+    assert_eq!(
+        out(r#"fn main() { println(starts_with("abcdef", "abc")) }"#),
+        "1\n"
+    );
+    assert_eq!(
+        out(r#"fn main() { println(starts_with("abcdef", "xyz")) }"#),
+        "0\n"
+    );
 }
 
 /// A binding that merely SHADOWS a `&mut` component name is not written through.
