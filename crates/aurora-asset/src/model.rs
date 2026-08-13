@@ -409,38 +409,137 @@ fn sample_vec3(ch: &Channel, time: f32) -> Option<Vec3> {
 /// point: the caller knows what an absent key means for what it is asking, and
 /// this function does not.
 fn sample_track3(times: &[f32], values: &[f32], interp: Interp, time: f32) -> Option<Vec3> {
-    if values.len() < 3 {
+    // A cubic key is THREE entries wide - in-tangent, value, out-tangent - so
+    // the shortest complete key is 9 floats, not 3. Asking for 3 here is what
+    // let a half-written cubic key through to an indexing panic.
+    let stride = stride3(interp);
+    if values.len() < stride {
         return None;
     }
     let (i0, i1, f) = locate(times, time);
-    let get = |k: usize| Vec3::new(values[k * 3], values[k * 3 + 1], values[k * 3 + 2]);
-    Some(if interp == Interp::Step || i0 == i1 {
-        get(i0)
+    // The VALUE sits at the middle of a cubic key and at the start of any other.
+    let at = |k: usize| {
+        let base = k * stride + if interp == Interp::CubicSpline { 3 } else { 0 };
+        Vec3::new(values[base], values[base + 1], values[base + 2])
+    };
+    if interp == Interp::Step || i0 == i1 {
+        return Some(at(i0));
+    }
+    if interp != Interp::CubicSpline {
+        return Some(at(i0).lerp(at(i1), f));
+    }
+    // glTF's cubic spline is a Hermite between the two keys, with the tangents
+    // scaled by the interval - they are authored per unit time, so a key pair
+    // an eighth of a second apart contributes an eighth of its tangent.
+    let dt = times[i1] - times[i0];
+    let out_tangent = |k: usize| {
+        let b = k * stride + 6;
+        Vec3::new(values[b], values[b + 1], values[b + 2])
+    };
+    let in_tangent = |k: usize| {
+        let b = k * stride;
+        Vec3::new(values[b], values[b + 1], values[b + 2])
+    };
+    Some(hermite(
+        at(i0),
+        out_tangent(i0) * dt,
+        at(i1),
+        in_tangent(i1) * dt,
+        f,
+    ))
+}
+
+/// How many floats one key occupies, for a track of `n` components per value.
+///
+/// One place, because the loader, the samplers and any future validator must
+/// agree about it - and the defect this fixes was exactly two of them not
+/// agreeing: keys 3 floats wide read out of a channel storing 9.
+fn stride_for(interp: Interp, components: usize) -> usize {
+    if interp == Interp::CubicSpline {
+        components * 3
     } else {
-        get(i0).lerp(get(i1), f)
-    })
+        components
+    }
+}
+
+fn stride3(interp: Interp) -> usize {
+    stride_for(interp, 3)
+}
+
+/// The cubic Hermite glTF specifies, per component.
+///
+/// Written once and used by both samplers rather than inlined twice: a rotation
+/// is this same curve on four components, and two copies of a spline basis is
+/// two chances to get a sign wrong in a way that looks plausible on screen.
+fn hermite(p0: Vec3, m0: Vec3, p1: Vec3, m1: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    p0 * (2.0 * t3 - 3.0 * t2 + 1.0)
+        + m0 * (t3 - 2.0 * t2 + t)
+        + p1 * (-2.0 * t3 + 3.0 * t2)
+        + m1 * (t3 - t2)
 }
 
 /// Sample a rotation channel, `None` when it holds no complete key.
 fn sample_quat(ch: &Channel, time: f32) -> Option<Quat> {
-    if ch.values.len() < 4 {
+    let stride = stride_for(ch.interp, 4);
+    if ch.values.len() < stride {
         return None;
     }
     let (i0, i1, f) = locate(&ch.times, time);
-    let get = |k: usize| {
+    let raw = |b: usize| {
         Quat::from_xyzw(
-            ch.values[k * 4],
-            ch.values[k * 4 + 1],
-            ch.values[k * 4 + 2],
-            ch.values[k * 4 + 3],
+            ch.values[b],
+            ch.values[b + 1],
+            ch.values[b + 2],
+            ch.values[b + 3],
         )
-        .normalize()
     };
-    Some(if ch.interp == Interp::Step || i0 == i1 {
-        get(i0)
-    } else {
-        get(i0).slerp(get(i1), f)
-    })
+    // NOT normalized here: a TANGENT is not a rotation and normalizing one is
+    // meaningless. Only the sampled result is.
+    let at = |k: usize| raw(k * stride + if ch.interp == Interp::CubicSpline { 4 } else { 0 });
+
+    if ch.interp == Interp::Step || i0 == i1 {
+        return Some(at(i0).normalize());
+    }
+    if ch.interp != Interp::CubicSpline {
+        return Some(at(i0).normalize().slerp(at(i1).normalize(), f));
+    }
+    // glTF says cubic rotations are interpolated componentwise and normalized
+    // afterwards - NOT slerped. Slerping the values while ignoring the tangents
+    // would be a different curve that happens to pass through the same keys,
+    // which is the kind of wrong that only shows up as a subtly bad arc.
+    let dt = times_gap(&ch.times, i0, i1);
+    let out_tangent = |k: usize| raw(k * stride + 8);
+    let in_tangent = |k: usize| raw(k * stride);
+    let p0 = at(i0);
+    let p1 = at(i1);
+    let m0 = out_tangent(i0);
+    let m1 = in_tangent(i1);
+    let t2 = f * f;
+    let t3 = t2 * f;
+    let (a, b, c, d) = (
+        2.0 * t3 - 3.0 * t2 + 1.0,
+        (t3 - 2.0 * t2 + f) * dt,
+        -2.0 * t3 + 3.0 * t2,
+        (t3 - t2) * dt,
+    );
+    Some(
+        Quat::from_xyzw(
+            p0.x * a + m0.x * b + p1.x * c + m1.x * d,
+            p0.y * a + m0.y * b + p1.y * c + m1.y * d,
+            p0.z * a + m0.z * b + p1.z * c + m1.z * d,
+            p0.w * a + m0.w * b + p1.w * c + m1.w * d,
+        )
+        .normalize(),
+    )
+}
+
+fn times_gap(times: &[f32], i0: usize, i1: usize) -> f32 {
+    match (times.get(i0), times.get(i1)) {
+        (Some(a), Some(b)) => b - a,
+        _ => 0.0,
+    }
 }
 
 /// Resolve one joint's rest global, memoizing into `out`.
@@ -532,6 +631,13 @@ pub enum Path {
 pub enum Interp {
     Linear,
     Step,
+    /// Three values per key: in-tangent, VALUE, out-tangent.
+    ///
+    /// The stride is the whole point of naming it. Folded into `Linear` - which
+    /// is what `_ =>` did - the samplers read `values[k * n]` against keys that
+    /// are `3 * n` wide, so key 0's sample is key 0's IN-TANGENT. In range,
+    /// plausible duration, no diagnostic.
+    CubicSpline,
 }
 
 #[derive(Clone, Debug)]
@@ -1494,9 +1600,13 @@ impl Model {
                     gltf::animation::Property::Scale => Path::Scale,
                     gltf::animation::Property::MorphTargetWeights => continue,
                 };
+                // Named exhaustively, so a glTF interpolation this does not
+                // understand is a compile error here rather than a silent
+                // Linear. `_ =>` is what made CUBICSPLINE pose from tangents.
                 let interp = match ch.sampler().interpolation() {
                     gltf::animation::Interpolation::Step => Interp::Step,
-                    _ => Interp::Linear,
+                    gltf::animation::Interpolation::Linear => Interp::Linear,
+                    gltf::animation::Interpolation::CubicSpline => Interp::CubicSpline,
                 };
                 let reader = ch.reader(buf);
                 let times: Vec<f32> = match reader.read_inputs() {

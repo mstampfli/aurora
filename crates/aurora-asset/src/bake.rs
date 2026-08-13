@@ -178,10 +178,7 @@ pub fn write(model: &Model) -> Vec<u8> {
                 Path::Rotation => 1,
                 Path::Scale => 2,
             });
-            w.u32(match ch.interp {
-                Interp::Linear => 0,
-                Interp::Step => 1,
-            });
+            w.u32(interp_code(ch.interp));
             w.f32s(&ch.times);
             w.f32s(&ch.values);
         }
@@ -189,10 +186,7 @@ pub fn write(model: &Model) -> Vec<u8> {
             None => w.bool(false),
             Some(r) => {
                 w.bool(true);
-                w.u32(match r.interp {
-                    Interp::Linear => 0,
-                    Interp::Step => 1,
-                });
+                w.u32(interp_code(r.interp));
                 w.f32s(&r.times);
                 w.f32s(&r.values);
             }
@@ -276,12 +270,45 @@ impl<'a> R<'a> {
             .ok_or_else(|| "baked model: an embedded texture will not decode".to_string())
     }
     fn interp(&mut self) -> Result<Interp, String> {
-        match self.u32()? {
-            0 => Ok(Interp::Linear),
-            1 => Ok(Interp::Step),
-            n => Err(format!("baked model: unknown interpolation {n}")),
-        }
+        let n = self.u32()?;
+        INTERP_CODES
+            .iter()
+            .find(|(_, code)| *code == n)
+            .map(|(v, _)| *v)
+            .ok_or_else(|| format!("baked model: unknown interpolation {n}"))
     }
+}
+
+/// The ONE correspondence between an interpolation and its number on disk.
+///
+/// This was written three times - twice forward, in the two `w.u32(match ..)`
+/// encoders, and once backward in the reader - and all three had to agree or a
+/// bake meant something other than what it said. Three copies of one fact is
+/// the shape this repo keeps paying for, and a round-trip test that CATCHES a
+/// disagreement is an admission that nothing prevents one.
+///
+/// One table, read forward by [`interp_code`] and backward by `Reader::interp`.
+/// A new interpolation is one row here and nothing else, and the two directions
+/// cannot disagree because there is no second place to disagree with.
+///
+/// The NUMBERS are the format and may never be reassigned: an old binary
+/// reading a new bake refuses by name (`unknown interpolation 2`), which is
+/// only safe while 0 and 1 keep meaning what they always did.
+const INTERP_CODES: [(Interp, u32); 3] = [
+    (Interp::Linear, 0),
+    (Interp::Step, 1),
+    (Interp::CubicSpline, 2),
+];
+
+fn interp_code(i: Interp) -> u32 {
+    // An exhaustive `find` over a total table: every variant appears above, so
+    // this cannot fail. Written as a lookup rather than a match so that adding
+    // a variant is one row and not a second place to edit.
+    INTERP_CODES
+        .iter()
+        .find(|(v, _)| *v == i)
+        .map(|(_, code)| *code)
+        .expect("every Interp variant has a code in INTERP_CODES")
 }
 
 /// Decode a baked file.
