@@ -497,7 +497,14 @@ fn sample_quat(ch: &Channel, time: f32) -> Option<Quat> {
     };
     // NOT normalized here: a TANGENT is not a rotation and normalizing one is
     // meaningless. Only the sampled result is.
-    let at = |k: usize| raw(k * stride + if ch.interp == Interp::CubicSpline { 4 } else { 0 });
+    let at = |k: usize| {
+        raw(k * stride
+            + if ch.interp == Interp::CubicSpline {
+                4
+            } else {
+                0
+            })
+    };
 
     if ch.interp == Interp::Step || i0 == i1 {
         return Some(at(i0).normalize());

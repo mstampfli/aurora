@@ -295,7 +295,10 @@ fn a_plain_field_beside_an_ask_is_still_owned() {
          }
          fn main() { cheat() }",
     );
-    assert!(e.iter().any(|m| m.contains("`cheat` writes `Intent`")), "{e:?}");
+    assert!(
+        e.iter().any(|m| m.contains("`cheat` writes `Intent`")),
+        "{e:?}"
+    );
 }
 
 #[test]
@@ -551,7 +554,10 @@ fn two_posts_in_one_function_are_one_poster() {
          }
          fn main() { both(1.0) }",
     );
-    assert!(e.is_empty(), "one function restating its own post is not two posters, got {e:?}");
+    assert!(
+        e.is_empty(),
+        "one function restating its own post is not two posters, got {e:?}"
+    );
 }
 
 #[test]
@@ -600,7 +606,10 @@ fn two_systems_that_cannot_meet_are_not_two_posters() {
              two(2.0)
          }",
     );
-    assert!(e.is_empty(), "queries that cannot select one entity are not rivals, got {e:?}");
+    assert!(
+        e.is_empty(),
+        "queries that cannot select one entity are not rivals, got {e:?}"
+    );
 }
 
 #[test]
@@ -624,5 +633,8 @@ fn two_systems_that_can_meet_are_still_two_posters() {
              two(2.0)
          }",
     );
-    assert!(e.iter().any(|m| m.contains("want")), "overlapping queries are still rivals, got {e:?}");
+    assert!(
+        e.iter().any(|m| m.contains("want")),
+        "overlapping queries are still rivals, got {e:?}"
+    );
 }
