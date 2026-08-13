@@ -51,13 +51,20 @@ pub const E_TWO_OWNERS: &str = "E0209";
 /// Something that is not the owner writes an owned component.
 pub const E_FOREIGN_WRITE: &str = "E0213";
 
-/// Every component field whose type is a MAILBOX - `Held` or `Impulse`.
+/// Every component field whose type is a MAILBOX - `Held`, `Impulse` or `Once`.
 ///
-/// These two exist precisely to carry a value from the frame to the tick, and
-/// the prelude says so: a `Held` is "true until restated ... never consumed",
-/// an `Impulse` "must reach EXACTLY ONE tick ... and empty itself the moment one
-/// does". Writing one FROM THE FRAME is not a second writer competing with the
-/// owner - it is the supported way to hand the owner an input.
+/// These exist precisely to carry a value from the frame to the tick, and the
+/// prelude says so: a `Held` is "true until restated ... never consumed", an
+/// `Impulse` "must reach EXACTLY ONE tick ... and empty itself the moment one
+/// does", and a `Once` is "a one-off ABSOLUTE STATEMENT ... the LAST wins".
+/// Writing one FROM THE FRAME is not a second writer competing with the owner -
+/// it is the supported way to hand the owner an input.
+///
+/// THIS LIST IS MATCHED BY NAME, so a mailbox kind added to the prelude and not
+/// added here is one the ownership check calls a foreign write - which is how a
+/// correct use of the mechanism the prelude provides would get reported as an
+/// error. `Once` was added for placements, which are absolute and consumed and
+/// which neither of the other two can express.
 ///
 /// So ownership constrains a component's PLAIN state. Measured on a real game:
 /// without this, `owns(Body)` refused `steer_body` (`want_x.set`) and `shove`
@@ -77,7 +84,10 @@ fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
         for f in fields {
             if let aurora_ast::TypeKind::Path(p) = &f.ty.kind {
                 if let Some(last) = p.segments.last() {
-                    if last.ident.name == "Held" || last.ident.name == "Impulse" {
+                    if last.ident.name == "Held"
+                        || last.ident.name == "Impulse"
+                        || last.ident.name == "Once"
+                    {
                         boxes.insert(f.name.name.clone());
                     }
                 }

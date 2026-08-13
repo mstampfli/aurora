@@ -788,17 +788,29 @@ impl Asks {
 // machine - because at exactly one tick per frame the two cases below are
 // indistinguishable, and one tick per frame is what everybody develops at.
 //
-// A frame hands the tick one of exactly two things:
+// A frame hands the tick one of exactly three things:
 //
 //   HELD    a value that is TRUE UNTIL RESTATED - a stick position, an analogue
 //           trigger, a facing. Every tick of the frame reads the same one, and
 //           it is never consumed. Reading it twice is not a bug; it is the
 //           point.
 //
-//   IMPULSE a one-off that must reach EXACTLY ONE tick - a shove, a queued
-//           press, a teleport. Delivered twice it is applied twice; delivered
-//           zero times it is lost. It must accumulate while no tick runs, and
-//           empty itself the moment one does.
+//   IMPULSE a one-off QUANTITY that must reach EXACTLY ONE tick - a shove, a
+//           queued press. Delivered twice it is applied twice; delivered zero
+//           times it is lost. It must accumulate while no tick runs, and empty
+//           itself the moment one does.
+//
+//   ONCE    a one-off ABSOLUTE STATEMENT that must reach exactly one tick - a
+//           placement, a teleport, "you are standing here now". Like an Impulse
+//           it is consumed; unlike one it does NOT accumulate, because two of
+//           them are not a bigger one. The LAST wins, which is what "you are
+//           here now" means when it is said twice before anyone listens.
+//
+// THE THIRD ONE WAS MISSING AND THIS COMMENT NAMED A TELEPORT AS AN IMPULSE,
+// which it is not: `add` would have summed two teleports into a coordinate
+// neither of them asked for. Nothing in the game had done it - `Impulse` was
+// only ever used for shoves - so it was a wrong example rather than a live
+// defect, and the type that makes it right now exists.
 //
 // Written by hand these look identical - a field, plus somebody remembering
 // whether to clear it - and the failure is silent and frame-rate dependent.
@@ -852,6 +864,49 @@ impl Impulse {
         let out = self.v
         self.v = 0.0
         out
+    }
+}
+
+/// A one-off ABSOLUTE statement handed from the frame to exactly one tick.
+///
+/// GENERIC, like `Held` and unlike `Impulse`, because "said once, absolutely" is
+/// a property of the CARRY: a placement is a position, a landing is a vertical
+/// speed, and a body being stood somewhere is a pair of coordinates. `Impulse`
+/// is `f64` because a sum only means anything for a number; an absolute
+/// statement means something for any type at all.
+///
+/// WHY IT IS NOT AN IMPULSE. Both are consumed by exactly one tick, and there
+/// the resemblance stops. An Impulse ACCUMULATES because two shoves in one frame
+/// are a bigger shove. Two placements in one frame are NOT a placement twice as
+/// far away - they are one placement, the second one, and summing them would put
+/// the body somewhere neither caller asked for.
+///
+/// WHY IT IS NOT A HELD. A `Held` is never consumed, so a placement stated once
+/// would be re-applied by every later tick, and a body would spring back to it
+/// for as long as nobody restated it. "You are standing here now" is true once.
+///
+/// THE READER MUST ASK `pending` FIRST. `take` on a box nobody armed returns
+/// whatever it was seeded with, and applying that is exactly the spring-back a
+/// `Held` would have caused. This is the same shape as a `Timer`, which is asked
+/// `running`/`done` before anything acts on it, so the idiom is already in hand.
+struct Once<T> { v: T, armed: i64 }
+
+fn once<T>(v: T) -> Once<T> { Once { v: v, armed: 0 } }
+
+impl<T> Once<T> {
+    // FRAME side. LAST WINS. Stating it twice before a tick runs is not an
+    // error and not a sum - the second statement is simply the true one.
+    fn put(self, v: T) {
+        self.v = v
+        self.armed = 1
+    }
+    // Is there anything to apply? ASK THIS BEFORE `take`.
+    fn pending(self) -> i64 { self.armed }
+    // TICK side: the statement, once. The next tick of the same frame finds
+    // nothing pending, which is what "exactly one tick" means.
+    fn take(self) -> T {
+        self.armed = 0
+        self.v
     }
 }
 

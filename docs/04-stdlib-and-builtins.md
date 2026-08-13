@@ -1598,19 +1598,33 @@ identical bytes.
 | `Stopwatch::seconds() -> f64` | the reading in seconds at `tick_rate()`, the simulation's rate rather than the display's |
 | `Stopwatch::reached(n) -> i64` | 1 once `n` ticks have elapsed. Named so `>=` versus `>` is decided once rather than by every caller |
 
-### `Held` and `Impulse` - carrying a value from the frame to the tick
+### `Held`, `Impulse` and `Once` - carrying a value from the frame to the tick
 
 A frame drains a variable number of fixed ticks - zero on a fast frame, two or
 three on a slow one. That puts a hazard at the boundary which is invisible at
 exactly one tick per frame, which is what everybody develops at.
 
-A frame hands the tick one of exactly two things:
+What a frame hands the tick differs in TWO independent ways: whether the tick
+consumes it, and if so whether repeats ADD or REPLACE.
 
-- **Held** - true until restated: a stick position, an analogue trigger, a
-  facing. Every tick of the frame reads the same one and it is never consumed.
-- **Impulse** - a one-off that must reach exactly one tick: a shove, a queued
-  press, a teleport. Applied twice it happens twice; lost, it never happens. It
-  accumulates while no tick runs and empties the moment one does.
+- **Held** - a LEVEL, true until restated: a stick position, an analogue
+  trigger, a facing. Every tick of the frame reads the same one and it is never
+  consumed.
+- **Impulse** - a SUM, reaching exactly one tick: a shove, a queued press.
+  Applied twice it happens twice; lost, it never happens. It accumulates while
+  no tick runs and empties the moment one does.
+- **Once** - an ABSOLUTE STATEMENT, reaching exactly one tick: a placement, a
+  teleport, "you are standing here now". Consumed like an Impulse, but the LAST
+  one wins rather than the sum, because two placements are not a placement twice
+  as far away.
+
+(`Asks` below is the fourth: an EVENT rather than a value.)
+
+**A teleport is a `Once`, not an `Impulse`**, and this page said otherwise until
+`Once` existed - `add` would have summed two of them into a coordinate neither
+caller asked for. Nothing had relied on it; the correction is recorded here
+rather than quietly swapped, because the wrong version is the one a reader may
+already be carrying.
 
 Written by hand these are the same field plus somebody remembering whether to
 clear it, and getting it wrong is silent and frame-rate dependent. Measured in a
@@ -1630,6 +1644,10 @@ than a bug that appears at 30 fps. `Impulse` has `take`; `Held` does not.
 | `Impulse::add(d)` | frame side: ACCUMULATES, so a shove survives a frame that drained no ticks |
 | `Impulse::peek() -> f64` | what is pending, without taking it |
 | `Impulse::take() -> f64` | tick side: the value, once. The next tick of the same frame gets 0 |
+| `once(v) -> Once<T>` | a one-off absolute statement, seeded with `v` and NOT armed. Generic, like `Held` - an absolute statement means something for any type, where a sum needs arithmetic |
+| `Once::put(v)` | frame side: LAST WINS and arms it. Stating it twice before a tick runs is not an error and not a sum - the second statement is the true one |
+| `Once::pending() -> i64` | 1 if something is waiting, 0 if not. ASK THIS BEFORE `take` |
+| `Once::take() -> T` | tick side: the statement, once, and disarms. AT THE EDGE: on a box nobody armed this returns the seed, which is why `pending` is not optional - applying a stale statement is the spring-back a `Held` would have caused |
 
 **`Held` is generic because "true until restated" is a property of the CARRY, not
 of the number carried.** A stick position is a `Held<f64>`; which physics capsule

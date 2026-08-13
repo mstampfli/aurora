@@ -1825,3 +1825,106 @@ fn main() {
         "`[[i64; 2]; 2]` must not collide with `[i64; 2]`"
     );
 }
+
+/// `Once` - the one-off ABSOLUTE statement, and why neither other mailbox does.
+///
+/// The prelude carries a value from the frame to the tick in one of three ways,
+/// and until now only two existed. A `Held` is never consumed, so a placement
+/// stated once would be re-applied by every later tick and a body would spring
+/// back to it forever. An `Impulse` accumulates, so two placements in one frame
+/// would sum into a coordinate neither caller asked for - and the `Impulse` doc
+/// listed "a teleport" as an example of itself, which was wrong for exactly that
+/// reason.
+///
+/// So the three cases are asserted TOGETHER, in one program, over the same
+/// value: restated-and-never-consumed, summed-and-consumed, and
+/// last-wins-and-consumed are three different numbers, and a type that behaved
+/// like its neighbour would print one of theirs.
+///
+/// The engine drains a variable number of fixed ticks per frame, so "exactly one
+/// tick" is asserted by running `run_systems` TWICE and requiring the second
+/// pass to find nothing - the failure that only appears off the developer's
+/// machine, where a frame drains two ticks instead of one.
+#[test]
+fn once_is_absolute_and_consumed() {
+    let src = r#"
+component Post { spot: Once<[f64; 2]>, lift: Once<f64>, tally: i64 }
+
+system land() stage(FixedUpdate) {
+    for p in query<&mut Post> {
+        if p.spot.pending() == 1 {
+            let at = p.spot.take()
+            p.tally = p.tally + 1
+            println("landed " + str(at[0]) + " " + str(at[1]))
+        }
+    }
+}
+
+fn main() {
+    set_tick_rate(60.0)
+    set_fixed_dt(1.0 / 60.0)
+    spawn(Post { spot: once([0.0, 0.0]), lift: once(0.0), tally: 0 })
+
+    // NOTHING PENDING is not the same as a value of zero. A box nobody armed
+    // must not be applied at all - that is the whole difference from a `Held`.
+    run_systems()
+    for p in query<&Post> { println("quiet " + str(p.tally)) }
+
+    // TWO statements before any tick. The LAST is the true one; an Impulse
+    // would have summed them to 12 8.
+    for p in query<&mut Post> {
+        p.spot.put([3.0, 2.0])
+        p.spot.put([9.0, 6.0])
+    }
+    run_systems()
+    // And a SECOND drain of the same frame finds nothing: consumed means once.
+    run_systems()
+    for p in query<&Post> { println("applied " + str(p.tally)) }
+
+    // A different instantiation on the same component is independent, and a
+    // scalar one works as well as the array.
+    for p in query<&mut Post> { p.lift.put(1.5) }
+    let mut got = 0.0
+    let mut had = 0
+    for p in query<&mut Post> {
+        had = p.lift.pending()
+        got = p.lift.take()
+    }
+    println("lift " + str(had) + " " + str(got))
+    let mut after = 0
+    for p in query<&Post> { after = p.lift.pending() }
+    println("spent " + str(after))
+}
+"#;
+    let out = run_ok("once_mailbox", src);
+    let mut got = std::collections::HashMap::new();
+    for r in rows(&out) {
+        got.insert(r[0].clone(), r[1..].to_vec());
+    }
+    assert_eq!(
+        got.get("quiet").expect("quiet row")[0],
+        "0",
+        "an unarmed Once must not be applied - that is the difference from Held"
+    );
+    let landed = got.get("landed").expect("landed row");
+    assert_eq!(
+        (landed[0].as_str(), landed[1].as_str()),
+        ("9.0", "6.0"),
+        "LAST WINS: an Impulse would have summed the two statements (got {landed:?})"
+    );
+    assert_eq!(
+        got.get("applied").expect("applied row")[0],
+        "1",
+        "applied exactly once across TWO drains of the same frame"
+    );
+    assert_eq!(
+        got.get("lift").expect("lift row"),
+        &vec!["1".to_string(), "1.5".to_string()],
+        "a scalar instantiation on the same component, independent of the array one"
+    );
+    assert_eq!(
+        got.get("spent").expect("spent row")[0],
+        "0",
+        "and taking it disarms it"
+    );
+}
