@@ -41,9 +41,9 @@ struct Gen {
     consts: HashMap<String, String>,
     /// NON-GENERIC functions, by name, with their declared return type head.
     ///
-    /// The same shape as `consts`, for the same reason. A Call forwards no value
-    /// - see `visit::forwarded_values`, which groups it with the leaves - so
-    /// `guess_type` answered nothing for `held(f(x))`, and `aurorac build`
+    /// The same shape as `consts`, for the same reason. A Call forwards no
+    /// value (see `visit::forwarded_values`, which groups it with the leaves),
+    /// so `guess_type` answered nothing for `held(f(x))`, and `aurorac build`
     /// refused `bodies::attach_collider` on a tree `aurorac check` had passed.
     /// Answering nothing was RIGHT rather than merely incomplete: forwarding a
     /// call's arguments would name the argument's type as the result's, which
