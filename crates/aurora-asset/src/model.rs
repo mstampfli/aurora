@@ -1101,17 +1101,26 @@ impl Model {
             return Err("model has no skeleton to rebind".into());
         };
 
-        let index_of: std::collections::HashMap<&str, usize> = target
-            .joints
-            .iter()
-            .enumerate()
-            .map(|(i, j)| (j.name.as_str(), i))
-            .collect();
-
+        // THE one name rule, not a third spelling of it. This built its own
+        // `HashMap<&str, usize>` keyed on the raw joint name and queried it with
+        // the raw name - byte-exact, so blind to the case and decoration that
+        // `find_name` exists to see through. Merge, retarget and the renderer's
+        // joint lookup all normalise; this did not, so a part whose bones are
+        // spelled `Armature|Pelvis` was refused by a target that spells them
+        // `Pelvis`, with "carries weight in this part but is absent from the
+        // target skeleton" - a valid part rejected at load.
+        //
+        // `Skeleton::index_of` is that rule and was itself brought onto it after
+        // being one of the three that disagreed; this was the last one off.
+        //
+        // Linear per joint rather than a map: an assembled body is tens of
+        // joints and a part carries a few, once at load. A map would have to be
+        // keyed by the same normalisation to be correct, which is the second
+        // implementation this removes.
         let remap: Vec<Option<u32>> = source
             .joints
             .iter()
-            .map(|j| index_of.get(j.name.as_str()).map(|&i| i as u32))
+            .map(|j| target.index_of(&j.name).map(|i| i as u32))
             .collect();
 
         // Which joints this part actually deforms with.

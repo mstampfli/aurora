@@ -272,3 +272,65 @@ fn rebinding_a_part_puts_it_where_the_shared_body_puts_it() {
         );
     }
 }
+
+/// A part whose bones carry exporter decoration still finds them.
+///
+/// `find_name` is THE rule for "is this the same bone" - trimmed,
+/// case-insensitive, then the tail after a separator - and its own doc records
+/// what happened when it was not: "It used to be three that disagreed ... so a
+/// decorated bone silently dropped its channel". `Skeleton::index_of` was one of
+/// those three and was brought onto it; `rebind_skin` was the last one off,
+/// keying a private map on the raw name and querying it with the raw name.
+///
+/// The consequence is a load-time REJECTION, not the silent freeze the older
+/// audit note describes: an unmatched weighted joint returns "carries weight in
+/// this part but is absent from the target skeleton". That story predates
+/// `index_of`'s fix, when merge could append a duplicate chain for the part to
+/// bind against instead. A valid part being refused is still a defect.
+#[test]
+fn a_decorated_joint_name_still_finds_its_target() {
+    let mut m = part();
+    // Same bones, spelled the way an exporter writes them.
+    if let Some(sk) = m.skeleton.as_mut() {
+        sk.joints[0].name = "Armature|head".into();
+        sk.joints[1].name = "Armature|spine_01".into();
+    }
+
+    let rewritten = m
+        .rebind_skin(&target(), 1e-5)
+        .expect("a decorated part binds to the same bones");
+    assert_eq!(rewritten, 3);
+
+    // The INDEX, not merely that something resolved: "head" is shared index 2
+    // and "spine_01" is 1, exactly as for the undecorated part.
+    let v = &m.primitives[0].mesh.vertices;
+    assert_eq!(v[0].joints[0], 2);
+    assert_eq!(v[0].joints[1], 1);
+    assert_eq!(v[1].joints[0], 1);
+}
+
+/// Two of a part's bones may not collapse onto one target joint.
+///
+/// The risk the shared rule introduces and byte-exact matching could not: if two
+/// source joints both tail-match one target, the remap would bind both to it and
+/// the part would deform through a bone it does not have. Recorded as a test
+/// because it is the cost side of the unification, not a hypothetical.
+#[test]
+fn two_source_joints_cannot_collapse_onto_one_target() {
+    let mut m = part();
+    if let Some(sk) = m.skeleton.as_mut() {
+        // Both spell the SAME target bone after decoration is stripped.
+        sk.joints[0].name = "Armature|spine_01".into();
+        sk.joints[1].name = "Rig|spine_01".into();
+    }
+    let out = m.rebind_skin(&target(), 1e-5);
+    if let Ok(_) = out {
+        let v = &m.primitives[0].mesh.vertices;
+        assert_ne!(
+            (v[0].joints[0], v[0].joints[1]),
+            (1, 1),
+            "both of the part's bones bound to target joint 1; a collapsed remap \
+             deforms the mesh through a bone the part does not have"
+        );
+    }
+}
