@@ -191,6 +191,45 @@ fn posting_to_a_held_or_impulse_is_not_writing_the_component() {
 }
 
 #[test]
+fn posting_an_ask_is_not_writing_the_component() {
+    // THE FOURTH CARRIER. The prelude provides `Held`, `Impulse`, `Once` and
+    // `Asks`, and this list knew three of them. `Asks` is the EVENT carrier - a
+    // press is posted by whoever notices it and SPENT by the rule that acts on
+    // it - so an `ask` is a message to the owner, not a second writer competing
+    // with it, which is the same argument the three already here rest on.
+    //
+    // Measured in poly-souls: three sites touch nothing but `i.asks`, and while
+    // this list was three names long each of them read as a writer of `Intent`,
+    // so the component could not be given the owner it plainly has.
+    let e = errors(
+        "component Intent { block: bool, asks: Asks }
+         fn want(k: i64) { for i in query<&mut Intent> { i.asks.ask(k, 12) } }
+         fn forget(k: i64) { for i in query<&mut Intent> { i.asks.drop_ask(k) } }
+         system input(dt: Time) stage(FixedUpdate) owns(Intent) {
+             for i in query<&mut Intent> { i.block = true }
+         }
+         fn main() { want(1); forget(1) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn a_plain_field_beside_an_ask_is_still_owned() {
+    // THE CONTROL, and the reason the exemption above is not a hole: carrying an
+    // `Asks` does not make the rest of the component writable from anywhere.
+    // `block` is plain state and stays the owner's.
+    let e = errors(
+        "component Intent { block: bool, asks: Asks }
+         fn cheat() { for i in query<&mut Intent> { i.block = true } }
+         system input(dt: Time) stage(FixedUpdate) owns(Intent) {
+             for i in query<&mut Intent> { i.block = false }
+         }
+         fn main() { cheat() }",
+    );
+    assert!(e.iter().any(|m| m.contains("`cheat` writes `Intent`")), "{e:?}");
+}
+
+#[test]
 fn a_plain_field_beside_a_mailbox_is_still_owned() {
     // THE CONTROL, and the one that keeps the exemption honest: a component with
     // a mailbox field does not become writable everywhere. `face` is plain state

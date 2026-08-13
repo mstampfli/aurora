@@ -71,6 +71,18 @@ pub const E_FOREIGN_WRITE: &str = "E0213";
 /// (`shove_x.add`), which are a Held and an Impulse used exactly as designed -
 /// two false errors out of four, and "fixing" them would have meant deleting the
 /// mechanism the prelude provides for this.
+/// The prelude's carriers, by name. A field of one of these types is a MAILBOX:
+/// posting to it is a message to the component's owner, not a second writer
+/// competing with it.
+///
+/// A LIST rather than a chain of comparisons, because it was a chain and it was
+/// missing one. `Asks` is the EVENT carrier - a press is posted by whatever
+/// notices it and spent by the rule that acts on it - and while it was absent,
+/// every `i.asks.ask(..)` read as a writer, so a component holding one could not
+/// be given the owner it plainly has. Three of the four were known here and the
+/// fourth was known only to whoever wrote the prelude.
+const CARRIERS: [&str; 4] = ["Held", "Impulse", "Once", "Asks"];
+
 pub(crate) fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in &module.items {
@@ -84,10 +96,7 @@ pub(crate) fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<Strin
         for f in fields {
             if let aurora_ast::TypeKind::Path(p) = &f.ty.kind {
                 if let Some(last) = p.segments.last() {
-                    if last.ident.name == "Held"
-                        || last.ident.name == "Impulse"
-                        || last.ident.name == "Once"
-                    {
+                    if CARRIERS.contains(&last.ident.name.as_str()) {
                         boxes.insert(f.name.name.clone());
                     }
                 }
