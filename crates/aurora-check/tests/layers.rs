@@ -84,11 +84,17 @@ fn a_rule_may_not_read_what_the_frame_owns() {
 }
 
 #[test]
-fn a_rule_may_not_write_what_the_frame_owns() {
-    // THE HALF THE RULE MISSED. It collected `Read` terms, so a `&mut C` - which
-    // is a `Write` - walked straight past it. Found on a real component:
-    // `sim::Effort` is owned by `player_tick`, written every tick, and passed
-    // `@frame` with no error at all.
+fn a_mut_term_on_frame_state_is_a_read() {
+    // `&mut T` GRANTS READ CAPABILITY, so a fixed-step system holding it can ask
+    // the picture what is true whether or not it happens to look - and the rule
+    // is about what a rule CAN depend on. Found on `sim::Effort`, which
+    // `player_tick` owns and reads through `&mut` every tick: it passed `@frame`
+    // in silence because the check collected only `Read`/`OptRead`.
+    //
+    // Reported as a READ, not as a write. There is no write-only query term, so
+    // "a tick that writes presentation state and never reads it" cannot be
+    // written in this language, and a second diagnostic for it would name a
+    // violation that never occurs on its own.
     let e = errors(
         "@frame
          component Cam { yaw: f64 }
@@ -98,7 +104,7 @@ fn a_rule_may_not_write_what_the_frame_owns() {
          fn main() {}",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("writes `Cam`"), "{}", e[0]);
+    assert!(e[0].contains("reads `Cam`"), "{}", e[0]);
     assert!(e[0].contains("physics"), "{}", e[0]);
 }
 
@@ -132,6 +138,42 @@ fn frame_state_may_not_have_an_owner() {
     );
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("owns(Cam)"), "{}", e[0]);
+}
+
+#[test]
+fn a_rule_may_not_select_on_what_the_frame_owns() {
+    // MEMBERSHIP IS A QUESTION TOO. `+T` and `!T` bind nothing, so they are
+    // neither `Read` nor `Write` and both earlier passes walked past them - but a
+    // system whose match set depends on whether an entity HAS a component is
+    // asking the picture what is true just as much as one that reads a field.
+    // Found on `sim::RootMotion`, which `anim::ground` (stage(FixedUpdate))
+    // selects on with `+sim::RootMotion`.
+    let e = errors(
+        "@frame
+         component Tagged { }
+         component Body { x: i64 }
+         system physics(dt: Time) stage(FixedUpdate) {
+             for b in query<&mut Body, +Tagged> { b.x = 0 }
+         }
+         fn main() {}",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("selects on `Tagged`"), "{}", e[0]);
+}
+
+#[test]
+fn the_frame_may_select_on_what_the_frame_owns() {
+    // CONTROL: selecting on frame state from a frame system is ordinary.
+    let e = errors(
+        "@frame
+         component Tagged { }
+         component Body { x: i64 }
+         system draw(dt: Time) {
+             for b in query<&mut Body, +Tagged> { b.x = 0 }
+         }
+         fn main() {}",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
 }
 
 #[test]

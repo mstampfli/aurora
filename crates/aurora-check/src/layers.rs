@@ -44,10 +44,22 @@
 //! way to work. The population of undeclared components is visible debt to be
 //! ratcheted down, the way `@anyclock`'s is.
 //!
-//! It checks READS rather than writes for `@frame`. A tick system WRITING
-//! presentation state is a different question - the sim pushing into the picture
-//! rather than the picture pulling from the sim - and folding it in here would
-//! make one diagnostic answer two questions.
+//! It checks READS for `@frame`, and READ CAPABILITY is what that means. `&mut T`
+//! lets a system read T, so a fixed-step system holding `&mut Cam` is asking the
+//! picture what is true whether or not it happens to look - and there is no
+//! write-only query term, so "a tick that writes presentation state and never
+//! reads it" is not a thing this language can express. The case does not need a
+//! second diagnostic because it cannot occur apart from the first.
+//!
+//! If a write-only term is ever added, the answer is REFUSE, and the reason is
+//! not that a rule would depend on the picture - it would not. It is that the
+//! LAYER IS FIXED BY WHO PRODUCES THE VALUE. `@frame`'s licence to write it from
+//! anywhere, in any order, is earned by nothing depending on it; a value the
+//! simulation produces on the simulation's clock has a producer, and the frame
+//! restating it at will would clobber a fact. Such a component is `@sim` state
+//! with an owner, CONSUMED by presentation. Consumption downstream is free; it is
+//! production that decides the layer, which is the same reasoning that makes
+//! `owns` on a `@frame` component (E0335) a contradiction.
 //!
 //! **Place in the graph.** Sits on `ast`, beside the ownership check it completes.
 
@@ -96,32 +108,42 @@ fn is_fixed(s: &aurora_ast::SystemDecl) -> bool {
 /// system that reads through three helpers still read it, and a rule that only
 /// looked at the system's own text would be evaded by moving one line into a
 /// function.
-/// What a system's body touches, reads and writes kept APART.
+/// What a system's body can ASK about, by field and by membership.
 ///
-/// It collected reads alone, and the rule it feeds is about presentation being
-/// downstream - which a WRITE breaks just as surely, from the other side. A
-/// component owned by `player_tick` and written every tick passed `@frame`
-/// silently, because `&mut C` is a `Write` term and nothing looked at those.
+/// It collected `Read`/`OptRead` alone, which let two whole term kinds through.
+/// `&mut C` grants read capability - `sim::Effort`, owned by `player_tick` and
+/// read through `&mut` every tick, passed `@frame` in silence - and `+C`/`!C`
+/// decide the match set without binding anything at all.
 fn touches_reachable(
     module: &Module,
     body: &aurora_ast::Block,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut reads = BTreeSet::new();
-    let mut writes = BTreeSet::new();
+    let mut selects = BTreeSet::new();
     for q in aurora_ast::reachable_queries(module, body) {
         for t in &q.terms {
             match t {
-                aurora_ast::QTerm::Read(p) | aurora_ast::QTerm::OptRead(p) => {
+                // `&mut T` GRANTS READ CAPABILITY, so it is a read. Not a
+                // separate violation: the system can ask the picture, which is
+                // the thing the rule already forbids.
+                aurora_ast::QTerm::Read(p)
+                | aurora_ast::QTerm::OptRead(p)
+                | aurora_ast::QTerm::Write(p)
+                | aurora_ast::QTerm::OptWrite(p) => {
                     reads.insert(p.joined());
                 }
-                aurora_ast::QTerm::Write(p) | aurora_ast::QTerm::OptWrite(p) => {
-                    writes.insert(p.joined());
+                // MEMBERSHIP IS A QUESTION TOO. `+T` and `!T` bind nothing, so
+                // they are neither read nor write - and a system whose MATCH SET
+                // depends on whether an entity carries a component is asking the
+                // picture exactly as much as one reading a field.
+                aurora_ast::QTerm::With(p) | aurora_ast::QTerm::Without(p) => {
+                    selects.insert(p.joined());
                 }
                 _ => {}
             }
         }
     }
-    (reads, writes)
+    (reads, selects)
 }
 
 pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
@@ -215,27 +237,27 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
         if !is_fixed(s) {
             continue;
         }
-        let (reads, writes) = touches_reachable(module, &s.body);
-        for comp in &writes {
+        let (reads, selects) = touches_reachable(module, &s.body);
+        for comp in &selects {
             let Some(span) = frame.get(comp) else {
                 continue;
             };
             diags.push(
                 Diagnostic::error(format!(
-                    "`{}` runs on the tick and writes `{comp}`, which is declared `@frame`",
+                    "`{}` runs on the tick and selects on `{comp}`, which the frame owns",
                     s.name.name
                 ))
                 .with_code(E_FRAME_READ)
-                .primary(s.name.span, "the simulation is producing presentation state")
+                .primary(
+                    s.name.span,
+                    "which entities a rule acts on may not depend on the picture",
+                )
                 .secondary(*span, "declared `@frame` here")
                 .note(
-                    "`@frame` means the frame may restate this from anywhere because nothing \
-                     depends on the value. A fixed-step system writing it says the opposite: \
-                     the value is produced by the simulation, on the simulation's clock",
-                )
-                .note(
-                    "if a rule produces it, it is `@sim` state and wants an owner; if the \
-                     picture produces it, the write belongs on the frame",
+                    "`+T` and `!T` bind nothing, but they decide the MATCH SET: whether an \
+                     entity carries the component is the question being asked, and asking it \
+                     of presentation state makes the picture authoritative over which bodies \
+                     the rule touches",
                 ),
             );
         }
