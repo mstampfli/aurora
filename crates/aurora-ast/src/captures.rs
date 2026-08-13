@@ -186,6 +186,15 @@ impl<'ast> Visitor<'ast> for RefsAndBinds {
                 // census in tests/walker_census.rs counts exactly that shape.
                 // Everything that is not a query is simply walked.
                 let filter = if let ExprKind::Query(q) = &iter.kind {
+                    // THE KEY IS OUTER AND THE FILTER IS INNER, which is why it
+                    // is visited here rather than below. `of who` names an entity
+                    // from the ENCLOSING scope and is read once before the loop
+                    // opens; a `where` clause reads the loop's own bindings.
+                    // Visiting the key after `bind_pat` would let it resolve
+                    // against a binding that does not exist when it is evaluated.
+                    if let Some(k) = q.key.as_deref() {
+                        self.visit_expr(k);
+                    }
                     q.filter.as_deref()
                 } else {
                     self.visit_expr(iter);

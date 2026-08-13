@@ -3391,6 +3391,72 @@ pub extern "C" fn aurora_get_component(e: i64, tid: i64) -> *mut u8 {
 
 /// # Safety
 /// `ids` must point to `n` initialized `i64`s and `excl` to `m`.
+/// The tail EVERY query entry point shares: the pointer table, the liveness
+/// bytes, the reverse index and the frame itself.
+///
+/// Extracted when the keyed form arrived, rather than copied into it. The two
+/// forms differ only in how the match set is COMPUTED - a scan of the smallest
+/// column, or one O(1) row lookup - and everything after that is identical. A
+/// second copy of this is exactly the drift that once left `!T` honoured by the
+/// interpreter and dropped on the floor by the backend.
+fn push_query_frame(
+    ids: &[i64],
+    excl: &[i64],
+    matches: Vec<i64>,
+    version: u64,
+    world: u64,
+    restricted: bool,
+) -> i64 {
+    let len = matches.len() as i64;
+    // AND THE POINTERS, once, here - instead of one host call per entity per
+    // component from the compiled loop.
+    let cols: Vec<(i64, Vec<i64>)> = with_world(|w| {
+        ids.iter()
+            .map(|&t| {
+                let ptrs = match w.stores.get(&t) {
+                    Some(st) => matches
+                        .iter()
+                        .map(|&e| st.ptr_of(ent_index(e)) as i64)
+                        .collect(),
+                    None => vec![0i64; matches.len()],
+                };
+                (t, ptrs)
+            })
+            .collect()
+    });
+    // Everything the loop needs to skip an entity that stops qualifying while it
+    // is running: a byte per match, and the reverse index that makes clearing
+    // one O(1).
+    let live = vec![1u8; matches.len()];
+    let mut pos = vec![
+        NO_POS;
+        matches
+            .iter()
+            .map(|&e| ent_index(e) as usize + 1)
+            .max()
+            .unwrap_or(0)
+    ];
+    for (i, &e) in matches.iter().enumerate() {
+        pos[ent_index(e) as usize] = i as u32;
+    }
+    QUERY.with(|q| {
+        let mut q = q.borrow_mut();
+        q.push(QFrame {
+            ents: matches,
+            cols,
+            live,
+            pos,
+            required: ids.to_vec(),
+            excluded: excl.to_vec(),
+            built_at: version,
+            world,
+            restricted,
+        });
+    });
+    len
+}
+
+
 #[no_mangle]
 pub unsafe extern "C" fn aurora_query_begin(
     ids: *const i64,
@@ -3503,53 +3569,52 @@ pub unsafe extern "C" fn aurora_query_begin(
                 .collect()
         })
     };
-    let len = matches.len() as i64;
-    // AND THE POINTERS, once, here - instead of one host call per entity per
-    // component from the compiled loop.
-    let cols: Vec<(i64, Vec<i64>)> = with_world(|w| {
-        ids.iter()
-            .map(|&t| {
-                let ptrs = match w.stores.get(&t) {
-                    Some(st) => matches
-                        .iter()
-                        .map(|&e| st.ptr_of(ent_index(e)) as i64)
-                        .collect(),
-                    None => vec![0i64; matches.len()],
-                };
-                (t, ptrs)
-            })
-            .collect()
-    });
-    // Everything the loop needs to skip an entity that stops qualifying while it
-    // is running: a byte per match, and the reverse index that makes clearing
-    // one O(1).
-    let live = vec![1u8; matches.len()];
-    let mut pos = vec![
-        NO_POS;
-        matches
+    push_query_frame(ids, excl, matches, version, world, restrict.is_some())
+}
+
+/// THE SAME QUERY, RESTRICTED TO ONE ENTITY, without walking anything.
+///
+/// `query<&Vitals> of who` is the accessor shape a game writes dozens of times:
+/// "the component of THIS entity". Written as a plain query it walks a column and
+/// compares an id per row, so a draw path reading six facts about one creature
+/// costs six passes over every creature in the room - and the row was already an
+/// O(1) lookup, `Store::row` being a `Vec` indexed by entity index. The walk was
+/// never buying anything.
+///
+/// NOT CACHED, for the same reason a restricted frame is not: the answer is per
+/// ENTITY, while the cache is keyed on (required, excluded), so a hit would hand
+/// one entity's row to a call asking about another.
+#[no_mangle]
+pub unsafe extern "C" fn aurora_query_begin_of(
+    ids: *const i64,
+    n: i64,
+    excl: *const i64,
+    m: i64,
+    ent: i64,
+) -> i64 {
+    let ids = unsafe { std::slice::from_raw_parts(ids, n.max(0) as usize) };
+    let excl = unsafe { std::slice::from_raw_parts(excl, m.max(0) as usize) };
+    let (world, version) = with_world(|w| (w.id, w.structure));
+    // A dead entity matches nothing, exactly as it does in the walking form -
+    // the membership test is the same three lines, asked once instead of n times.
+    let matches: Vec<i64> = with_world(|w| {
+        if !w.alive(ent) {
+            return Vec::new();
+        }
+        let idx = ent_index(ent);
+        let has_all = ids
             .iter()
-            .map(|&e| ent_index(e) as usize + 1)
-            .max()
-            .unwrap_or(0)
-    ];
-    for (i, &e) in matches.iter().enumerate() {
-        pos[ent_index(e) as usize] = i as u32;
-    }
-    QUERY.with(|q| {
-        let mut q = q.borrow_mut();
-        q.push(QFrame {
-            ents: matches,
-            cols,
-            live,
-            pos,
-            required: ids.to_vec(),
-            excluded: excl.to_vec(),
-            built_at: version,
-            world,
-            restricted: restrict.is_some(),
-        });
+            .all(|t| w.stores.get(t).is_some_and(|s| s.row(idx).is_some()));
+        let has_none = !excl
+            .iter()
+            .any(|t| w.stores.get(t).is_some_and(|s| s.row(idx).is_some()));
+        if has_all && has_none {
+            vec![ent]
+        } else {
+            Vec::new()
+        }
     });
-    len
+    push_query_frame(ids, excl, matches, version, world, true)
 }
 
 /// Base of this loop's per-match liveness bytes, for the compiled loop to test

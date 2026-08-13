@@ -377,6 +377,7 @@ macro_rules! for_each_builtin {
         [internal, restrict_clear,                aurora_restrict_clear,                 [],                                              void, shared, none]
         [internal, get_component,                 aurora_get_component,                  [I64, I64],                                      Ptr, shared, none]
         [internal, query_begin,                   aurora_query_begin,                    [Arr, Arr],                                      I64, shared, none]
+        [internal, query_begin_of,                aurora_query_begin_of,                 [Arr, Arr, I64],                                 I64, shared, none]
         [internal, query_entities,                   aurora_query_entities,                    [],                                      I64, shared, none]
         [internal, query_col,                      aurora_query_col,                       [I64],                                      I64, shared, none]
         [internal, query_live,                     aurora_query_live,                      [],                                         I64, shared, none]

@@ -32,6 +32,9 @@ fn walk_expr<'a>(e: &'a Expr, out: &mut Vec<&'a QueryExpr>) {
             if let Some(f) = &q.filter {
                 walk_expr(f, out);
             }
+            if let Some(k) = &q.key {
+                walk_expr(k, out);
+            }
         }
         ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Paren(a) => walk_expr(a, out),
         ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {

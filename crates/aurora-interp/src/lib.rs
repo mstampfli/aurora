@@ -816,12 +816,30 @@ impl<'a> Interp<'a> {
 
         let bindings = pattern_bindings(pat);
 
+        // `of who` - ONE entity. Read HERE, before the loop opens, because it
+        // names an entity in the ENCLOSING scope rather than the row about to be
+        // bound. The membership test below is unchanged: a keyed query is the
+        // same query, asked about one candidate instead of all of them.
+        let keyed: Option<u64> = match &q.key {
+            Some(k) => match self.eval(k)? {
+                Value::Int(n) => Some(n as u64),
+                other => {
+                    return Err(Signal::Error(format!(
+                        "a query is keyed on an entity, not a {}",
+                        other.type_name()
+                    )))
+                }
+            },
+            None => None,
+        };
+
         // Snapshot matching entity ids first (body may spawn/despawn).
         let matches: Vec<u64> = self
             .world
             .entities
             .iter()
             .copied()
+            .filter(|&id| keyed.map_or(true, |k| k == id))
             .filter(|&id| {
                 required.iter().all(|c| self.world.has(c, id))
                     && !excluded.iter().any(|c| self.world.has(c, id))

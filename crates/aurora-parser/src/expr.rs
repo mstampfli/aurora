@@ -760,13 +760,28 @@ impl Parser {
         let terms = self.sep_list(&TokenKind::Gt, &TokenKind::Comma, false, |p| {
             p.parse_qterm()
         });
+        // `of <expr>` - ONE entity, by row lookup instead of a walk.
+        //
+        // CONTEXTUAL, matched as an identifier rather than added to `Keyword`, so
+        // no program that already calls something `of` stops compiling. It is only
+        // ever looked for here, immediately after a query's `>`.
+        //
+        // Read with `parse_cond` for the reason `if` and `match` scrutinees are:
+        // the `{` that follows in `for v in query<&Vitals> of who { .. }` is the
+        // LOOP BODY, and a struct literal would swallow it.
+        let key = if matches!(self.kind(), TokenKind::Ident(n) if n == "of") {
+            self.bump();
+            Some(Box::new(self.parse_cond()))
+        } else {
+            None
+        };
         let filter = if self.eat_kw(Keyword::Where) {
             Some(Box::new(self.parse_cond()))
         } else {
             None
         };
         Expr {
-            kind: ExprKind::Query(QueryExpr { terms, filter }),
+            kind: ExprKind::Query(QueryExpr { terms, filter, key }),
             span: self.finish(start),
         }
     }

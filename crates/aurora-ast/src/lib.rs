@@ -782,6 +782,14 @@ pub struct MatchArm {
 pub struct QueryExpr {
     pub terms: Vec<QTerm>,
     pub filter: Option<Box<Expr>>,
+    /// `query<&Vitals> of who` - ONE entity, resolved by row lookup.
+    ///
+    /// Not a filter. A filter narrows what the loop ACTS on after the match set
+    /// is built, so it still costs a pass over the column; this narrows what is
+    /// LOOKED AT, to a single O(1) row. The distinction is the whole point: the
+    /// accessor shape a game writes dozens of times - "the component of this
+    /// entity" - was paying for a walk it never needed.
+    pub key: Option<Box<Expr>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

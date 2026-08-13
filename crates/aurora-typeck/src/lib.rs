@@ -1199,6 +1199,11 @@ impl Typeck {
             }
             ExprKind::For { pat, iter, body } => {
                 let elem = self.iter_elem_ty(iter);
+                // BEFORE the scope opens: `of who` names an entity the caller
+                // already has, not the row this loop is about to bind.
+                if let ExprKind::Query(q) = &iter.kind {
+                    self.check_query_key(q);
+                }
                 self.push();
                 self.check_pat(pat, &elem);
                 // A `where` filter runs once per candidate row WITH THE LOOP
@@ -1242,6 +1247,7 @@ impl Typeck {
             // an expression that runs.
             ExprKind::Query(q) => {
                 self.check_query_filter(q);
+                self.check_query_key(q);
                 Ty::named("Query")
             }
             ExprKind::Spawn(args) => {
@@ -1406,6 +1412,23 @@ impl Typeck {
     fn check_query_filter(&mut self, q: &QueryExpr) {
         if let Some(f) = &q.filter {
             self.check_cond(f);
+        }
+    }
+
+    /// `of <expr>` names ONE entity, so it is an `i64` like every other handle.
+    ///
+    /// Checked separately from the filter because it is checked SOMEWHERE ELSE:
+    /// the key is read in the enclosing scope before the loop opens, the filter
+    /// inside it with the row bound. Folding them into one method would put the
+    /// key where it could resolve against a binding that does not exist yet.
+    fn check_query_key(&mut self, q: &QueryExpr) {
+        if let Some(k) = &q.key {
+            let t = self.infer(k);
+            let rt = self.cx.resolve_deep(&t);
+            if !is_unknown(&rt) {
+                let want = Ty::Int(aurora_lexer::IntTy::I64);
+                self.expect(k.span, &want, &rt, "the entity a query is keyed on");
+            }
         }
     }
 

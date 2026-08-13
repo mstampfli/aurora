@@ -371,6 +371,13 @@ macro_rules! define_walkers {
             if let Some(f) = &$($mutbl)? q.filter {
                 v.visit_expr(f);
             }
+            // AND SO IS THE KEY, for the same reason and with the same history:
+            // `of who` is read once before the loop opens rather than per row,
+            // which makes it easy to forget and no less of an expression. The
+            // test below asserts both, and it caught this one being missed.
+            if let Some(k) = &$($mutbl)? q.key {
+                v.visit_expr(k);
+            }
         }
 
         pub fn walk_pat<$($lt,)? V: $Tr$(<$lt>)? + ?Sized>(v: &mut V, p: &$($lt)? $($mutbl)? Pat) {
@@ -813,8 +820,19 @@ mod tests {
         let q = wrap(ExprKind::Query(QueryExpr {
             terms: Vec::new(),
             filter: Some(bx(4)),
+            key: None,
         }));
         assert_eq!(visited(&q), vec![4], "a `where` filter was not visited");
+
+        // AND THE KEY. `of who` is read before the loop opens rather than per
+        // row, but it is still an expression that runs, and an expression the
+        // walker cannot see is one nothing can check or resolve.
+        let k = wrap(ExprKind::Query(QueryExpr {
+            terms: Vec::new(),
+            filter: None,
+            key: Some(bx(6)),
+        }));
+        assert_eq!(visited(&k), vec![6], "an `of` key was not visited");
 
         // An array length is an expression hiding inside a type.
         let c = wrap(ExprKind::Cast(

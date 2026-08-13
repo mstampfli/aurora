@@ -4556,9 +4556,28 @@ fn tr_query_loop(
         store_at(b, excl_ptr, i, tid);
     }
     let xn = b.ins().iconst(types::I64, excluded.len() as i64);
-    let qb = m.declare_func_in_func(env.hosts["query_begin"], b.func);
-    let qbcall = b.ins().call(qb, &[ids_ptr, n, excl_ptr, xn]);
-    let count = b.inst_results(qbcall)[0];
+    // `of who` - ONE entity, resolved by row lookup instead of a walk.
+    //
+    // The KEY is read here, outside the loop, because that is what it means: the
+    // entity the caller already has. Everything after this is identical for both
+    // forms - the frame, the pointer table, the liveness bytes - which is why
+    // `aurora_query_begin_of` shares `push_query_frame` with the walking form
+    // rather than reimplementing it. The two differ only in how the match set is
+    // COMPUTED, and a second copy of the rest is how `!T` came to be honoured by
+    // the interpreter and dropped on the floor here.
+    let count = match &q.key {
+        Some(k) => {
+            let (kv, _) = val(m, b, l, env, k)?;
+            let qb = m.declare_func_in_func(env.hosts["query_begin_of"], b.func);
+            let qbcall = b.ins().call(qb, &[ids_ptr, n, excl_ptr, xn, kv]);
+            b.inst_results(qbcall)[0]
+        }
+        None => {
+            let qb = m.declare_func_in_func(env.hosts["query_begin"], b.func);
+            let qbcall = b.ins().call(qb, &[ids_ptr, n, excl_ptr, xn]);
+            b.inst_results(qbcall)[0]
+        }
+    };
 
     // THE LOOP'S POINTERS, FETCHED ONCE.
     //
