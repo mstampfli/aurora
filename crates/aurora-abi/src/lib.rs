@@ -44,6 +44,7 @@
 //! | `text` | an Aurora builtin that takes and/or returns a `str`, also lowered by a generic dispatch and so needing no bespoke code either |
 //! | `special` | an Aurora builtin with bespoke lowering in `aurora-codegen` (arrays, closures, and the string builtins that predate `text`) |
 //! | `raster` | a CPU rasterizer builtin: all-integer arguments, lowered as a plain host call into `aurora-gfx` |
+//! | `hostint` | audio, windowing and input: all-integer arguments and an integer-or-void result, lowered as a plain host call. The result is kept when the row has one, so the return column is the only place that says so |
 //! | `internal` | a runtime host function that Aurora source cannot call: printing primitives, string helpers, ECS plumbing, debugger hooks |
 //! | `inline` | an Aurora builtin the backend expands inline, with no runtime call at all; its symbol column is `none` and it has no signature |
 //! | `linkonly` | a runtime function that only needs a JIT symbol and an AOT link edge, so an `@extern` declaration can bind it |
@@ -137,6 +138,20 @@ pub enum Kind {
     /// the compiler still refused to find it. The row is the only place that
     /// says a builtin is one of these.
     Raster,
+    /// Aurora builtin lowered as a plain host call with all-integer arguments
+    /// and an integer-or-void result: audio, windowing and input.
+    ///
+    /// The same reasoning as [`Kind::Raster`], applied to the other family that
+    /// had it. `aurora-codegen` selected these SIXTEEN by name and then named
+    /// EIGHT of them again to decide whether the call's result was kept -
+    /// anything missing from the second list had its result replaced with a
+    /// zero, silently. Both lists were views of what this table already knows:
+    /// the second one was exactly the rows whose `ret` is not `void`.
+    ///
+    /// `raster` is the same shape pointed at `aurora-gfx`, and the two are not
+    /// merged because `Kind::Raster` additionally carries the owner-thread
+    /// check in codegen.
+    HostInt,
     /// Runtime host function that Aurora source cannot call.
     Internal,
     /// Aurora builtin expanded inline, with no runtime call.
@@ -150,7 +165,7 @@ impl Kind {
     pub const fn is_aurora_visible(self) -> bool {
         matches!(
             self,
-            Kind::Scalar | Kind::Text | Kind::Special | Kind::Raster | Kind::Inline
+            Kind::Scalar | Kind::Text | Kind::Special | Kind::Raster | Kind::HostInt | Kind::Inline
         )
     }
 
@@ -164,7 +179,12 @@ impl Kind {
     pub const fn is_host_import(self) -> bool {
         matches!(
             self,
-            Kind::Scalar | Kind::Text | Kind::Special | Kind::Raster | Kind::Internal
+            Kind::Scalar
+                | Kind::Text
+                | Kind::Special
+                | Kind::Raster
+                | Kind::HostInt
+                | Kind::Internal
         )
     }
 }
@@ -908,7 +928,7 @@ macro_rules! for_each_builtin {
         [special,  asin,                          aurora_asin,                           [F64],                                           F64, shared, none]
         [special,  atan,                          aurora_atan,                           [F64],                                           F64, shared, none]
         [special, draw_text,                     aurora_draw_text,                      [I64, I64, Str, I64, I64],                       void, owner, none]
-        [special,  draw_int,                      aurora_draw_int,                       [I64, I64, I64, I64, I64],                       void, shared, none]
+        [hostint,  draw_int,                      aurora_draw_int,                       [I64, I64, I64, I64, I64],                       void, shared, none]
         [special, text_width,                    aurora_text_width,                     [Str, I64],                                      I64, shared, none]
         [special, scene_save,                    aurora_scene_save,                     [Str],                                           I64, shared, read]
         [special, scene_load,                    aurora_scene_load,                     [Str],                                           I64, shared, write]
@@ -921,22 +941,22 @@ macro_rules! for_each_builtin {
         [internal, str_starts_with,               aurora_str_starts_with,                [Str, Str],                                      I64, shared, none]
         [internal, int_to_str,                    aurora_int_to_str,                     [Ptr, I64],                                      void, shared, none]
         [internal, float_to_str,                  aurora_float_to_str,                   [Ptr, F64],                                      void, shared, none]
-        [special,  play_note,                     aurora_play_note,                      [I64, I64],                                      void, owner, none]
-        [special,  play_sound,                    aurora_play_sound,                     [I64, I64, I64],                                 void, owner, none]
-        [special,  play_noise,                    aurora_play_noise,                     [I64, I64],                                      void, shared, none]
-        [special,  audio_volume,                  aurora_audio_volume,                   [I64],                                           void, owner, none]
-        [special,  window_fullscreen,             aurora_window_fullscreen,              [I64],                                           void, owner, none]
-        [special,  audio_stop,                    aurora_audio_stop,                     [],                                              void, owner, none]
+        [hostint,  play_note,                     aurora_play_note,                      [I64, I64],                                      void, owner, none]
+        [hostint,  play_sound,                    aurora_play_sound,                     [I64, I64, I64],                                 void, owner, none]
+        [hostint,  play_noise,                    aurora_play_noise,                     [I64, I64],                                      void, shared, none]
+        [hostint,  audio_volume,                  aurora_audio_volume,                   [I64],                                           void, owner, none]
+        [hostint,  window_fullscreen,             aurora_window_fullscreen,              [I64],                                           void, owner, none]
+        [hostint,  audio_stop,                    aurora_audio_stop,                     [],                                              void, owner, none]
         [special, gpu_render,                    aurora_gpu_render,                     [Str, I64],                                      void, owner, none]
-        [special,  window_open,                   aurora_window_open,                    [I64, I64],                                      void, owner, none]
-        [special,  window_present,                aurora_window_present,                 [],                                              Bool, owner, none]
-        [special,  surface_w,                     aurora_surface_w,                      [],                                              I64, shared, none]
-        [special,  surface_h,                     aurora_surface_h,                      [],                                              I64, shared, none]
-        [special,  key_down,                      aurora_key_down,                       [I64],                                           Bool, owner, none]
-        [special,  input_char,                    aurora_input_char,                     [],                                              I64, shared, none]
-        [special,  mouse_x,                       aurora_mouse_x,                        [],                                              I64, owner, none]
-        [special,  mouse_y,                       aurora_mouse_y,                        [],                                              I64, owner, none]
-        [special,  mouse_down,                    aurora_mouse_down,                     [],                                              Bool, owner, none]
+        [hostint,  window_open,                   aurora_window_open,                    [I64, I64],                                      void, owner, none]
+        [hostint,  window_present,                aurora_window_present,                 [],                                              Bool, owner, none]
+        [hostint,  surface_w,                     aurora_surface_w,                      [],                                              I64, shared, none]
+        [hostint,  surface_h,                     aurora_surface_h,                      [],                                              I64, shared, none]
+        [hostint,  key_down,                      aurora_key_down,                       [I64],                                           Bool, owner, none]
+        [hostint,  input_char,                    aurora_input_char,                     [],                                              I64, shared, none]
+        [hostint,  mouse_x,                       aurora_mouse_x,                        [],                                              I64, owner, none]
+        [hostint,  mouse_y,                       aurora_mouse_y,                        [],                                              I64, owner, none]
+        [hostint,  mouse_down,                    aurora_mouse_down,                     [],                                              Bool, owner, none]
 
         // Process environment: the program's own argument vector and env vars.
         [scalar,   sys_argc,                      aurora_sys_argc,                       [],                                              I64, shared, none]
@@ -1016,6 +1036,9 @@ macro_rules! kind_of {
     };
     (raster) => {
         $crate::Kind::Raster
+    };
+    (hostint) => {
+        $crate::Kind::HostInt
     };
     (internal) => {
         $crate::Kind::Internal

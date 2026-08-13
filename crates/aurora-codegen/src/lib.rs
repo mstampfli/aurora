@@ -5682,26 +5682,17 @@ fn tr_call(
         return Ok(Term::Val(b.ins().iconst(types::I64, 0), Cty::I64));
     }
 
-    // Audio + windowing + input builtins (integer args; some return an integer).
-    if matches!(
-        name.as_str(),
-        "play_note"
-            | "play_sound"
-            | "play_noise"
-            | "draw_int"
-            | "audio_volume"
-            | "window_fullscreen"
-            | "audio_stop"
-            | "window_open"
-            | "window_present"
-            | "surface_w"
-            | "surface_h"
-            | "key_down"
-            | "input_char"
-            | "mouse_x"
-            | "mouse_y"
-            | "mouse_down"
-    ) {
+    // Audio + windowing + input builtins: all-integer arguments, and the row
+    // says whether the result is kept.
+    //
+    // This asked the TABLE nothing and named sixteen builtins here, then named
+    // eight of them again below to decide whether the call's result survived -
+    // so a value-returning builtin added to the first list and forgotten in the
+    // second had its result quietly replaced with a zero. Rule 11 is about
+    // exactly this list, and `Kind::Raster` already carries the same lesson in
+    // its own doc: a name list beside a lowering drifts, and `fill_rect_alpha`
+    // was a row in the table the compiler could not find.
+    if aurora_abi::lookup(name.as_str()).is_some_and(|b| b.kind == aurora_abi::Kind::HostInt) {
         let mut argv = Vec::with_capacity(args.len());
         for a in args {
             let (v, t) = val(m, b, l, env, &a.value)?;
@@ -5713,17 +5704,8 @@ fn tr_call(
         }
         let f = m.declare_func_in_func(env.hosts[name.as_str()], b.func);
         let call = b.ins().call(f, &argv);
-        let returns_int = matches!(
-            name.as_str(),
-            "window_present"
-                | "surface_w"
-                | "surface_h"
-                | "key_down"
-                | "input_char"
-                | "mouse_x"
-                | "mouse_y"
-                | "mouse_down"
-        );
+        // The return column, not a second list of the same names.
+        let returns_int = aurora_abi::lookup(name.as_str()).is_some_and(|b| b.ret.is_some());
         let result = if returns_int {
             b.inst_results(call)[0]
         } else {
@@ -7470,3 +7452,43 @@ fn binding_name(pat: &aurora_ast::Pat) -> Option<String> {
 mod abi_tests;
 #[cfg(test)]
 mod tests;
+
+/// A `hostint` row must be one this backend can actually emit.
+///
+/// Now that the audio/window/input lowering selects on the KIND instead of a
+/// list of names, the row is the only place that says a builtin belongs to it -
+/// so the row has to be right. That lowering converts every argument to an i64
+/// and either keeps one integer result or substitutes zero, which means a
+/// `hostint` row taking a `str` would pass half a string as a number, and one
+/// returning `Str` would drop the out-pointer. Neither would report anything.
+///
+/// This lives beside the lowering rather than in `aurora-abi` because it is a
+/// claim about what THIS backend can emit, not about the table's own shape.
+#[cfg(test)]
+mod hostint_contract {
+    #[test]
+    fn every_hostint_row_is_all_integer() {
+        for b in aurora_abi::TABLE
+            .iter()
+            .filter(|b| b.kind == aurora_abi::Kind::HostInt)
+        {
+            assert!(
+                b.params.iter().all(|t| *t == aurora_abi::Ty::I64),
+                "`{}` is `hostint` but takes {:?}; that lowering passes every \
+                 argument as an i64",
+                b.name,
+                b.params
+            );
+            assert!(
+                matches!(
+                    b.ret,
+                    None | Some(aurora_abi::Ty::I64) | Some(aurora_abi::Ty::Bool)
+                ),
+                "`{}` is `hostint` but returns {:?}; that lowering keeps a \
+                 single integer result or none",
+                b.name,
+                b.ret
+            );
+        }
+    }
+}
