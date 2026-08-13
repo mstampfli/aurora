@@ -2138,36 +2138,90 @@ fn param_types(params: &[crate::Param]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for p in params {
         if let crate::Param::Normal { name, ty, .. } = p {
-            match &ty.kind {
-                TypeKind::Path(path) => {
-                    // A BARE name only. A `Box<i64>` param's head is "Box", and
-                    // the type it actually has is the specialized `Box$i64` - so
-                    // recording the head here would name the wrong type.
-                    if path.segments.len() == 1 && path.segments[0].args.is_empty() {
-                        out.insert(name.name.clone(), path.segments[0].ident.name.clone());
-                    }
-                }
-                // AN ARRAY PARAM HAS A TYPE TOO, and this is the third of three
-                // places that had to learn it. `held<T>` specialized for
-                // `[i64; 3]` has a `v: [i64; 3]`, and its body is `Held { v: v }`
-                // - so `infer_struct_args` asks `guess_type(v)`, `guess_type`
-                // asks this map, and an array param that was not in it answered
-                // nothing. The struct literal then kept its generic name and
-                // codegen said "unknown struct `Held` in JIT", which is the exact
-                // error the comment on this function was written about.
-                TypeKind::Array { .. } => {
-                    if let Some(h) = type_head(ty) {
-                        out.insert(name.name.clone(), h);
-                    }
-                }
-                _ => {}
+            if let Some(t) = declared_type_name(ty) {
+                out.insert(name.name.clone(), t);
             }
         }
     }
     out
 }
 
+/// What one step of `for _ in ITER` yields, named the way the variable map names
+/// things, or nothing.
+///
+/// Only the two forms that can be named without asking the type checker. A query
+/// yields component references, whose type this pass has no way to spell, and
+/// answering a guess there would be worse than answering nothing.
+fn iter_elem_type(iter: &Expr, gen: &Gen, vars: &HashMap<String, String>) -> Option<String> {
+    // A RANGE YIELDS ITS ENDS' TYPE. Either end will do - the checker has
+    // already agreed they are the same by the time this runs - and `end` covers
+    // the open-start spelling.
+    //
+    // AN IF-LET RATHER THAN A `match`, and not to dodge the catch-all census.
+    // That ratchet exists because a blind arm in a WALKER makes the next AST
+    // variant invisible by construction: its children are never visited and
+    // nothing says so. Nothing is skipped here. A range is the one form whose
+    // element type is not the type of the thing being iterated, and everything
+    // else falls through to `guess_type`, which is the general mechanism for
+    // naming an expression's type and the right answer for any other iterable.
+    // A dispatch over the whole enum would state something this function does
+    // not do.
+    if let ExprKind::Range { start, end, .. } = &iter.kind {
+        return start
+            .as_ref()
+            .or(end.as_ref())
+            .and_then(|x| guess_type(x, gen, vars));
+    }
+    // AN ARRAY YIELDS ITS ELEMENTS. `arr$N$ELEM` is the one spelling `type_head`
+    // and `guess_type` agree on, so the element is what follows the count - and
+    // splitting only at the FIRST `$` after it keeps a nested `arr$2$i64` whole.
+    let t = guess_type(iter, gen, vars)?;
+    let (_count, elem) = t.strip_prefix("arr$")?.split_once('$')?;
+    Some(elem.to_string())
+}
+
+/// The name a WRITTEN-DOWN type contributes to the variable map, or nothing.
+///
+/// Shared by the two places a variable gets its type from an annotation - a
+/// parameter and an annotated `let` - because the rule below is subtle enough
+/// that a second copy is where it would get lost.
+fn declared_type_name(ty: &Type) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Path(path) => {
+            // A BARE name only. A `Box<i64>` param's head is "Box", and
+            // the type it actually has is the specialized `Box$i64` - so
+            // recording the head here would name the wrong type.
+            if path.segments.len() == 1 && path.segments[0].args.is_empty() {
+                Some(path.segments[0].ident.name.clone())
+            } else {
+                None
+            }
+        }
+        // AN ARRAY PARAM HAS A TYPE TOO, and this is the third of three
+        // places that had to learn it. `held<T>` specialized for
+        // `[i64; 3]` has a `v: [i64; 3]`, and its body is `Held { v: v }`
+        // - so `infer_struct_args` asks `guess_type(v)`, `guess_type`
+        // asks this map, and an array param that was not in it answered
+        // nothing. The struct literal then kept its generic name and
+        // codegen said "unknown struct `Held` in JIT", which is the exact
+        // error the comment on this function was written about.
+        TypeKind::Array { .. } => type_head(ty),
+        _ => None,
+    }
+}
+
 fn rewrite_block(b: &mut Block, gen: &Gen, w: &mut Wanted, vars: &HashMap<String, String>) {
+    // WHAT A `let` BINDS IS A VARIABLE TOO, and this walk used to throw it away:
+    // it rewrote the initialiser and moved on, so the map threaded through a body
+    // only ever held PARAMETERS. `boxed(x)` resolved when `x` was a parameter and
+    // not when it was a `let`, on the same line of the same function.
+    //
+    // The scope is built as the statements are walked, so a binding is visible to
+    // everything AFTER it and not before - which is also what makes shadowing
+    // right, since a later `let` of the same name simply overwrites. Starting
+    // from a clone of the enclosing map is what lets a nested block see the
+    // bindings around it while its own stay inside it.
+    let mut scope = vars.clone();
     for stmt in &mut b.stmts {
         match stmt {
             Stmt::Let(l) => {
@@ -2175,21 +2229,47 @@ fn rewrite_block(b: &mut Block, gen: &Gen, w: &mut Wanted, vars: &HashMap<String
                     rewrite_type(t, gen, w);
                 }
                 if let Some(e) = &mut l.init {
-                    rewrite_expr(e, gen, w, vars);
+                    rewrite_expr(e, gen, w, &scope);
+                }
+                // Only a plain `name` binding: a destructuring pattern binds
+                // PARTS of the value, and this map's answer is the whole one.
+                if let PatKind::Binding { name, sub: None } = &l.pat.kind {
+                    // The annotation first, since it is what the program SAYS;
+                    // the initialiser only when there is nothing written down.
+                    // Read after the initialiser is rewritten, so a specialized
+                    // value is recorded under the name it now has.
+                    let named = l
+                        .ty
+                        .as_ref()
+                        .and_then(declared_type_name)
+                        .or_else(|| l.init.as_ref().and_then(|e| guess_type(e, gen, &scope)));
+                    match named {
+                        Some(t) => {
+                            scope.insert(name.name.clone(), t);
+                        }
+                        // A REBINDING WHOSE TYPE CANNOT BE NAMED MUST FORGET THE
+                        // OLD ONE. Leaving the previous entry in place would let
+                        // a shadowed name answer with the type it used to have,
+                        // which is worse than answering nothing: nothing leaves
+                        // the call generic and loud, a wrong answer specializes.
+                        None => {
+                            scope.remove(&name.name);
+                        }
+                    }
                 }
             }
-            Stmt::Defer(e) | Stmt::Expr(e) => rewrite_expr(e, gen, w, vars),
+            Stmt::Defer(e) | Stmt::Expr(e) => rewrite_expr(e, gen, w, &scope),
         }
     }
     if let Some(t) = &mut b.tail {
-        rewrite_expr(t, gen, w, vars);
+        rewrite_expr(t, gen, w, &scope);
     }
 }
 
 fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted, vars: &HashMap<String, String>) {
     // Rewrite a generic function call.
     if let ExprKind::Call { callee, args, .. } = &mut e.kind {
-        if let Some((name, targs)) = resolve_fn_call(callee, args, gen) {
+        if let Some((name, targs)) = resolve_fn_call(callee, args, gen, vars) {
             if let ExprKind::Path(p) = &mut callee.kind {
                 p.segments[0].ident.name = mangle(&name, &targs);
             }
@@ -2268,9 +2348,30 @@ fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted, vars: &HashMap<String, 
                 rewrite_expr(&mut arm.body, gen, w, vars);
             }
         }
-        ExprKind::For { iter, body, .. } => {
+        ExprKind::For { pat, iter, body } => {
             rewrite_expr(iter, gen, w, vars);
-            rewrite_block(body, gen, w, vars);
+            // WHAT THE LOOP BINDS IS A VARIABLE TOO - the same hole as `let`, in
+            // a third spelling. `for x in 0..1 { boxed(x) }` could not name `x`,
+            // so the call kept its generic spelling while the identical body one
+            // line outside the loop resolved.
+            //
+            // Shadowing is handled the same way and for the same reason: a loop
+            // variable whose element type cannot be named must HIDE an outer one
+            // of that name rather than let it answer, because a missing answer
+            // leaves the call generic and loud while a wrong one specializes.
+            let mut inner = None;
+            if let PatKind::Binding { name, sub: None } = &pat.kind {
+                let elem = iter_elem_type(iter, gen, vars);
+                if elem.is_some() || vars.contains_key(&name.name) {
+                    let mut m = vars.clone();
+                    match elem {
+                        Some(t) => m.insert(name.name.clone(), t),
+                        None => m.remove(&name.name),
+                    };
+                    inner = Some(m);
+                }
+            }
+            rewrite_block(body, gen, w, inner.as_ref().unwrap_or(vars));
         }
         ExprKind::While { cond, body } => {
             rewrite_expr(cond, gen, w, vars);
@@ -2284,7 +2385,24 @@ fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted, vars: &HashMap<String, 
         // and printed 3.5, and the identical body wrapped in `arena t { }`
         // failed with "cannot find function `Opt::Some`".
         ExprKind::Arena { body, .. } => rewrite_block(body, gen, w, vars),
-        ExprKind::Closure { body, .. } => rewrite_expr(body, gen, w, vars),
+        // A CLOSURE'S PARAMETERS ARE PARAMETERS. `param_types` has known how to
+        // name them all along; this arm handed the body the ENCLOSING map and
+        // never asked. `let f = |x: i64| boxed(x).v` could not name `x`, while
+        // the same call in a plain fn taking the same parameter resolved.
+        //
+        // The names are removed before the nameable ones go back in, so a
+        // parameter whose type cannot be named HIDES an outer variable it shares
+        // a name with instead of letting it answer for a different value.
+        ExprKind::Closure { params, body } => {
+            let mut inner = vars.clone();
+            for p in params.iter() {
+                if let crate::Param::Normal { name, .. } = p {
+                    inner.remove(&name.name);
+                }
+            }
+            inner.extend(param_types(params));
+            rewrite_expr(body, gen, w, &inner);
+        }
         ExprKind::Return(o) | ExprKind::Break(o) => {
             if let Some(x) = o {
                 rewrite_expr(x, gen, w, vars);
@@ -2323,7 +2441,12 @@ fn rewrite_expr(e: &mut Expr, gen: &Gen, w: &mut Wanted, vars: &HashMap<String, 
     }
 }
 
-fn resolve_fn_call(callee: &Expr, args: &[crate::Arg], gen: &Gen) -> Option<(String, Vec<String>)> {
+fn resolve_fn_call(
+    callee: &Expr,
+    args: &[crate::Arg],
+    gen: &Gen,
+    vars: &HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
     let ExprKind::Path(p) = &callee.kind else {
         return None;
     };
@@ -2340,9 +2463,17 @@ fn resolve_fn_call(callee: &Expr, args: &[crate::Arg], gen: &Gen) -> Option<(Str
             let arg = ai.next()?;
             if let TypeKind::Path(tp) = &ty.kind {
                 if tp.segments.len() == 1 && gnames.contains(tp.segments[0].ident.name.as_str()) {
+                    // THE CALLER'S VARIABLES, not an empty map. `guess_type`
+                    // resolves a bare identifier by looking it up here, so an
+                    // empty one made every identifier argument answer nothing:
+                    // the `?` bailed, the call kept its generic spelling, and
+                    // codegen said "cannot find function `held`" on a program
+                    // `aurorac check` had just passed. `held(7)` resolved and
+                    // `held(v)` did not - the same shape as the array arm in
+                    // `guess_type`, and the map was already in the caller's hand.
                     map.insert(
                         tp.segments[0].ident.name.clone(),
-                        guess_type(&arg.value, gen, &HashMap::new())?,
+                        guess_type(&arg.value, gen, vars)?,
                     );
                 }
             }
