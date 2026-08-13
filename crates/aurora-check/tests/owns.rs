@@ -335,3 +335,56 @@ fn a_placement_in_one_module_does_not_authorise_another_modules_component() {
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("`shove` writes `net::Body`"), "{}", e[0]);
 }
+
+#[test]
+fn posting_to_a_mailbox_while_writing_another_component_is_still_posting() {
+    // THE CASE THAT MADE THE MAILBOX ROUTE UNUSABLE. A function that hands the
+    // owner an input almost always does something else too - sets its own `Act`
+    // state, bumps a counter - and the exemption asked only whether the body
+    // assigned any field whose NAME was not one of this component's mailboxes.
+    // `state` is not a mailbox of `Body`, so a function posting to `Body.push`
+    // and setting `Act.state` was refused for writing `Body`, which it never
+    // touched.
+    //
+    // Measured on a real game: four functions converted correctly from direct
+    // writes to posts were all still refused, and the only way out was to declare
+    // them `@places` - turning the narrow escape hatch into the normal route.
+    let e = errors(
+        "component Body { x: i64, push: Impulse }
+         component Act { state: i64 }
+         fn shove(d: f64) {
+             for (b, a) in query<&mut Body, &mut Act> {
+                 b.push.add(d)
+                 a.state = 1
+             }
+         }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         fn main() { shove(2.0) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn writing_the_owned_component_s_own_plain_field_is_still_refused() {
+    // THE CONTROL, and the reason the fix cannot simply drop the check: the same
+    // function shape, but it assigns `Body`'s OWN plain state beside the post.
+    let e = errors(
+        "component Body { x: i64, push: Impulse }
+         component Act { state: i64 }
+         fn shove(d: f64) {
+             for (b, a) in query<&mut Body, &mut Act> {
+                 b.push.add(d)
+                 b.x = 9
+                 a.state = 1
+             }
+         }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         fn main() { shove(2.0) }",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`shove` writes `Body`"), "{}", e[0]);
+}

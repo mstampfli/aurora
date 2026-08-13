@@ -162,34 +162,112 @@ fn placing_fns(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
     out
 }
 
-/// Does this body assign a PLAIN field - one that is not a mailbox?
+/// The names a query loop binds to `comp`, paired POSITIONALLY with its terms.
 ///
-/// `b.want_x.set(v)` is a method call on a mailbox and posts to it; `b.face = f`
-/// assigns the component's own state. Only the second is a write in the sense
-/// `owns` governs.
-fn assigns_plain_field(body: &aurora_ast::Block, boxes: &BTreeSet<String>) -> bool {
+/// `for (p, ef, a) in query<&mut Player, &mut Effort, &mut Act>` binds `ef` to
+/// `Effort`, and `pattern_names` yields one slot per binding - `None` for a
+/// wildcard - so the two lists line up index for index. `Entity` occupies a term
+/// position too, which is why the pairing walks terms rather than filtering them
+/// first.
+fn bound_to(body: &aurora_ast::Block, comp: &str) -> BTreeSet<String> {
     use aurora_ast::visit::{walk_expr, Visitor};
     struct Find<'a> {
-        boxes: &'a BTreeSet<String>,
-        hit: bool,
+        comp: &'a str,
+        names: BTreeSet<String>,
     }
     impl<'ast> Visitor<'ast> for Find<'_> {
         fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
-            if let aurora_ast::ExprKind::Assign(_, lhs, _) = &e.kind {
-                if let aurora_ast::ExprKind::Field {
-                    field: aurora_ast::FieldAccess::Named(id),
-                    ..
-                } = &lhs.kind
-                {
-                    if !self.boxes.contains(&id.name) {
-                        self.hit = true;
+            if let aurora_ast::ExprKind::For { pat, iter, .. } = &e.kind {
+                if let aurora_ast::ExprKind::Query(q) = &iter.kind {
+                    let binds = aurora_ast::pattern_names(pat);
+                    for (i, t) in q.terms.iter().enumerate() {
+                        let path = match t {
+                            aurora_ast::QTerm::Read(p)
+                            | aurora_ast::QTerm::Write(p)
+                            | aurora_ast::QTerm::OptRead(p)
+                            | aurora_ast::QTerm::OptWrite(p) => Some(p),
+                            _ => None,
+                        };
+                        let Some(path) = path else { continue };
+                        if path.joined() != self.comp {
+                            continue;
+                        }
+                        if let Some(Some(n)) = binds.get(i) {
+                            self.names.insert(n.clone());
+                        }
                     }
                 }
             }
             walk_expr(self, e)
         }
     }
-    let mut f = Find { boxes, hit: false };
+    let mut f = Find {
+        comp,
+        names: BTreeSet::new(),
+    };
+    f.visit_block(body);
+    f.names
+}
+
+/// Does this body assign a PLAIN field OF `comp` - one that is not a mailbox?
+///
+/// `b.want_x.set(v)` is a method call on a mailbox and posts to it; `b.face = f`
+/// assigns the component's own state. Only the second is a write in the sense
+/// `owns` governs.
+///
+/// OF `comp` IS THE WHOLE POINT, and it was missing. The check used to match ANY
+/// `x.field = ..` and ask only whether the FIELD NAME was one of this component's
+/// mailboxes - so a function that posted to `Effort.spend` and set its own
+/// `Act.state` was refused for writing `Effort`, which it never touched. Measured
+/// on a real game: four functions converted correctly from direct writes to posts
+/// were all still refused, and the only way out was to declare them `@places` -
+/// which turns the narrow escape hatch into the normal route and defeats the
+/// mechanism this exemption exists to make usable.
+fn assigns_plain_field(
+    body: &aurora_ast::Block,
+    comp: &str,
+    boxes: &BTreeSet<String>,
+) -> bool {
+    let mine = bound_to(body, comp);
+    if mine.is_empty() {
+        return true;
+    }
+    use aurora_ast::visit::{walk_expr, Visitor};
+    struct Find<'a> {
+        boxes: &'a BTreeSet<String>,
+        mine: &'a BTreeSet<String>,
+        hit: bool,
+    }
+    impl<'ast> Visitor<'ast> for Find<'_> {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            if let aurora_ast::ExprKind::Assign(_, lhs, _) = &e.kind {
+                if let aurora_ast::ExprKind::Field {
+                    base,
+                    field: aurora_ast::FieldAccess::Named(id),
+                    ..
+                } = &lhs.kind
+                {
+                    // `if let` rather than a `match` with a catch-all: a blind
+                    // match over `ExprKind` is invisible to the next AST variant
+                    // by construction, and the census refuses a new one.
+                    if let aurora_ast::ExprKind::Path(base_path) = &base.kind {
+                        if base_path.is_single()
+                            && self.mine.contains(&base_path.joined())
+                            && !self.boxes.contains(&id.name)
+                        {
+                            self.hit = true;
+                        }
+                    }
+                }
+            }
+            walk_expr(self, e)
+        }
+    }
+    let mut f = Find {
+        boxes,
+        mine: &mine,
+        hit: false,
+    };
     f.visit_block(body);
     f.hit
 }
@@ -285,7 +363,7 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
             // this body touches on `comp` is a `Held` or an `Impulse`, it handed
             // the owner an input by the route the prelude provides.
             if let Some(boxes) = boxes_of.get(&comp) {
-                if !assigns_plain_field(body, boxes) {
+                if !assigns_plain_field(body, &comp, boxes) {
                     continue;
                 }
             }
