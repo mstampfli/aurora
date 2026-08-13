@@ -244,7 +244,40 @@ fn rewrite_fn_signature(f: &mut aurora_ast::FnDecl, cx: &Cx) {
     }
 }
 
+/// Attribute arguments that NAME AN ITEM OF THIS MODULE, and so must mangle with
+/// it.
+///
+/// `@places(Body)` has exactly the requirement `owns(Body)` has, stated in
+/// `rewrite_item` below: it must produce the same mangled name as the
+/// `query<&mut Body>` it authorises, or the two never match. Without this it did
+/// not, and the failure was SILENT - the attribute parsed, the name was known, the
+/// component existed, and the exemption simply never fired. A unit test could not
+/// see it either, because a single-module program has nothing to flatten.
+///
+/// MATCHED BY NAME, and the list is deliberately short: most attribute arguments
+/// are not item names at all (`@quantize(0.01)` is a number, `@extern("sym")` a
+/// symbol) and prefixing those would corrupt them. So this names the attributes
+/// whose arguments are types, rather than rewriting every path-shaped argument
+/// and hoping. An attribute added later whose argument names a component needs a
+/// row here, the same way it needs one in `KNOWN_ATTRS`.
+const TYPE_ARG_ATTRS: &[&str] = &["places"];
+
+fn rewrite_attrs(attrs: &mut [aurora_ast::Attr], cx: &Cx) {
+    for a in attrs {
+        if !TYPE_ARG_ATTRS.contains(&a.name.name.as_str()) {
+            continue;
+        }
+        for arg in &mut a.args {
+            let (aurora_ast::AttrArg::Positional(e) | aurora_ast::AttrArg::Named(_, e)) = arg;
+            if let aurora_ast::ExprKind::Path(p) = &mut e.kind {
+                rewrite_path(p, cx);
+            }
+        }
+    }
+}
+
 fn rewrite_item(item: &mut Item, cx: &Cx) {
+    rewrite_attrs(&mut item.attrs, cx);
     match &mut item.kind {
         ItemKind::Fn(f) => {
             rewrite_fn_signature(f, cx);

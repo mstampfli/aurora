@@ -284,3 +284,54 @@ fn declaring_a_placement_of_an_unowned_component_says_nothing() {
     );
     assert!(e.is_empty(), "expected clean, got {e:?}");
 }
+
+#[test]
+fn a_placement_declared_in_a_module_names_that_modules_component() {
+    // THE CASE NO SINGLE-MODULE TEST CAN SEE. Flattening rewrites `owns(Body)`
+    // to `owns(sim::Body)` and the `query<&mut Body>` with it, so an attribute
+    // argument left alone names `Body` while everything it must match against
+    // names `sim::Body`. The attribute parsed, the name was known, the component
+    // existed - and the exemption silently never fired.
+    let e = errors(
+        "mod sim {
+             component Body { x: i64 }
+             @places(Body)
+             fn put_body(d: i64) { for b in query<&mut Body> { b.x = d } }
+             system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+                 for b in query<&mut Body> { b.x = 0 }
+             }
+         }
+         fn main() { sim::put_body(2) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn a_placement_in_one_module_does_not_authorise_another_modules_component() {
+    // AND THE COLLISION THAT MAKES THE QUALIFIED NAME NECESSARY. Two modules
+    // each declaring `Body` are two components; `sim`'s placement says nothing
+    // about `net`'s, and matching on the last segment would have fused them.
+    let e = errors(
+        "mod sim {
+             component Body { x: i64 }
+             @places(Body)
+             fn put_body(d: i64) { for b in query<&mut Body> { b.x = d } }
+             system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+                 for b in query<&mut Body> { b.x = 0 }
+             }
+         }
+         mod net {
+             component Body { x: i64 }
+             system replicate(dt: Time) stage(FixedUpdate) owns(Body) {
+                 for b in query<&mut Body> { b.x = 0 }
+             }
+         }
+         fn shove(d: i64) { for b in query<&mut net::Body> { b.x = d } }
+         fn main() {
+             sim::put_body(2)
+             shove(1)
+         }",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`shove` writes `net::Body`"), "{}", e[0]);
+}
