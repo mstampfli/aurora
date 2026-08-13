@@ -84,6 +84,57 @@ fn a_rule_may_not_read_what_the_frame_owns() {
 }
 
 #[test]
+fn a_rule_may_not_write_what_the_frame_owns() {
+    // THE HALF THE RULE MISSED. It collected `Read` terms, so a `&mut C` - which
+    // is a `Write` - walked straight past it. Found on a real component:
+    // `sim::Effort` is owned by `player_tick`, written every tick, and passed
+    // `@frame` with no error at all.
+    let e = errors(
+        "@frame
+         component Cam { yaw: f64 }
+         system physics(dt: Time) stage(FixedUpdate) {
+             for c in query<&mut Cam> { c.yaw = 0.0 }
+         }
+         fn main() {}",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("writes `Cam`"), "{}", e[0]);
+    assert!(e[0].contains("physics"), "{}", e[0]);
+}
+
+#[test]
+fn the_frame_may_write_what_the_frame_owns() {
+    // CONTROL, and the reason the write case cannot simply be folded into the
+    // read one: writing frame state is exactly what the frame is for.
+    let e = errors(
+        "@frame
+         component Cam { yaw: f64 }
+         system draw(dt: Time) {
+             for c in query<&mut Cam> { c.yaw = 0.0 }
+         }
+         fn main() {}",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn frame_state_may_not_have_an_owner() {
+    // `owns` names the single authority for a value other code relies on, and
+    // `@frame` says no rule may rely on this one. A component carrying both had
+    // its layer guessed.
+    let e = errors(
+        "@frame
+         component Cam { yaw: f64 }
+         system draw(dt: Time) owns(Cam) {
+             for c in query<&mut Cam> { c.yaw = 0.0 }
+         }
+         fn main() {}",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("owns(Cam)"), "{}", e[0]);
+}
+
+#[test]
 fn the_frame_may_read_what_the_frame_owns() {
     // CONTROL. The same read from a system that is NOT on the fixed step. The
     // rule is about the simulation depending on the picture, not about who is

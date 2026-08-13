@@ -63,6 +63,8 @@ pub const E_SIM_UNOWNED: &str = "E0332";
 pub const E_FRAME_READ: &str = "E0333";
 /// A component declared as both layers.
 pub const E_TWO_LAYERS: &str = "E0334";
+/// A system declares `owns` for a component the frame is said to own.
+pub const E_FRAME_OWNED: &str = "E0335";
 
 /// Components carrying `attr`, and the span that declared it.
 fn tagged(module: &Module, attr: &str) -> BTreeMap<String, Span> {
@@ -94,16 +96,32 @@ fn is_fixed(s: &aurora_ast::SystemDecl) -> bool {
 /// system that reads through three helpers still read it, and a rule that only
 /// looked at the system's own text would be evaded by moving one line into a
 /// function.
-fn reads_reachable(module: &Module, body: &aurora_ast::Block) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+/// What a system's body touches, reads and writes kept APART.
+///
+/// It collected reads alone, and the rule it feeds is about presentation being
+/// downstream - which a WRITE breaks just as surely, from the other side. A
+/// component owned by `player_tick` and written every tick passed `@frame`
+/// silently, because `&mut C` is a `Write` term and nothing looked at those.
+fn touches_reachable(
+    module: &Module,
+    body: &aurora_ast::Block,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut reads = BTreeSet::new();
+    let mut writes = BTreeSet::new();
     for q in aurora_ast::reachable_queries(module, body) {
         for t in &q.terms {
-            if let aurora_ast::QTerm::Read(p) | aurora_ast::QTerm::OptRead(p) = t {
-                out.insert(p.joined());
+            match t {
+                aurora_ast::QTerm::Read(p) | aurora_ast::QTerm::OptRead(p) => {
+                    reads.insert(p.joined());
+                }
+                aurora_ast::QTerm::Write(p) | aurora_ast::QTerm::OptWrite(p) => {
+                    writes.insert(p.joined());
+                }
+                _ => {}
             }
         }
     }
-    out
+    (reads, writes)
 }
 
 pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
@@ -158,6 +176,38 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
     if frame.is_empty() {
         return;
     }
+
+    // AN OWNER FOR STATE NOTHING DEPENDS ON IS A CONTRADICTION.
+    //
+    // `owns` exists so that one system is the single authority for a value other
+    // code relies on. `@frame` says the opposite in as many words - the frame is
+    // free to write it from anywhere BECAUSE nothing depends on it. A component
+    // carrying both is not a component with two properties, it is a component
+    // whose layer was guessed.
+    for item in &module.items {
+        let ItemKind::System(s) = &item.kind else {
+            continue;
+        };
+        for (comp, _) in aurora_ast::owned_components(s) {
+            let Some(span) = frame.get(&comp) else {
+                continue;
+            };
+            diags.push(
+                Diagnostic::error(format!(
+                    "`{}` declares `owns({comp})`, but `{comp}` is declared `@frame`",
+                    s.name.name
+                ))
+                .with_code(E_FRAME_OWNED)
+                .primary(s.name.span, "frame state has no owner, because nothing depends on it")
+                .secondary(*span, "declared `@frame` here")
+                .note(
+                    "an owner is the single authority for a value other code relies on, and \
+                     `@frame` says no rule may rely on this one. If it needs an owner it is \
+                     `@sim` state",
+                ),
+            );
+        }
+    }
     for item in &module.items {
         let ItemKind::System(s) = &item.kind else {
             continue;
@@ -165,7 +215,31 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
         if !is_fixed(s) {
             continue;
         }
-        for comp in reads_reachable(module, &s.body) {
+        let (reads, writes) = touches_reachable(module, &s.body);
+        for comp in &writes {
+            let Some(span) = frame.get(comp) else {
+                continue;
+            };
+            diags.push(
+                Diagnostic::error(format!(
+                    "`{}` runs on the tick and writes `{comp}`, which is declared `@frame`",
+                    s.name.name
+                ))
+                .with_code(E_FRAME_READ)
+                .primary(s.name.span, "the simulation is producing presentation state")
+                .secondary(*span, "declared `@frame` here")
+                .note(
+                    "`@frame` means the frame may restate this from anywhere because nothing \
+                     depends on the value. A fixed-step system writing it says the opposite: \
+                     the value is produced by the simulation, on the simulation's clock",
+                )
+                .note(
+                    "if a rule produces it, it is `@sim` state and wants an owner; if the \
+                     picture produces it, the write belongs on the frame",
+                ),
+            );
+        }
+        for comp in reads {
             let Some(span) = frame.get(&comp) else {
                 continue;
             };
