@@ -105,6 +105,22 @@ frame_uniform! {
 }
 const OBJ_ALIGN: u64 = 256;
 const JOINT_BYTES: u64 = (MAX_JOINTS * 64) as u64;
+
+/// The skinning uniform's WGSL, generated from the constant that sizes it.
+///
+/// The array length lived here as a literal `128` while [`MAX_JOINTS`] sized
+/// the actual buffer through [`JOINT_BYTES`] - two numbers that had to agree
+/// with nothing making them agree. Raising the constant grew the buffer and
+/// left the shader indexing 128, which wgpu accepts because `min_binding_size`
+/// only requires the buffer to be big ENOUGH: it compiles, it validates, it
+/// draws, and every joint past 127 quietly stops animating.
+///
+/// Generated for the same reason and by the same habit as `GLOBALS_WGSL`, which
+/// already builds the light array from `MAX_LIGHTS`; this declaration was the
+/// one left behind inside a raw string.
+fn joints_wgsl() -> String {
+    format!("struct Joints {{ m: array<mat4x4<f32>, {MAX_JOINTS}> }};\n")
+}
 const SHADOW_SIZE: u32 = 1024;
 const NUM_CASCADES: usize = 3;
 const PCUBE_SIZE: u32 = 1024;
@@ -2695,8 +2711,9 @@ struct CascadeU { vp: mat4x4<f32> };
 
 struct ObjU { model: mat4x4<f32>, normal_mat: mat4x4<f32>, params: vec4<f32>, params2: vec4<f32>, params3: vec4<f32> };
 @group(1) @binding(0) var<uniform> obj: ObjU;
-struct Joints { m: array<mat4x4<f32>, 128> };
-@group(1) @binding(1) var<uniform> joints: Joints;
+"#);
+        s.push_str(&joints_wgsl());
+        s.push_str(r#"@group(1) @binding(1) var<uniform> joints: Joints;
 
 struct MatU { base_color: vec4<f32>, emissive: vec4<f32>, mr: vec4<f32>, flags: vec4<f32> };
 @group(2) @binding(0) var<uniform> mat: MatU;
@@ -3209,6 +3226,27 @@ mod frame_uniform_layout {
             GLOBALS_WGSL.contains(&format!("array<PointLight, {MAX_LIGHTS}>")),
             "the light array length in the WGSL is not MAX_LIGHTS:
 {GLOBALS_WGSL}"
+        );
+    }
+
+    /// The skinning array is as long as the buffer that feeds it.
+    ///
+    /// `MAX_JOINTS` sizes the real uniform through `JOINT_BYTES`, and the shader
+    /// declared its array with a hand-written `128`. Two numbers that had to
+    /// agree with nothing making them: raise the constant and the buffer grows
+    /// while the shader keeps indexing 128, which wgpu accepts because
+    /// `min_binding_size` only asks that the buffer be big ENOUGH. It compiles,
+    /// validates and draws, and every joint past 127 quietly stops animating.
+    ///
+    /// This assertion is only worth anything because it was watched to FAIL:
+    /// with the literal still in place and `MAX_JOINTS` moved off 128 it
+    /// reported `the joints array length in the WGSL is not MAX_JOINTS`, and
+    /// with the declaration generated the same perturbation leaves it green.
+    #[test]
+    fn the_joints_array_is_as_long_as_max_joints() {
+        assert!(
+            shader().contains(&format!("array<mat4x4<f32>, {MAX_JOINTS}>")),
+            "the joints array length in the WGSL is not MAX_JOINTS ({MAX_JOINTS})"
         );
     }
 }
