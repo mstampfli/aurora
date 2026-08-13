@@ -1,0 +1,193 @@
+//! WHICH LAYER A COMPONENT BELONGS TO, declared rather than inferred.
+//!
+//! `@sim component Body { .. }` is state the simulation owns: it persists across
+//! ticks, a rule reads it, and exactly one system may write it. `@frame component
+//! Cam { .. }` is what the picture needs: the frame writes it, as often as it
+//! likes, and NOTHING IN THE RULES MAY READ IT.
+//!
+//! # Why a component needs to say which it is
+//!
+//! `owns(C)` is opt-in, and it FAILS OPEN: a component no system declares carries
+//! no constraint at all. That makes a deliberate decision and an oversight
+//! IDENTICAL IN THE SOURCE - "nobody owns this because many things legitimately
+//! write it" and "nobody has ever thought about this" read the same, which is to
+//! say they do not read at all. Measured on the game that drove this: 28
+//! components, ONE owned, and 142 `&mut` queries against the other 27. The one
+//! guarded component ranked FIFTH by writer count.
+//!
+//! So the silence is the defect, and this is the rule that removes it.
+//!
+//! # Why `@frame` is not an exemption
+//!
+//! A blanket "this component is shared" mark would exempt the COMPONENT, and so
+//! would silently bless every writer added afterwards - the twentieth write next
+//! year meets no objection, because the thing was already declared free-for-all.
+//!
+//! `@frame` grants no writer anything. It constrains READERS: no fixed-step
+//! system may read the component at all. That is the property which actually
+//! makes many writers harmless - not that presentation is unimportant, but that
+//! NOTHING DOWNSTREAM DEPENDS ON IT. A camera written by eight frame-side
+//! functions cannot corrupt a rule that is forbidden from asking. And a future
+//! reader inside a system is a one-line diff that goes red, which is exactly
+//! where the alarm belongs.
+//!
+//! It is the same direction the layering rule already runs in: the simulation
+//! decides and the presentation shows. This makes it checkable instead of
+//! remembered.
+//!
+//! # What this deliberately does not do
+//!
+//! It does not yet REQUIRE every component to declare a layer. That is a flag
+//! day, and it cannot land until the components that want an owner have one -
+//! marking a component `@sim` today is an error unless some system owns it, which
+//! is the point, and turning it on everywhere at once would be 27 errors and no
+//! way to work. The population of undeclared components is visible debt to be
+//! ratcheted down, the way `@anyclock`'s is.
+//!
+//! It checks READS rather than writes for `@frame`. A tick system WRITING
+//! presentation state is a different question - the sim pushing into the picture
+//! rather than the picture pulling from the sim - and folding it in here would
+//! make one diagnostic answer two questions.
+//!
+//! **Place in the graph.** Sits on `ast`, beside the ownership check it completes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use aurora_ast::{ItemKind, Module};
+use aurora_diag::Diagnostic;
+use aurora_span::Span;
+
+/// A `@sim` component that no system declares `owns` for.
+pub const E_SIM_UNOWNED: &str = "E0332";
+/// A fixed-step system reads state the frame owns.
+pub const E_FRAME_READ: &str = "E0333";
+/// A component declared as both layers.
+pub const E_TWO_LAYERS: &str = "E0334";
+
+/// Components carrying `attr`, and the span that declared it.
+fn tagged(module: &Module, attr: &str) -> BTreeMap<String, Span> {
+    let mut out = BTreeMap::new();
+    for item in &module.items {
+        let ItemKind::Component(sd) = &item.kind else {
+            continue;
+        };
+        for a in &item.attrs {
+            if a.name.name == attr {
+                out.insert(sd.name.name.clone(), a.span);
+            }
+        }
+    }
+    out
+}
+
+/// Is this system dispatched on the fixed step - the simulation's clock?
+fn is_fixed(s: &aurora_ast::SystemDecl) -> bool {
+    s.schedule.iter().any(|c| match c {
+        aurora_ast::SysSched::Stage(i) => i.name == "FixedUpdate",
+        _ => false,
+    })
+}
+
+/// Every component this body READS through a query, following the calls it makes.
+///
+/// Reachability rather than the body alone, for the reason ownership uses it: a
+/// system that reads through three helpers still read it, and a rule that only
+/// looked at the system's own text would be evaded by moving one line into a
+/// function.
+fn reads_reachable(module: &Module, body: &aurora_ast::Block) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for q in aurora_ast::reachable_queries(module, body) {
+        for t in &q.terms {
+            if let aurora_ast::QTerm::Read(p) | aurora_ast::QTerm::OptRead(p) = t {
+                out.insert(p.joined());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
+    let sim = tagged(module, "sim");
+    let frame = tagged(module, "frame");
+
+    for (comp, span) in &sim {
+        if frame.contains_key(comp) {
+            diags.push(
+                Diagnostic::error(format!("`{comp}` is declared both `@sim` and `@frame`"))
+                    .with_code(E_TWO_LAYERS)
+                    .primary(*span, "a component belongs to one layer")
+                    .note(
+                        "`@sim` is state a rule reads and one system writes; `@frame` is state \
+                         no rule may read - a component cannot be both, and if it looks like \
+                         both it is two components",
+                    ),
+            );
+        }
+    }
+
+    if !sim.is_empty() {
+        let mut owned: BTreeSet<String> = BTreeSet::new();
+        for item in &module.items {
+            if let ItemKind::System(s) = &item.kind {
+                for (comp, _) in aurora_ast::owned_components(s) {
+                    owned.insert(comp);
+                }
+            }
+        }
+        for (comp, span) in &sim {
+            if owned.contains(comp) {
+                continue;
+            }
+            diags.push(
+                Diagnostic::error(format!("`{comp}` is `@sim` and no system owns it"))
+                    .with_code(E_SIM_UNOWNED)
+                    .primary(*span, "simulation state with no declared writer")
+                    .note(
+                        "add `owns` to the system that writes it. Everything else hands that \
+                         system an input through a mailbox field it drains, or declares the \
+                         write with `@places` where it genuinely cannot wait a tick",
+                    )
+                    .note(
+                        "if several systems must write it, none owns it and it is very likely \
+                         two components sharing a name",
+                    ),
+            );
+        }
+    }
+
+    if frame.is_empty() {
+        return;
+    }
+    for item in &module.items {
+        let ItemKind::System(s) = &item.kind else {
+            continue;
+        };
+        if !is_fixed(s) {
+            continue;
+        }
+        for comp in reads_reachable(module, &s.body) {
+            let Some(span) = frame.get(&comp) else {
+                continue;
+            };
+            diags.push(
+                Diagnostic::error(format!(
+                    "`{}` runs on the tick and reads `{comp}`, which the frame owns",
+                    s.name.name
+                ))
+                .with_code(E_FRAME_READ)
+                .primary(s.name.span, "a rule may not ask the picture what is true")
+                .secondary(*span, "declared `@frame` here")
+                .note(
+                    "presentation is DOWNSTREAM: it reads the simulation and draws it. The \
+                     moment a rule reads it, the picture has become authoritative, and the \
+                     first stale handle or missing clip makes the rules wrong",
+                )
+                .note(
+                    "that is also what makes the frame free to write it from anywhere - \
+                     nothing depends on the value. A rule that needs this fact needs it in \
+                     `@sim` state the simulation owns",
+                ),
+            );
+        }
+    }
+}

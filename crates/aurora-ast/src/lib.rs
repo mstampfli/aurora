@@ -186,6 +186,7 @@ pub fn is_shader_stage(attrs: &[Attr]) -> bool {
 /// | `quantize` | `aurora-net`: the step a replicated field is quantized to |
 /// | `tick`, `frame`, `anyclock` | [`CLOCK_ATTRS`] - `aurora-check`'s clock colouring |
 /// | `places` | `aurora-check`'s `owns`: an AUTHORISED write to a component this fn does not own |
+/// | `sim`, `frame` | `aurora-check`'s `layers`: WHICH LAYER a component belongs to. On a component `@frame` means "no rule may read this"; on a function it is the CLOCK attribute above, and the two checks each skip the other's item kind |
 ///
 /// Adding an attribute means adding a consumer AND a row here; the point is that
 /// a name with no consumer cannot look supported.
@@ -201,6 +202,7 @@ pub const KNOWN_ATTRS: &[&str] = &[
     "anyclock",
     "harness",
     "places",
+    "sim",
 ];
 
 /// Which clock a function DECLARES it runs on.
