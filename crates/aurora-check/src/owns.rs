@@ -48,6 +48,9 @@ use aurora_span::Span;
 
 /// Two systems declared `owns` for one component.
 pub const E_TWO_OWNERS: &str = "E0209";
+/// A last-wins carrier posted from more than one place - two writers wearing a
+/// method call. See `LAST_WINS` and `check_last_wins_posters`.
+pub const E_TWO_POSTERS: &str = "E0411";
 /// Something that is not the owner writes an owned component.
 pub const E_FOREIGN_WRITE: &str = "E0213";
 
@@ -82,6 +85,29 @@ pub const E_FOREIGN_WRITE: &str = "E0213";
 /// be given the owner it plainly has. Three of the four were known here and the
 /// fourth was known only to whoever wrote the prelude.
 const CARRIERS: [&str; 4] = ["Held", "Impulse", "Once", "Asks"];
+
+/// Carriers whose posts COMPOSE: two posters in one tick both land.
+///
+/// `Impulse.add` is `self.v = self.v + d`, and `Asks.ask` starts a timer in the
+/// slot for its own kind. Neither loses a contribution, so any number of things
+/// may post to one and the exemption below is honest for all of them.
+const COMPOSING: [&str; 2] = ["Impulse", "Asks"];
+
+/// Carriers whose posts OVERWRITE: the second poster discards the first.
+///
+/// `Held.set` is `self.v = v` and `Once.put` is the same with an armed flag. One
+/// poster is exactly what they are for - a level stated by one authority and
+/// read by every tick after. TWO is the defect `owns` exists to refuse, spelled
+/// with a method call instead of an assignment, and until now this exemption
+/// blessed it.
+///
+/// There is no composition to give them. Two contributions add; two contradictory
+/// statements of a level do not merge - "the stick is at 0.7" and "the stick is
+/// at 0.2" have no sum. So a second poster leaves exactly three honest answers,
+/// and the check below exists to make the author pick one: there is really only
+/// one poster, or the contributions compose and it was an `Impulse`, or it is
+/// owned state and needs an owner.
+const LAST_WINS: [&str; 2] = ["Held", "Once"];
 
 pub(crate) fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -300,7 +326,310 @@ pub(crate) fn query_writes(body: &aurora_ast::Block) -> BTreeSet<String> {
     out
 }
 
+/// Every function or system that POSTS to a last-wins field, by component and
+/// field name.
+///
+/// A post is `binding.field.set(..)` or `.put(..)` where `binding` came from a
+/// `&mut C` query term - the same pairing `assigns_plain_field` uses, so the two
+/// agree about what "through this component" means.
+/// Which of `names` this body posts to, through any binding in `mine`.
+///
+/// One function, asked by both passes - the direct scan and the through-a-helper
+/// scan - so the two cannot drift about what counts as a post.
+fn posted_fields(
+    body: &aurora_ast::Block,
+    mine: &BTreeSet<String>,
+    names: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    use aurora_ast::visit::{walk_expr, Visitor};
+    // COUNTED, not collected. A set of field names cannot tell one post from
+    // three, and three posts to one field inside a single body is exactly the
+    // defect this exists for - poly-souls has that at boss.aur:1802, :1882 and
+    // :1944, all inside `system boss_tick`.
+    struct Find<'a> {
+        mine: &'a BTreeSet<String>,
+        names: &'a BTreeSet<String>,
+        hit: BTreeMap<String, usize>,
+    }
+    impl<'ast> Visitor<'ast> for Find<'_> {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            // `b.field.set(..)` is a CALL whose callee is a field access on a
+            // field access: `Call{ Field{ Field{ Path(b), field }, set } }`.
+            // There is no MethodCall variant - I assumed one and the compiler
+            // said otherwise.
+            if let aurora_ast::ExprKind::Call { callee, .. } = &e.kind {
+                if let aurora_ast::ExprKind::Field {
+                    base: recv,
+                    field: aurora_ast::FieldAccess::Named(method),
+                } = &callee.kind
+                {
+                    if method.name == "set" || method.name == "put" {
+                        if let aurora_ast::ExprKind::Field {
+                            base,
+                            field: aurora_ast::FieldAccess::Named(id),
+                        } = &recv.kind
+                        {
+                            if let aurora_ast::ExprKind::Path(p) = &base.kind {
+                                if p.is_single()
+                                    && self.mine.contains(&p.joined())
+                                    && self.names.contains(&id.name)
+                                {
+                                    *self.hit.entry(id.name.clone()).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            walk_expr(self, e)
+        }
+    }
+    let mut f = Find { mine, names, hit: BTreeMap::new() };
+    f.visit_block(body);
+    f.hit
+}
+
+/// Does this body call `helper`, handing it one of `mine`?
+fn calls_with(body: &aurora_ast::Block, helper: &str, mine: &BTreeSet<String>) -> usize {
+    use aurora_ast::visit::{walk_expr, Visitor};
+    struct Find<'a> {
+        helper: &'a str,
+        mine: &'a BTreeSet<String>,
+        hit: usize,
+    }
+    impl<'ast> Visitor<'ast> for Find<'_> {
+        fn visit_expr(&mut self, e: &'ast aurora_ast::Expr) {
+            if let aurora_ast::ExprKind::Call { callee, args, .. } = &e.kind {
+                if let aurora_ast::ExprKind::Path(p) = &callee.kind {
+                    // LAST SEGMENT AGAINST LAST SEGMENT. A flattened tree
+                    // qualifies both sides but not identically: the map is keyed
+                    // by the declaration, `sim::guard_ask`, while a call inside
+                    // `sim` itself is written `guard_ask`. Comparing one against
+                    // the other is never equal, which is why this reported a
+                    // clean tree twice - the helper map was right all along and
+                    // the lookup could not reach it.
+                    // THE LAST PIECE OF THE JOINED PATH, not the last segment's
+                    // NAME. A cross-module call is a genuine two-segment path
+                    // (`sim` then `guard_ask`), while a call inside the defining
+                    // module is folded into ONE segment whose name already
+                    // contains the qualifier. Testing the segment name counted
+                    // the first and missed the second, which is why `boss_tick`
+                    // reported three calls and `guard_tick` reported none for
+                    // the same helper. Joined, both spellings end in the same
+                    // piece.
+                    let short = self.helper.rsplit("::").next().unwrap_or(self.helper);
+                    let joined = p.joined();
+                    let seen = joined.rsplit("::").next().unwrap_or(&joined);
+                    if seen == short {
+                        for a in args {
+                            if let aurora_ast::ExprKind::Path(ap) = &a.value.kind {
+                                if ap.is_single() && self.mine.contains(&ap.joined()) {
+                                    // COUNTED, once per call. Three calls to one
+                                    // helper are three posts; a bool made them
+                                    // one and that is how `boss_tick`'s three
+                                    // `guard_ask` sites read as a single poster.
+                                    self.hit += 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            walk_expr(self, e)
+        }
+    }
+    let mut f = Find { helper, mine, hit: 0 };
+    f.visit_block(body);
+    f.hit
+}
+
+/// The distinct FUNCTIONS that post to each last-wins field.
+///
+/// A set, not a count of sites. Two posts inside one body are one poster: the
+/// author can see both lines and the later one is meant to win, which is exactly
+/// what `once_mailbox` specifies. Two posts from two functions are two posters,
+/// and neither author can see the other - that is the loss this rule is for.
+fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<String>> {
+    let mut fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in &module.items {
+        let ItemKind::Component(sd) = &item.kind else {
+            continue;
+        };
+        let aurora_ast::StructBody::Named(fs) = &sd.body else {
+            continue;
+        };
+        for f in fs {
+            if let aurora_ast::TypeKind::Path(p) = &f.ty.kind {
+                if let Some(last) = p.segments.last() {
+                    if LAST_WINS.contains(&last.ident.name.as_str()) {
+                        fields
+                            .entry(sd.name.name.clone())
+                            .or_default()
+                            .insert(f.name.name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // HELPERS THAT POST THROUGH A `&mut C` PARAMETER, and this is not an extra:
+    // without it the check is blind to the case it was written for. poly-souls
+    // posts every guard wish through ONE helper, `guard_ask(w, ..)`, so the
+    // callers contain no post and the helper has no query binding - and the
+    // first version of this reported a clean tree for a field posted from three
+    // sites. A chokepoint helper is not a single poster: three callers of one
+    // `set` are three posts, and the last before the read is still the only one
+    // that survives.
+    // helper -> (component, field, posts PER CALL)
+    let mut via: BTreeMap<String, BTreeSet<(String, String, usize)>> = BTreeMap::new();
+    for item in &module.items {
+        let ItemKind::Fn(f) = &item.kind else {
+            continue;
+        };
+        let Some(body) = &f.body else {
+            continue;
+        };
+        for p in &f.params {
+            let aurora_ast::Param::Normal { name, ty, .. } = p else {
+                continue;
+            };
+            let aurora_ast::TypeKind::Ref { mutable: true, inner } = &ty.kind else {
+                continue;
+            };
+            // The head of `&mut C`, read here rather than through `type_head` -
+            // that one lives in aurora-ast and is private to it.
+            let aurora_ast::TypeKind::Path(tp) = &inner.kind else {
+                continue;
+            };
+            let Some(comp) = tp.segments.last().map(|s| s.ident.name.clone()) else {
+                continue;
+            };
+            let Some(names) = fields.get(&comp) else {
+                continue;
+            };
+            let mut one = BTreeSet::new();
+            one.insert(name.name.clone());
+            for (field, n) in posted_fields(body, &one, names) {
+                via.entry(f.name.name.clone())
+                    .or_default()
+                    .insert((comp.clone(), field, n));
+            }
+        }
+    }
+
+    let mut out: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut scan = |who: &str, body: &aurora_ast::Block| {
+        for (comp, names) in &fields {
+            // BOTH SPELLINGS. `bound_to` matches the joined path exactly, and a
+            // query inside the defining module writes the short form - so
+            // `guard_tick`'s `&mut GuardWish` never matched the key
+            // `sim::GuardWish`, and the flag named one function where two post.
+            //
+            // The union is taken here rather than loosening `bound_to`, which
+            // the owner check shares and which wants its exact match: changing
+            // it there would move which functions E0213 refuses, in a change
+            // that is about this scan.
+            let short = comp.rsplit("::").next().unwrap_or(comp);
+            let mut mine = bound_to(body, comp);
+            if short != comp {
+                mine.extend(bound_to(body, short));
+            }
+            if mine.is_empty() {
+                continue;
+            }
+            // ONE ENTRY PER FUNCTION, however many times it posts. A
+            // restatement inside one body is the author's business: both lines
+            // are in front of them and the later one is meant to win, which is
+            // what `once_mailbox` in aurorac's stdlib tests exists to specify -
+            // two adjacent `put`s whose comment says "the LAST is the true one".
+            // Counting sites refused that program. The defect is two functions
+            // posting, neither able to see the other.
+            for (field, _n) in posted_fields(body, &mine, names) {
+                out.entry((comp.clone(), field)).or_default().insert(who.to_string());
+            }
+            // AND POSTS MADE THROUGH A HELPER, attributed to the CALLER. The
+            // caller is what varies - one helper called from three places is
+            // three posts - so naming the helper would collapse them into one
+            // and hide the defect.
+            for (helper, posts) in &via {
+                let calls = calls_with(body, helper, &mine);
+                if calls == 0 {
+                    continue;
+                }
+                for (c, field, _per_call) in posts {
+                    if c == comp {
+                        out.entry((c.clone(), field.clone()))
+                            .or_default()
+                            .insert(who.to_string());
+                    }
+                }
+            }
+        }
+    };
+    for item in &module.items {
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                if let Some(b) = &f.body {
+                    scan(&f.name.name, b);
+                }
+            }
+            ItemKind::System(s) => scan(&s.name.name, &s.body),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A LAST-WINS CARRIER WITH TWO POSTERS IS TWO WRITERS.
+///
+/// See `LAST_WINS`. This counts SITES and cannot see whether two posts are
+/// mutually exclusive within a tick - in poly-souls two of `GuardWish`'s posters
+/// are separated by a `continue`, which no scan of this kind can know. So it
+/// OVER-REPORTS by design, and a flag is an argument to be had rather than a
+/// proven defect. That is the right trade for a rule whose purpose is to make
+/// the question unavoidable: the alternative was a compiler that blessed both
+/// posters and said nothing, which is how a creature's guard recovery changed by
+/// a tick and went unnoticed until someone read the call sites by hand.
+pub(crate) fn check_last_wins_posters(module: &Module, diags: &mut Vec<Diagnostic>) {
+    for ((comp, field), posters) in last_wins_posters(module) {
+        if posters.len() < 2 {
+            continue;
+        }
+        let who: Vec<&str> = posters.iter().map(String::as_str).collect();
+        diags.push(
+            Diagnostic::error(format!(
+                "`{comp}.{field}` is posted by {} functions: {}",
+                posters.len(),
+                who.join(", ")
+            ))
+            .with_code(E_TWO_POSTERS)
+            .note(
+                "this carrier OVERWRITES - the last post before the read is the only \
+                 one that survives, so a second poster silently discards the first. \
+                 That is two writers, spelled with a method call.",
+            )
+            .note(
+                "there is no composition to give it: two contributions add, two \
+                 statements of a level do not merge. So one of three is true - there \
+                 is really only one poster and the others are exclusive, or the \
+                 contributions compose and this wants an `Impulse`, or it is owned \
+                 state and wants an owner.",
+            )
+            .note(
+                "if the posts ARE exclusive, this cannot see that: it counts sites, \
+                 not reachability. Say which branch separates them.",
+            ),
+        );
+    }
+}
+
 pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
+    // BEFORE the early return below, and not inside it. A last-wins field with
+    // two posters is two writers whether or not anybody has declared an owner -
+    // the defect is in the carrier's semantics, not in the declaration.
+    check_last_wins_posters(module, diags);
+
     // component -> (owning system, the span that declared it)
     let mut owner: BTreeMap<String, (String, Span)> = BTreeMap::new();
     for item in &module.items {

@@ -191,6 +191,75 @@ fn posting_to_a_held_or_impulse_is_not_writing_the_component() {
 }
 
 #[test]
+fn a_last_wins_carrier_may_have_only_one_poster() {
+    // "POSTING IS NOT WRITING" IS TRUE OF A CARRIER THAT COMPOSES AND FALSE OF
+    // ONE THAT OVERWRITES, and this list treated all four alike.
+    //
+    // `Impulse.add` is `self.v = self.v + d` and survives any number of posters.
+    // `Held.set` is `self.v = v` - the second poster silently discards the
+    // first, which is the two-writers defect `owns` exists to refuse, spelled
+    // with a method call instead of an assignment.
+    //
+    // Measured in a shipped tree: poly-souls' `GuardWish.up` is a `Once` posted
+    // from two sites reachable on one path, the later one dropped the earlier,
+    // and a creature's guard recovery changed by a tick. The checker passed it.
+    //
+    // There is no correct composition to give these: two contradictory
+    // statements of a level cannot be merged the way two contributions can. So
+    // the author is left three answers - one poster, or it was an `Impulse` all
+    // along, or it is owned state - and this refuses the case that is none of
+    // them.
+    let e = errors(
+        "component Body { want: Held<f64> }
+         fn steer(v: f64) { for b in query<&mut Body> { b.want.set(v) } }
+         fn stop() { for b in query<&mut Body> { b.want.set(0.0) } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.want.get() }
+         }
+         fn main() { steer(1.0); stop() }",
+    );
+    assert!(
+        e.iter().any(|m| m.contains("want")),
+        "a Held posted from two functions should be refused, got {e:?}"
+    );
+}
+
+#[test]
+fn one_poster_of_a_last_wins_carrier_is_still_fine() {
+    // THE CONTROL THAT KEEPS THE CARRIERS USABLE. A capsule handle stated once
+    // when a room loads and read by every tick after has no second writer to
+    // compete with, and nothing about it needs an owner.
+    let e = errors(
+        "component Body { want: Held<f64> }
+         fn steer(v: f64) { for b in query<&mut Body> { b.want.set(v) } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.want.get() }
+         }
+         fn main() { steer(1.0) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn a_composing_carrier_may_have_as_many_posters_as_it_likes() {
+    // THE CONTROL THAT STOPS THIS WIDENING BACK INTO "CARRIERS ARE WRITERS".
+    // An `Impulse` accumulates, so two shoves in one frame are two shoves and
+    // neither is lost - exactly the case the exemption exists for. If this ever
+    // goes red the rule has stopped distinguishing the two kinds and is refusing
+    // every correct conversion in the tree.
+    let e = errors(
+        "component Body { push: Impulse }
+         fn shove(d: f64) { for b in query<&mut Body> { b.push.add(d) } }
+         fn nudge() { for b in query<&mut Body> { b.push.add(0.5) } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.push.take() }
+         }
+         fn main() { shove(1.0); nudge() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
 fn posting_an_ask_is_not_writing_the_component() {
     // THE FOURTH CARRIER. The prelude provides `Held`, `Impulse`, `Once` and
     // `Asks`, and this list knew three of them. `Asks` is the EVENT carrier - a
@@ -426,4 +495,81 @@ fn writing_the_owned_component_s_own_plain_field_is_still_refused() {
     );
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("`shove` writes `Body`"), "{}", e[0]);
+}
+
+#[test]
+fn a_post_through_a_helper_is_still_a_post() {
+    // THE CASE THE RULE WAS BUILT FOR, and the first version could not see it.
+    //
+    // poly-souls posts every guard wish through ONE helper, `guard_ask(w, ..)`,
+    // whose `w` is a PARAMETER rather than a query binding - so a scan that only
+    // pairs bindings to query terms finds nothing in the callers and nothing in
+    // the helper, and reports a clean tree for the exact defect that motivated
+    // it. Measured: zero flags on a tree whose `GuardWish.up` is posted from
+    // three sites across two functions.
+    //
+    // A chokepoint helper is not a single poster. Three callers of one `set` are
+    // three posts, and the last one before the read is still the only survivor.
+    let e = errors(
+        "component Body { want: Held<f64> }
+         fn state_it(b: &mut Body, v: f64) { b.want.set(v) }
+         fn steer(v: f64) { for b in query<&mut Body> { state_it(b, v) } }
+         fn stop() { for b in query<&mut Body> { state_it(b, 0.0) } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.want.get() }
+         }
+         fn main() { steer(1.0); stop() }",
+    );
+    assert!(
+        e.iter().any(|m| m.contains("want")),
+        "a Held posted through a shared helper from two callers should be refused, got {e:?}"
+    );
+}
+
+#[test]
+fn two_posts_in_one_function_are_one_poster() {
+    // THIS ASSERTED THE OPPOSITE AND WAS WRONG, and aurorac's own stdlib test is
+    // what refuted it. `once_mailbox` posts twice on consecutive lines -
+    // `p.spot.put([3.0, 2.0])` then `p.spot.put([9.0, 6.0])` - with the comment
+    // "TWO statements before any tick. The LAST is the true one; an Impulse
+    // would have summed them to 12 8". That is the SPECIFICATION of last-wins,
+    // and counting sites refused it.
+    //
+    // A restatement inside one body is the author's business: both lines are in
+    // front of them and the later is meant to win. The loss this rule exists for
+    // is two FUNCTIONS posting, neither able to see the other.
+    let e = errors(
+        "component Body { want: Held<f64> }
+         fn both(v: f64) {
+             for b in query<&mut Body> {
+                 b.want.set(v)
+                 b.want.set(0.0)
+             }
+         }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.want.get() }
+         }
+         fn main() { both(1.0) }",
+    );
+    assert!(e.is_empty(), "one function restating its own post is not two posters, got {e:?}");
+}
+
+#[test]
+fn one_post_in_one_function_is_still_one() {
+    // THE CONTROL FOR THE COUNT. Moving from functions to sites must not make a
+    // single post look like several - if this reddens, the rule is counting
+    // something other than posts.
+    let e = errors(
+        "component Body { want: Held<f64> }
+         fn once_only(v: f64) {
+             for b in query<&mut Body> {
+                 b.want.set(v)
+             }
+         }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.want.get() }
+         }
+         fn main() { once_only(1.0) }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
 }
