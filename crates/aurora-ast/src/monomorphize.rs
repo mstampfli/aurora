@@ -22,6 +22,11 @@ use crate::{
 };
 
 /// Generic definitions available to specialize.
+///
+/// `Default` rather than three hand-written initializers: every field here is a
+/// map that starts empty, and adding the fourth one broke all three call sites
+/// at once. The next field should not.
+#[derive(Default)]
 struct Gen {
     fns: HashMap<String, FnDecl>,
     structs: HashMap<String, StructDecl>,
@@ -34,6 +39,21 @@ struct Gen {
     /// in this pass has been the same shape: an environment that could not name
     /// something the program plainly names.
     consts: HashMap<String, String>,
+    /// NON-GENERIC functions, by name, with their declared return type head.
+    ///
+    /// The same shape as `consts`, for the same reason. A Call forwards no value
+    /// - see `visit::forwarded_values`, which groups it with the leaves - so
+    /// `guess_type` answered nothing for `held(f(x))`, and `aurorac build`
+    /// refused `bodies::attach_collider` on a tree `aurorac check` had passed.
+    /// Answering nothing was RIGHT rather than merely incomplete: forwarding a
+    /// call's arguments would name the argument's type as the result's, which
+    /// is correct exactly when they coincide and silently wrong otherwise.
+    ///
+    /// GENERIC functions are deliberately absent. `held<T>` declares that it
+    /// returns `Held`, while the type it actually has after this pass is
+    /// `Held$i64` - so recording the declared head would hand back a name that
+    /// no longer exists, which is the wrong answer rather than no answer.
+    returns: HashMap<String, String>,
 }
 
 /// Instantiations discovered during rewriting.
@@ -44,12 +64,7 @@ struct Wanted {
 }
 
 pub fn monomorphize(items: Vec<Item>) -> Result<Vec<Item>, String> {
-    let mut gen = Gen {
-        fns: HashMap::new(),
-        structs: HashMap::new(),
-        impls: HashMap::new(),
-        consts: HashMap::new(),
-    };
+    let mut gen = Gen::default();
     for it in &items {
         match &it.kind {
             ItemKind::Fn(f) if !f.generics.is_empty() => {
@@ -92,6 +107,24 @@ pub fn monomorphize(items: Vec<Item>) -> Result<Vec<Item>, String> {
             }
         }
         gen.consts = found;
+    }
+
+    // NON-GENERIC RETURN TYPES, so `guess_type` can name a call. Built here for
+    // the same reason and in the same way as the consts above: the fact is
+    // written down in the program and this pass only has to read it.
+    {
+        let mut found: HashMap<String, String> = HashMap::new();
+        for it in &items {
+            if let ItemKind::Fn(f) = &it.kind {
+                if !f.generics.is_empty() {
+                    continue;
+                }
+                if let Some(t) = f.ret.as_ref().and_then(declared_type_name) {
+                    found.insert(f.name.name.clone(), t);
+                }
+            }
+        }
+        gen.returns = found;
     }
 
     if gen.fns.is_empty() && gen.structs.is_empty() {
@@ -378,12 +411,7 @@ fn infer_inst_from_construction(
     let mut map: HashMap<String, String> = HashMap::new();
     // Post-monomorphization there are no generic structs left, so `guess_type`
     // needs no generic context here; `vars` resolves variable payloads.
-    let cgen = Gen {
-        fns: HashMap::new(),
-        structs: HashMap::new(),
-        impls: HashMap::new(),
-        consts: HashMap::new(),
-    };
+    let cgen = Gen::default();
     if let VariantData::Tuple(tys) = &var.data {
         for (ty, arg) in tys.iter().zip(args.iter()) {
             bind_generics(ty, arg, &gnames, &mut map, &cgen, vars);
@@ -461,12 +489,7 @@ impl CtorCollect<'_> {
                     }
                     // Track the binding's type so later constructions can use it.
                     if let PatKind::Binding { name, sub: None } = &l.pat.kind {
-                        let cgen = Gen {
-                            fns: HashMap::new(),
-                            structs: HashMap::new(),
-                            impls: HashMap::new(),
-                            consts: HashMap::new(),
-                        };
+                        let cgen = Gen::default();
                         let t = l.ty.as_ref().and_then(type_head).or_else(|| {
                             l.init
                                 .as_ref()
@@ -1705,6 +1728,31 @@ fn guess_type(e: &Expr, gen: &Gen, vars: &HashMap<String, String>) -> Option<Str
         ExprKind::ArrayRepeat { value, count } => {
             if let ExprKind::Int(n, _) = &count.kind {
                 guess_type(value, gen, vars).map(|e| format!("arr${n}${e}"))
+            } else {
+                None
+            }
+        }
+        // A CALL HAS THE TYPE ITS CALLEE RETURNS, which the callee's own
+        // declaration states. Without this arm `held(f(x))` inferred nothing -
+        // a Call forwards no value, so the fallback below reached past it - and
+        // `bodies::attach_collider` failed to compile on a tree that checked
+        // clean, its two arguments being a `let` bound to a call and a sum of
+        // two calls.
+        //
+        // Keyed on the JOINED path so `boss::body_half` resolves whether the
+        // flattened tree spells it as one qualified segment or several.
+        //
+        // Only non-generic callees are in the map, so a generic call answers
+        // NOTHING here and stays loud, rather than being named by the
+        // unspecialized head it will not have once this pass is done.
+        // An if-let rather than a nested `match`, for the reason `iter_elem_type`
+        // gives: a blind arm in a WALKER hides the next AST variant, and nothing
+        // is hidden here. A callee that is not a written-down path - a closure
+        // value, a method - has no declaration to read a return type from, so
+        // there is nothing to answer and nothing to skip.
+        ExprKind::Call { callee, .. } => {
+            if let ExprKind::Path(p) = &callee.kind {
+                gen.returns.get(&p.joined()).cloned()
             } else {
                 None
             }

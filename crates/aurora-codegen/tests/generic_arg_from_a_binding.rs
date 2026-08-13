@@ -113,6 +113,40 @@ fn from_nested_array_for() -> i64 {
     0
 }
 
+// A CALL HAS THE TYPE ITS CALLEE RETURNS. `forwarded_values` groups a Call with
+// the leaves and forwards nothing, so this answered nothing - and answering
+// nothing was RIGHT rather than merely incomplete, because forwarding the
+// ARGUMENTS would name the argument's type as the result's. That is correct
+// exactly when they coincide and silently wrong otherwise, which is why
+// `takes_i64_returns_f64` is here: its parameter and its result differ, so a fix
+// that reached through to the argument would specialize over the wrong type and
+// this case would catch it.
+fn plain_i64() -> i64 {
+    111
+}
+
+fn takes_i64_returns_f64(n: i64) -> f64 {
+    (n as f64) + 0.5
+}
+
+fn from_call_directly() -> i64 {
+    let b = boxed(plain_i64())
+    b.v
+}
+
+fn from_let_bound_to_a_call() -> i64 {
+    let x = plain_i64()
+    let b = boxed(x)
+    b.v
+}
+
+// A SUM OF TWO CALLS, which is the shape that survived in the real tree:
+// `held(boss::body_half(k) + boss::body_radius(k))`.
+fn from_a_sum_of_calls() -> i64 {
+    let b = boxed(takes_i64_returns_f64(1) + takes_i64_returns_f64(2))
+    (b.v * 10.0) as i64
+}
+
 // A CLOSURE'S PARAMETERS ARE PARAMETERS, and `ExprKind::Closure` passed its body
 // the enclosing map without ever consulting them - the fourth spelling of the
 // same hole, and the one where the machinery to name them already existed.
@@ -209,6 +243,31 @@ fn iterating_an_array_of_arrays_names_the_row() {
         call_in(SRC, "from_nested_array_for"),
         22,
         "`arr$N$ELEM` was split at the wrong dollar, so the row was not the element"
+    );
+}
+
+#[test]
+fn a_call_can_be_a_generics_type_argument() {
+    assert_eq!(
+        call_in(SRC, "from_call_directly"),
+        111,
+        "a Call still names nothing, so `boxed(f())` stayed generic"
+    );
+    assert_eq!(
+        call_in(SRC, "from_let_bound_to_a_call"),
+        111,
+        "a `let` bound to a call could not be named"
+    );
+}
+
+#[test]
+fn a_sum_of_calls_names_the_return_type_not_the_argument_type() {
+    // 1.5 + 2.5 = 4.0, times ten. If the inference reached through to the
+    // ARGUMENTS it would specialize over i64 and this could not produce 40.
+    assert_eq!(
+        call_in(SRC, "from_a_sum_of_calls"),
+        40,
+        "the generic was specialized over the argument type rather than the return type"
     );
 }
 
