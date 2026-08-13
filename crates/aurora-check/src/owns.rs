@@ -71,7 +71,7 @@ pub const E_FOREIGN_WRITE: &str = "E0213";
 /// (`shove_x.add`), which are a Held and an Impulse used exactly as designed -
 /// two false errors out of four, and "fixing" them would have meant deleting the
 /// mechanism the prelude provides for this.
-fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
+pub(crate) fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in &module.items {
         let ItemKind::Component(sd) = &item.kind else {
@@ -169,7 +169,7 @@ fn placing_fns(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
 /// wildcard - so the two lists line up index for index. `Entity` occupies a term
 /// position too, which is why the pairing walks terms rather than filtering them
 /// first.
-fn bound_to(body: &aurora_ast::Block, comp: &str) -> BTreeSet<String> {
+pub(crate) fn bound_to(body: &aurora_ast::Block, comp: &str) -> BTreeSet<String> {
     use aurora_ast::visit::{walk_expr, Visitor};
     struct Find<'a> {
         comp: &'a str,
@@ -223,7 +223,7 @@ fn bound_to(body: &aurora_ast::Block, comp: &str) -> BTreeSet<String> {
 /// were all still refused, and the only way out was to declare them `@places` -
 /// which turns the narrow escape hatch into the normal route and defeats the
 /// mechanism this exemption exists to make usable.
-fn assigns_plain_field(
+pub(crate) fn assigns_plain_field(
     body: &aurora_ast::Block,
     comp: &str,
     boxes: &BTreeSet<String>,

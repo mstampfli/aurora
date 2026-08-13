@@ -178,11 +178,17 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
         // component written once at spawn and read for the rest of its life
         // cannot disagree with itself, and demanding an owner for it would mean
         // inventing one - a system nominated to write something it never writes.
-        // Immutable-after-spawn is stronger than owned, not weaker.
+        //
+        // "Writes it" means what `owns` means by it, through the same code:
+        // POSTING TO A MAILBOX IS NOT WRITING THE COMPONENT. A `&mut` term alone
+        // is not enough - `anim::give_mesh` takes `&mut Shown` to call
+        // `sh.mesh.set(..)` and touches none of its plain state. Asking a second
+        // way would be a second answer, and this check would demand owners for
+        // components nothing writes.
+        let boxes_of = crate::owns::mailbox_fields(module);
+        let empty = BTreeSet::new();
         let mut written: BTreeSet<String> = BTreeSet::new();
         for item in &module.items {
-            // A trait method signature has no body; everything else that can
-            // hold a query does.
             let body = match &item.kind {
                 ItemKind::System(s) => &s.body,
                 ItemKind::Fn(f) => match &f.body {
@@ -191,11 +197,24 @@ pub(crate) fn check_layers(module: &Module, diags: &mut Vec<Diagnostic>) {
                 },
                 _ => continue,
             };
-            for q in aurora_ast::reachable_queries(module, body) {
-                for t in &q.terms {
-                    if let aurora_ast::QTerm::Write(p) | aurora_ast::QTerm::OptWrite(p) = t {
-                        written.insert(p.joined());
-                    }
+            for comp in sim.keys() {
+                if written.contains(comp) {
+                    continue;
+                }
+                let short = comp.rsplit("::").next().unwrap_or(comp);
+                let boxes = boxes_of.get(comp).or_else(|| boxes_of.get(short)).unwrap_or(&empty);
+                // ASK ONLY BODIES THAT ACTUALLY BIND IT. `assigns_plain_field`
+                // FAILS OPEN - it answers "yes" when it cannot find the
+                // component bound here - because for `owns` the question is "is
+                // this a competing writer", where being unsure must refuse. The
+                // question here is the opposite way round: unsure would mean
+                // demanding an owner for something nothing writes, and `fn
+                // main() {}` binds nothing at all.
+                if crate::owns::bound_to(body, short).is_empty() {
+                    continue;
+                }
+                if crate::owns::assigns_plain_field(body, short, boxes) {
+                    written.insert(comp.clone());
                 }
             }
         }
