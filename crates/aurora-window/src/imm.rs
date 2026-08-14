@@ -2001,7 +2001,10 @@ fn parse_tape(text: &str) -> Vec<TapeFrame> {
 }
 
 /// Aurora key-code range covered by snapshots/tapes (0..=65, see code_to_key).
-const KEY_CODE_MAX: u32 = 65;
+/// The highest code the table answers for. DERIVED from [`KEYS`], never written
+/// down: a hand-written extent beside the mapping is the defect [`KEYS`]'s own
+/// doc describes.
+const KEY_CODE_MAX: u32 = KEYS.len() as u32 - 1;
 
 fn tape_tick(app: &mut ImmApp) {
     match &mut app.tape {
@@ -2309,41 +2312,105 @@ pub fn r3d_screen_ok(wx: f32, wy: f32, wz: f32) -> bool {
 /// Aurora key codes (stable integers passed from `.aur` code). 0-9 are the
 /// classic movement/action keys; 10-19 modifiers/common action keys; 30-39 the
 /// number row (1..9,0); 40-65 the letters A..Z.
-fn code_to_key(code: u32) -> Option<KeyCode> {
+/// Every Aurora key code, indexed BY the code. The table IS the extent.
+///
+/// This was a `match` with a hand-written `KEY_CODE_MAX` beside it, and the two
+/// had to agree with nothing making them. Everything downstream sizes itself
+/// from that constant - [`key_names`] builds `0..=KEY_CODE_MAX`, [`key_code`]
+/// inverts it, and the record/replay tape scans the same range - so a key added
+/// past the end was nameless, `input_code` for it answered -1, and a replay
+/// dropped it silently while claiming bit-for-bit reproduction.
+///
+/// The guard could not see it either: `key_name` indexes a vector built to
+/// exactly `KEY_CODE_MAX + 1` entries, so `key_name(KEY_CODE_MAX + 1)` was None
+/// by construction however many arms the match grew. The range asserted about
+/// itself. Measured before this change: adding `66 => F1` to the match left
+/// `key_name(66)` None and the whole suite green.
+///
+/// So the mapping and its extent are one object. Adding a key is one row, and
+/// the names, the inverse map and the tape range all follow it.
+///
+/// The HOLE at 21..=29 is deliberate and written out rather than left to a
+/// `_ => None` arm: those codes are unassigned, and `None` rows say so where
+/// silence read as an oversight.
+const KEYS: [Option<KeyCode>; 66] = {
     use KeyCode::*;
-    const LETTERS: [KeyCode; 26] = [
-        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
-        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
-    ];
-    const DIGITS: [KeyCode; 10] = [
-        Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9, Digit0,
-    ];
-    Some(match code {
-        0 => ArrowLeft,
-        1 => ArrowRight,
-        2 => ArrowUp,
-        3 => ArrowDown,
-        4 => Space,
-        5 => KeyW,
-        6 => KeyA,
-        7 => KeyS,
-        8 => KeyD,
-        9 => Enter,
-        10 => ShiftLeft,
-        11 => ControlLeft,
-        12 => AltLeft,
-        13 => Tab,
-        14 => KeyR,
-        15 => KeyE,
-        16 => KeyQ,
-        17 => KeyF,
-        18 => KeyC,
-        19 => KeyV,
-        20 => Escape,
-        30..=39 => DIGITS[(code - 30) as usize],
-        40..=65 => LETTERS[(code - 40) as usize],
-        _ => return None,
-    })
+    [
+        // 0..=20 - the bindings a game reaches for first.
+        Some(ArrowLeft),
+        Some(ArrowRight),
+        Some(ArrowUp),
+        Some(ArrowDown),
+        Some(Space),
+        Some(KeyW),
+        Some(KeyA),
+        Some(KeyS),
+        Some(KeyD),
+        Some(Enter),
+        Some(ShiftLeft),
+        Some(ControlLeft),
+        Some(AltLeft),
+        Some(Tab),
+        Some(KeyR),
+        Some(KeyE),
+        Some(KeyQ),
+        Some(KeyF),
+        Some(KeyC),
+        Some(KeyV),
+        Some(Escape),
+        // 21..=29 - unassigned, deliberately.
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        // 30..=39 - the number row in printed order, so 39 is Digit0.
+        Some(Digit1),
+        Some(Digit2),
+        Some(Digit3),
+        Some(Digit4),
+        Some(Digit5),
+        Some(Digit6),
+        Some(Digit7),
+        Some(Digit8),
+        Some(Digit9),
+        Some(Digit0),
+        // 40..=65 - the letters, A first.
+        Some(KeyA),
+        Some(KeyB),
+        Some(KeyC),
+        Some(KeyD),
+        Some(KeyE),
+        Some(KeyF),
+        Some(KeyG),
+        Some(KeyH),
+        Some(KeyI),
+        Some(KeyJ),
+        Some(KeyK),
+        Some(KeyL),
+        Some(KeyM),
+        Some(KeyN),
+        Some(KeyO),
+        Some(KeyP),
+        Some(KeyQ),
+        Some(KeyR),
+        Some(KeyS),
+        Some(KeyT),
+        Some(KeyU),
+        Some(KeyV),
+        Some(KeyW),
+        Some(KeyX),
+        Some(KeyY),
+        Some(KeyZ),
+    ]
+};
+
+fn code_to_key(code: u32) -> Option<KeyCode> {
+    KEYS.get(code as usize).copied().flatten()
 }
 
 /// Every Aurora key code's NAME, indexed by the code; `None` where a code maps
@@ -2405,8 +2472,12 @@ mod tests {
     /// has a name resolves back to a code pressing the SAME physical key.
     #[test]
     fn every_code_round_trips_through_its_name() {
+        // Walks the TABLE, not `0..=KEY_CODE_MAX`. Iterating the constant made
+        // this assert about its own bound: a code the mapping answered for but
+        // the range did not reach was never visited, which is exactly the key
+        // that would go nameless. Indexing `KEYS` cannot miss one.
         let mut named = 0;
-        for code in 0..=KEY_CODE_MAX {
+        for code in 0..KEYS.len() as u32 {
             match key_name(code) {
                 Some(name) => {
                     named += 1;
