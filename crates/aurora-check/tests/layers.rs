@@ -48,7 +48,11 @@ fn sim_state_with_no_owner_is_refused() {
          fn main() {}",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("`Body` is `@sim` and no system owns it"), "{}", e[0]);
+    assert!(
+        e[0].contains("`Body` is `@sim` and no system owns it"),
+        "{}",
+        e[0]
+    );
 }
 
 #[test]
