@@ -126,7 +126,6 @@ impl<'a, S: Step> Predictor<'a, S> {
         if confirmed_tick <= self.last_acked {
             return Ok(false);
         }
-        self.last_acked = confirmed_tick;
         let predicted_at = self
             .history
             .iter()
@@ -135,31 +134,47 @@ impl<'a, S: Step> Predictor<'a, S> {
 
         let mispredicted = predicted_at != Some(authoritative);
 
+        // EVERYTHING FALLIBLE HAPPENS BEFORE ANYTHING IS COMMITTED, and the two
+        // halves are kept apart deliberately. `last_acked` used to be assigned
+        // at the top, above the replay below, which propagates with `?` - so a
+        // step that could not run left the tick acked, some frames rewritten,
+        // the state NOT snapped and the history untrimmed. The caller's natural
+        // answer to that error, re-sending the snapshot, then fell through the
+        // `confirmed_tick <= last_acked` guard above and got `Ok(false)`: no
+        // misprediction, while the client sat on a state the server had already
+        // contradicted. That is the "correction loop with no error" this module
+        // exists to prevent, reached through the partial-failure path.
+        //
+        // Rolling the mutations back in the error path would be a second
+        // description of what the function did, to be kept in step with the
+        // first forever. Not mutating until the work has succeeded needs no
+        // undo to be correct.
+        let mut replayed: Vec<(usize, i128)> = Vec::new();
+        let mut next_state = self.state;
         if mispredicted {
             // Snap to the authoritative state, then replay every unacked input
-            // (tick > confirmed_tick) through the SAME step function. A replay
-            // that fails is reported: replaying with the OLD value silently
-            // leaves the client on a state the server will contradict again.
+            // (tick > confirmed_tick) through the SAME step function.
             let mut s = authoritative;
-            let unacked: Vec<(usize, i128)> = self
-                .history
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.tick > confirmed_tick)
-                .map(|(i, f)| (i, f.input))
-                .collect();
-            for (idx, input) in unacked {
-                s = self.step.step(s, input).map_err(|e| {
-                    format!(
-                        "reconcile replay of tick {} failed: {e}",
-                        self.history[idx].tick
-                    )
-                })?;
-                self.history[idx].predicted = s;
+            for (idx, f) in self.history.iter().enumerate() {
+                if f.tick <= confirmed_tick {
+                    continue;
+                }
+                s = self
+                    .step
+                    .step(s, f.input)
+                    .map_err(|e| format!("reconcile replay of tick {} failed: {e}", f.tick))?;
+                replayed.push((idx, s));
             }
-            self.state = s;
+            next_state = s;
         }
 
+        // Commit. No step below this line can fail, so the predictor moves from
+        // one consistent state to the next with no half-applied middle.
+        for (idx, s) in replayed {
+            self.history[idx].predicted = s;
+        }
+        self.state = next_state;
+        self.last_acked = confirmed_tick;
         // Drop acked history.
         self.history.retain(|f| f.tick > confirmed_tick);
         Ok(mispredicted)
@@ -294,5 +309,57 @@ mod predict_tests {
             .reconcile(1, 100)
             .expect_err("a replay that cannot run must be reported");
         assert!(e.contains("step broke"), "got: {e}");
+    }
+
+    /// And a reconcile that cannot finish leaves the predictor exactly as it was.
+    ///
+    /// Returning the error is only half the property. This file already says as
+    /// much about the function above: "the old behaviour passed a test that only
+    /// looked at the first". `reconcile` used to ack `confirmed_tick` before
+    /// running the replay that can fail, so the caller's natural response to the
+    /// error - re-send the same snapshot - fell through the
+    /// `confirmed_tick <= last_acked` guard and was told `Ok(false)`, no
+    /// misprediction, while the client sat on a state the server had already
+    /// contradicted. That is the "correction loop with no error" this module was
+    /// rewritten to remove, reached by a different route.
+    #[test]
+    fn a_failed_reconcile_changes_nothing_and_stays_failed_on_retry() {
+        use std::cell::Cell;
+        let fail_after: Cell<i32> = Cell::new(3);
+        let flaky = |pos: i128, input: i128| {
+            let n = fail_after.get();
+            fail_after.set(n - 1);
+            if n <= 0 {
+                Err("step broke".to_string())
+            } else {
+                Ok(pos + input)
+            }
+        };
+        let mut client = Predictor::new(&flaky, 0);
+        for &i in &[1, 2, 3] {
+            client.predict(i).expect("the first three steps run");
+        }
+        let (state_before, tick_before) = (client.state(), client.tick());
+
+        let e = client
+            .reconcile(1, 100)
+            .expect_err("the replay cannot run, so this must be an error");
+        assert!(e.contains("step broke"), "got: {e}");
+
+        assert_eq!(
+            client.state(),
+            state_before,
+            "a reconcile that could not finish moved the state anyway"
+        );
+        assert_eq!(client.tick(), tick_before);
+
+        // The half that was missing. The snapshot was never applied, so asking
+        // again must reach the same failure - never a silent all-clear.
+        let again = client.reconcile(1, 100);
+        assert!(
+            again.is_err(),
+            "re-sending an unapplied snapshot answered {again:?} instead of the error: \
+             the tick was acked by a reconcile that never completed"
+        );
     }
 }
