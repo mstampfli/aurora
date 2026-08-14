@@ -839,7 +839,7 @@ impl<'a> Interp<'a> {
             .entities
             .iter()
             .copied()
-            .filter(|&id| keyed.map_or(true, |k| k == id))
+            .filter(|&id| keyed.is_none_or(|k| k == id))
             .filter(|&id| {
                 required.iter().all(|c| self.world.has(c, id))
                     && !excluded.iter().any(|c| self.world.has(c, id))
