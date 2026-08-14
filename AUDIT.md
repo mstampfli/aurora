@@ -365,7 +365,27 @@ table: 119 rows reproduce it, every one of them an `f64` return.
 Two candidate fixes, and they are not exclusive. Typeck should reject a non-unit
 tail expression in a function that returns nothing, which is where the program
 is still legible; and codegen should refuse to alias values of different types
-rather than emit IR it believes is ill-typed. Neither is done.
+rather than emit IR it believes is ill-typed.
+
+**The typeck half is DONE. The codegen half is still open.**
+
+`check_fn` compared a body's type to the declared return type ONLY when one was
+written, so a function with no `-> T` had its body type discarded unexamined. A
+function that declares no return type returns unit, and unit is a CONSTRAINT
+rather than the absence of one, so it is now checked against `Ty::Unit` with its
+own context string. Tests in `crates/aurora-typeck/tests/sinkholes.rs`: the
+item's own program is refused, and three CONTROLS keep the rule from being
+satisfied by refusing everything - the same call one statement earlier, a unit
+tail, and a function that declares its return type.
+
+Blast radius, measured before claiming it: all 24 shipped Aurora sources and the
+prelude still type-check clean. Exactly one thing in the workspace changed, a
+unit test whose scaffolding wrote `fn f() { yell(..) }` where `yell` returns
+i64 - a real instance of this defect in its quiet form. An i64 in a unit slot
+does not trip cranelift's aliasing assertion, both slots being i64, which is why
+that half is invisible to the backend and the checker is the only thing that can
+catch it. That is also the argument for still doing the codegen half: it catches
+what differs in TYPE, and typeck catches what differs in MEANING.
 
 Found while building the item 64 guard, from its false positives - the sweep put
 its generated call last in `main` and 119 rows "failed" until the call was bound

@@ -711,11 +711,29 @@ impl Typeck {
         let prev_ret = self.cur_ret.take();
         self.cur_ret = declared_ret.clone();
         let body_ty = self.check_block_no_scope(body);
-        // Only enforce the return type when it was written explicitly.
-        if let Some(ret_ty) = &declared_ret {
-            let span = body.tail.as_ref().map(|e| e.span).unwrap_or(body.span);
-            self.expect(span, ret_ty, &body_ty, "function return value");
-        }
+        // A function that declares no return type returns UNIT, and unit is a
+        // CONSTRAINT rather than the absence of one. This used to enforce the
+        // return type only when one was written, so a body's type was compared
+        // to nothing at all whenever `-> T` was absent - and the value the block
+        // ended on went into the unit return slot regardless of its type.
+        //
+        // `fn main() { sin(0.0) }` was the cheapest way to see it: the call is
+        // the block's value, so an f64 landed in an i64 slot. Cranelift says so
+        // itself under `release-test`, where debug-assertions are on -
+        // `Aliasing v0 to v4 would change its type i64 to f64` - but
+        // `[profile.release]` does not set them, so the SHIPPED compiler built
+        // the same program without a word. AUDIT item 65 measured 119 builtin
+        // rows reproducing it, every one an f64 return.
+        //
+        // The context string is separate for the two cases because the
+        // diagnostics are read by different people: one wrote a return type and
+        // returned something else, the other wrote none and left a value behind.
+        let (ret_ty, ctx) = match &declared_ret {
+            Some(t) => (t.clone(), "function return value"),
+            None => (Ty::Unit, "the value a function with no return type ends on"),
+        };
+        let span = body.tail.as_ref().map(|e| e.span).unwrap_or(body.span);
+        self.expect(span, &ret_ty, &body_ty, ctx);
         self.cur_ret = prev_ret;
         self.pop();
         self.scope_generics = prev_generics;

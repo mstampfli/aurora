@@ -731,3 +731,52 @@ fn a_const_of_a_user_type_is_accepted_at_that_type() {
     ));
     assert!(errs.is_empty(), "correct program refused: {errs:?}");
 }
+
+// --- a unit function's body type was compared to nothing (item 65) ----------
+
+/// `check` reported no errors for a program whose lowering cranelift itself
+/// calls ill-typed: `Aliasing v0 to v4 would change its type i64 to f64`.
+///
+/// The call is the block's value, so an f64 lands in `main`'s unit return slot.
+/// `release-test` has debug-assertions on and catches it; `[profile.release]`
+/// does not, so the SHIPPED compiler built the same program without a word.
+/// AUDIT item 65 measured 119 builtin rows reproducing it, every one an f64
+/// return.
+///
+/// The cause was that a body's type was compared to the declared return type
+/// ONLY when one was written. A function with no `-> T` returns unit, and unit
+/// is a constraint rather than the absence of one.
+#[test]
+fn a_value_left_in_a_unit_functions_tail_is_refused() {
+    let errs = errors("fn main() {\n sin(0.0)\n}");
+    assert!(
+        !errs.is_empty(),
+        "an f64 in a unit function's return slot was accepted: this is the \
+         program cranelift refuses to lower"
+    );
+}
+
+/// CONTROL, and the one that decides whether this rule is worth having. The
+/// same call, one statement earlier, is a discarded value and must stay legal -
+/// a rule that refused it would refuse most programs.
+#[test]
+fn the_same_call_before_the_tail_is_still_accepted() {
+    let errs = errors("fn main() {\n sin(0.0)\n println(1)\n}");
+    assert!(errs.is_empty(), "correct program refused: {errs:?}");
+}
+
+/// CONTROL. A unit function whose tail really is unit stays legal - `println`
+/// returns void, and every shipped example in the corpus ends this way.
+#[test]
+fn a_unit_tail_in_a_unit_function_is_accepted() {
+    let errs = errors("fn main() {\n println(1)\n}");
+    assert!(errs.is_empty(), "correct program refused: {errs:?}");
+}
+
+/// CONTROL. A function that DECLARES its return type still gets the value it
+/// declared, so this change adds a rule rather than moving one.
+#[test]
+fn a_declared_return_still_accepts_its_own_value() {
+    let errs = errors("fn half(x: f64) -> f64 {\n x * 0.5\n}\nfn main() {\n println(half(3.0))\n}");
+    assert!(errs.is_empty(), "correct program refused: {errs:?}");
+}

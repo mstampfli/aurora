@@ -217,7 +217,7 @@ fn trait_bound_satisfied_is_ok() {
          struct Dog { hp: i64 }
          impl Speaker for Dog { fn speak(self) -> i64 { 7 } }
          fn yell<T: Speaker>(x: T) -> i64 { x.speak() }
-         fn f() { yell(Dog { hp: 1 }) }",
+         fn f() { let n = yell(Dog { hp: 1 }) }",
     );
     assert!(errs.is_empty(), "Dog implements Speaker, got {errs:?}");
 }
