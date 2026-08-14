@@ -72,15 +72,13 @@ impl fmt::Display for Value {
         match self {
             Value::Unit => write!(f, "()"),
             Value::Int(n) => write!(f, "{n}"),
-            // Match the native backend's float formatting: whole values keep a
-            // trailing `.0` (so `7.0` prints `7.0`, not `7`).
-            Value::Float(x) => {
-                if x.is_finite() && *x == x.trunc() {
-                    write!(f, "{x}.0")
-                } else {
-                    write!(f, "{x}")
-                }
-            }
+            // Aurora's float display rule, from the crate that owns it. This
+            // used to spell the rule out again under a comment saying it
+            // matched the native backend - which is the admission that nothing
+            // made it match. Measured before the fix: removing the `.0` from
+            // the runtime left this printing the old way, so the same program
+            // rendered differently on the two backends.
+            Value::Float(x) => write!(f, "{}", aurora_fmt::f64_display(*x)),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Char(c) => write!(f, "{c}"),
             Value::Str(s) => write!(f, "{s}"),

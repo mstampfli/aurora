@@ -15,6 +15,9 @@ aurora-abi.workspace = true
 # a freed handle is rejected instead of aliasing whatever reuses its slot.
 aurora-slot.workspace = true
 aurora-gfx.workspace = true
+# Aurora's float display rule, shared with the interpreter, which cannot call
+# into this crate: runtime -> net -> interp already exists.
+aurora-fmt.workspace = true
 aurora-audio.workspace = true
 aurora-window.workspace = true
 # The heightfield type the terrain renderer, the terrain collider, and the

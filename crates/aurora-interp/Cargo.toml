@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 aurora-ast.workspace = true
 aurora-gfx.workspace = true
+# Aurora's float display rule, shared with the native backend. This crate used
+# to spell it out again and say so in a comment.
+aurora-fmt.workspace = true
 
 [dev-dependencies]
 aurora-parser.workspace = true

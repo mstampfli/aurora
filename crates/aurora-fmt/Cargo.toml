@@ -1,0 +1,14 @@
+[package]
+name = "aurora-fmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# How Aurora renders a number, for every backend that renders one. The float
+# display rule was written twice - once in the runtime and once in the
+# interpreter, the second admitting in a comment that it was copying the first -
+# and neither could call the other: aurora-runtime depends on aurora-net, which
+# depends on aurora-interp, so the obvious direction is a cycle. It depends on
+# NOTHING, so both sit above it without either pulling in the other.
+
+[dependencies]

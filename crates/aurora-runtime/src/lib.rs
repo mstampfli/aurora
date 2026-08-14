@@ -234,11 +234,7 @@ pub unsafe extern "C" fn aurora_overflow(ptr: *const u8, len: i64) {
 /// Non-finite values (`inf`, `NaN`) and already-fractional values are left as
 /// Rust's default Display renders them.
 fn fmt_f64(x: f64) -> String {
-    if x.is_finite() && x == x.trunc() {
-        format!("{x}.0")
-    } else {
-        format!("{x}")
-    }
+    aurora_fmt::f64_display(x)
 }
 
 #[no_mangle]

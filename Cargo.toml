@@ -18,6 +18,7 @@ aurora-fixtures = { path = "crates/aurora-fixtures" }
 # input not aborting, which is a check that passes by not looking.
 aurora-fault = { path = "crates/aurora-fault" }
 aurora-slot = { path = "crates/aurora-slot" }
+aurora-fmt = { path = "crates/aurora-fmt" }
 aurora-span = { path = "crates/aurora-span" }
 aurora-diag = { path = "crates/aurora-diag" }
 aurora-lexer = { path = "crates/aurora-lexer" }
