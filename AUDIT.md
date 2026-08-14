@@ -115,6 +115,55 @@ Found while eliminating suspects for a movement regression, not by looking for
 it. Not yet diagnosed: whether the flattener is folding imports into the root's
 namespace, or the duplicate-type check is running before module qualification.
 
+**DIAGNOSED, and it is NEITHER of those.** The collision is with the PRELUDE,
+and modules have nothing to do with it.
+
+Reduce it and the diagnostic names its own answer. Three files - a `main.aur`
+declaring two modules, each declaring `component Body` - check clean rooted at
+`main.aur` and fail rooted at `bodies.aur`, but the second definition the error
+points at is `struct Body { x: f64, y: f64, w: f64, h: f64, vx: f64, vy: f64 }`,
+which is the prelude's, at `crates/aurora-std/src/lib.rs:1195`. Not the other
+module's.
+
+Then the case that settles it: a SINGLE file containing only
+`component Body { b: i64 }` and `fn main() { }`, with no `mod` declaration
+anywhere, fails identically. Nothing is flattened in that program, so neither
+imports being folded into the root namespace nor an ordering problem between the
+duplicate check and module qualification can produce it. A control differing
+only in the name, `component Widget`, passes.
+
+The mechanism, in two halves that are each correct on their own:
+
+- `aurorac` appends the prelude to every program, so the prelude's declarations
+  occupy the ROOT namespace, and `check_duplicates` in
+  `crates/aurora-check/src/symbols.rs` compares bare `ident.name`. A root-level
+  user type with a prelude type's name is therefore a redefinition.
+- Only the ENTRY file's items are at root. `load_file_modules_mapped`
+  (`crates/aurora-parser/src/modload.rs:95`) pre-inserts the entry's own file
+  stem into `loaded`, so the entry is the program's root module and keeps its
+  bare names, while the same file reached as `mod bodies` has its items mangled
+  to `bodies::Body` by `mangle_item` (`flatten.rs:216`).
+
+So the entry-point dependence is a consequence, not the defect: the collision is
+always with the prelude, and only the entry file's names are in the prelude's
+namespace. The flattener is working correctly.
+
+SCALE. 119 root-level names are reserved from every Aurora program with nothing
+announcing it: 16 types - `Vec2 Vec3 Time Stopwatch Timer Asks Held Impulse Once
+List Rect SpriteSheet Particle Body Grid Button` - and 103 functions. It is not
+confined to the type namespace either: a root-level `fn rgb(r: i64)` gives
+`duplicate function rgb`. `Body`, `Particle`, `Grid`, `Button`, `Rect`, `Timer`
+and `List` are ordinary game vocabulary, which is why seven of poly-souls'
+modules fail standalone rather than this being a curiosity.
+
+THE FIX IS A LANGUAGE DECISION AND IS NOT TAKEN HERE. Either a user definition
+shadows the prelude's - probably what most people expect, and it lets a program
+quietly replace a type the prelude's own functions are typed against - or the
+prelude stops occupying the root namespace, which changes how every unqualified
+`Vec2` and `Time` in every shipped program resolves. Both are decisions about
+what an Aurora program MEANS, so they belong to whoever owns the language rather
+than to whoever found the diagnostic.
+
 ### 60. Six predicates were declared `I64` and are booleans wearing an integer - FIXED
 
 `file_exists`, `write_file`, `json_write`, `r3d_capture` and `audio_capture_save`
