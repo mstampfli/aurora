@@ -258,8 +258,9 @@ struct DrawCmd {
     shield: [f32; 2],
     /// A per-draw EMISSIVE, added as light after the texture. (0,0,0) is off.
     flash: [f32; 3],
-    /// Viewmodel (first-person arms/weapon): drawn ONLY in the main color pass, skipped in the
-    /// shadow cascades + SSAO prepass so it never casts a world shadow or darkens AO at the camera.
+    /// Viewmodel (first-person arms/weapon): drawn ONLY in the main color pass, and skipped by
+    /// every depth-only pass. That rule lives in `is_world_geometry`, which is where to read it -
+    /// this comment used to name the two passes that honoured it, and there were three.
     viewmodel: bool,
 }
 
@@ -356,6 +357,9 @@ pub struct Renderer3D {
     // Point-light shadows.
     point_shadows_on: bool,
     pshadow_pipeline: wgpu::RenderPipeline,
+    /// The instanced twin of `pshadow_pipeline`, so instanced batches cast point
+    /// shadows the way they already cast directional ones via `inst_shadow_pipeline`.
+    pshadow_inst_pipeline: wgpu::RenderPipeline,
     pshadow_g_bg: wgpu::BindGroup,
     pshadow_buf: wgpu::Buffer,
     pshadow_face_views: Vec<wgpu::TextureView>,
@@ -407,7 +411,7 @@ pub struct Renderer3D {
     default_material: MaterialId,
 
     frustum_cull: bool,
-    /// When true, draws are flagged as viewmodel (skip shadow + SSAO passes). Toggled around the
+    /// When true, draws are flagged as viewmodel (skipped by every depth-only pass). Toggled around the
     /// first-person arms/weapon each frame via set_viewmodel.
     vm_mode: bool,
     last_drawn: usize,
@@ -1229,6 +1233,50 @@ impl Renderer3D {
             multiview: None,
             cache: None,
         });
+        // Instanced batches carry their model matrix in the vertex stream, so this
+        // layout stops at group 0 - the same shape as `inst_shadow_pl`.
+        let pshadow_inst_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pshadow-inst"),
+            bind_group_layouts: &[&pshadow_g_layout],
+            push_constant_ranges: &[],
+        });
+        let pshadow_inst_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("pshadow-inst"),
+                layout: Some(&pshadow_inst_pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: "vs_pshadow_inst",
+                    compilation_options: Default::default(),
+                    buffers: &[VERTEX_LAYOUT, InstanceRaw::LAYOUT],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: "fs_pshadow_inst",
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
 
         let globals = GlobalsU {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -1297,6 +1345,7 @@ impl Renderer3D {
             blur_layout,
             point_shadows_on: false,
             pshadow_pipeline,
+            pshadow_inst_pipeline,
             pshadow_g_bg,
             pshadow_buf,
             pshadow_face_views,
@@ -1481,7 +1530,8 @@ impl Renderer3D {
     pub fn set_frustum_cull(&mut self, on: bool) {
         self.frustum_cull = on;
     }
-    /// While on, subsequent draws are tagged as viewmodel (skipped in shadow + SSAO passes).
+    /// While on, subsequent draws are tagged as viewmodel: see `is_world_geometry` for what that
+    /// excludes them from and why.
     pub fn set_viewmodel(&mut self, on: bool) {
         self.vm_mode = on;
     }
@@ -1852,6 +1902,74 @@ impl Renderer3D {
         self.inst_cmds.push((mesh, material, instances));
     }
 
+    /// Rasterize the queued world into a DEPTH-ONLY pass.
+    ///
+    /// Three passes ask the same question - where is the world, seen from here:
+    /// the directional shadow cascades, the SSAO geometry prepass, and each face
+    /// of a point light's shadow cube. They differ only in what they can cull,
+    /// which is `keep(centre, radius)`, and in the pipeline plus group-0 binding
+    /// the caller sets before calling.
+    ///
+    /// It is one routine because it was three, and the third disagreed with the
+    /// other two. The point-shadow cube was added last and never got the
+    /// viewmodel rule (see [`is_world_geometry`]), never culled at all, and had
+    /// no instanced branch. None of that is visible while the loop is written
+    /// out once per pass - it only shows when the three are read side by side.
+    ///
+    /// The main colour pass is NOT one of these and must not call this. It draws
+    /// in depth-sorted order rather than queue order, binds a material per draw,
+    /// counts what it drew, and DRAWS viewmodels rather than skipping them,
+    /// which is the one rule this routine exists to apply. Two instruments for
+    /// two questions.
+    fn draw_world_depth(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        offsets: &[(u32, u32)],
+        keep: impl Fn(Vec3, f32) -> bool,
+    ) {
+        for (ci, &(obj_off, joint_off)) in offsets.iter().enumerate() {
+            let cmd = &self.queue_cmds[ci];
+            if !is_world_geometry(cmd) {
+                continue;
+            }
+            let Some(m) = self.meshes.get(cmd.mesh) else {
+                continue;
+            };
+            if self.frustum_cull {
+                let (center, radius) = cull_bounds(&cmd.model, m.radius);
+                if !keep(center, radius) {
+                    continue;
+                }
+            }
+            pass.set_bind_group(1, &self.obj_bg, &[obj_off, joint_off]);
+            pass.set_vertex_buffer(0, m.vbuf.slice(..));
+            pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..m.index_count, 0, 0..1);
+        }
+    }
+
+    /// The instanced half of a depth-only pass: one draw call per batch.
+    ///
+    /// The caller sets the pipeline and its group-0 binding first, because those
+    /// are what distinguish the passes; everything after them is identical.
+    /// Instanced batches carry their own model matrix in the vertex stream, so
+    /// there is no per-object binding and nothing to cull per draw.
+    fn draw_world_depth_instanced(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        inst_ranges: &[(MeshId, MaterialId, u32, u32)],
+    ) {
+        pass.set_vertex_buffer(1, self.inst_buf.slice(..));
+        for (mesh, _, start, count) in inst_ranges {
+            let Some(m) = self.meshes.get(*mesh) else {
+                continue;
+            };
+            pass.set_vertex_buffer(0, m.vbuf.slice(..));
+            pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..m.index_count, 0, *start..*start + *count);
+        }
+    }
+
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -2048,39 +2166,15 @@ impl Renderer3D {
                 });
                 sp.set_pipeline(&self.shadow_pipeline);
                 sp.set_bind_group(0, &self.shadow_globals_bg, &[off]);
-                for (ci, &(obj_off, joint_off)) in offsets.iter().enumerate() {
-                    let cmd = &self.queue_cmds[ci];
-                    if cmd.viewmodel {
-                        continue;
-                    } // viewmodels never cast world shadows
-                    let Some(m) = self.meshes.get(cmd.mesh) else {
-                        continue;
-                    };
-                    // Skip objects whose shadow can't land in this cascade's footprint (kept for
-                    // every cascade they DO reach, so no shadow is lost - see caster_in_cascade).
-                    if self.frustum_cull {
-                        let (center, radius) = cull_bounds(&cmd.model, m.radius);
-                        if !caster_in_cascade(center, radius, shadow_cam, shadow_light, e) {
-                            continue;
-                        }
-                    }
-                    sp.set_bind_group(1, &self.obj_bg, &[obj_off, joint_off]);
-                    sp.set_vertex_buffer(0, m.vbuf.slice(..));
-                    sp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    sp.draw_indexed(0..m.index_count, 0, 0..1);
-                }
+                // Skip casters whose shadow can't land in this cascade's footprint (kept for
+                // every cascade they DO reach, so no shadow is lost - see caster_in_cascade).
+                self.draw_world_depth(&mut sp, &offsets, |center, radius| {
+                    caster_in_cascade(center, radius, shadow_cam, shadow_light, e)
+                });
                 if !inst_ranges.is_empty() {
                     sp.set_pipeline(&self.inst_shadow_pipeline);
                     sp.set_bind_group(0, &self.shadow_globals_bg, &[off]);
-                    sp.set_vertex_buffer(1, self.inst_buf.slice(..));
-                    for (mesh, _, start, count) in &inst_ranges {
-                        let Some(m) = self.meshes.get(*mesh) else {
-                            continue;
-                        };
-                        sp.set_vertex_buffer(0, m.vbuf.slice(..));
-                        sp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        sp.draw_indexed(0..m.index_count, 0, *start..*start + *count);
-                    }
+                    self.draw_world_depth_instanced(&mut sp, &inst_ranges);
                 }
             }
         }
@@ -2111,38 +2205,14 @@ impl Renderer3D {
                 });
                 pp.set_pipeline(&self.prepass_pipeline);
                 pp.set_bind_group(0, &self.globals_bg, &[]);
-                for (ci, &(obj_off, joint_off)) in offsets.iter().enumerate() {
-                    let cmd = &self.queue_cmds[ci];
-                    if cmd.viewmodel {
-                        continue;
-                    } // viewmodels don't belong in the AO geometry
-                    let Some(m) = self.meshes.get(cmd.mesh) else {
-                        continue;
-                    };
-                    // SSAO only affects on-screen pixels - cull to the camera frustum like the main pass.
-                    if self.frustum_cull {
-                        let (center, radius) = cull_bounds(&cmd.model, m.radius);
-                        if !sphere_in_frustum(&cam_planes, center, radius) {
-                            continue;
-                        }
-                    }
-                    pp.set_bind_group(1, &self.obj_bg, &[obj_off, joint_off]);
-                    pp.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pp.draw_indexed(0..m.index_count, 0, 0..1);
-                }
+                // SSAO only affects on-screen pixels - cull to the camera frustum like the main pass.
+                self.draw_world_depth(&mut pp, &offsets, |center, radius| {
+                    sphere_in_frustum(&cam_planes, center, radius)
+                });
                 if !inst_ranges.is_empty() {
                     pp.set_pipeline(&self.prepass_inst_pipeline);
                     pp.set_bind_group(0, &self.globals_bg, &[]);
-                    pp.set_vertex_buffer(1, self.inst_buf.slice(..));
-                    for (mesh, _, start, count) in &inst_ranges {
-                        let Some(m) = self.meshes.get(*mesh) else {
-                            continue;
-                        };
-                        pp.set_vertex_buffer(0, m.vbuf.slice(..));
-                        pp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        pp.draw_indexed(0..m.index_count, 0, *start..*start + *count);
-                    }
+                    self.draw_world_depth_instanced(&mut pp, &inst_ranges);
                 }
             }
             // Occlusion + blur (fullscreen).
@@ -2197,15 +2267,19 @@ impl Renderer3D {
                 (-Vec3::Z, -Vec3::Y),
             ];
             let mut pf_bytes = vec![0u8; 6 * 256];
+            // Kept per face so the draw loop below can cull against the very matrix
+            // the GPU clips with - see the cull note there.
+            let mut face_vp = [Mat4::IDENTITY; 6];
             for (i, (dir, up)) in faces.iter().enumerate() {
                 let vp = proj * Mat4::look_at_rh(lp, lp + *dir, *up);
+                face_vp[i] = vp;
                 pf_bytes[i * 256..i * 256 + 64]
                     .copy_from_slice(bytemuck::bytes_of(&vp.to_cols_array()));
                 pf_bytes[i * 256 + 64..i * 256 + 80]
                     .copy_from_slice(bytemuck::bytes_of(&[lp.x, lp.y, lp.z, 1.0f32]));
             }
             queue.write_buffer(&self.pshadow_buf, 0, &pf_bytes);
-            for face in 0..6 {
+            for (face, vp) in face_vp.iter().enumerate() {
                 let off = (face * 256) as u32;
                 let mut fp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("pshadow"),
@@ -2235,14 +2309,18 @@ impl Renderer3D {
                 });
                 fp.set_pipeline(&self.pshadow_pipeline);
                 fp.set_bind_group(0, &self.pshadow_g_bg, &[off]);
-                for (ci, &(obj_off, joint_off)) in offsets.iter().enumerate() {
-                    let Some(m) = self.meshes.get(self.queue_cmds[ci].mesh) else {
-                        continue;
-                    };
-                    fp.set_bind_group(1, &self.obj_bg, &[obj_off, joint_off]);
-                    fp.set_vertex_buffer(0, m.vbuf.slice(..));
-                    fp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    fp.draw_indexed(0..m.index_count, 0, 0..1);
+                // Cull to this face's own frustum. Those planes come from the matrix the
+                // vertex stage multiplies by, so anything they reject is clipped by the
+                // GPU anyway: strictly lossless, and six times tighter than testing the
+                // light's range, because a face is a sixth of the cube.
+                let face_planes = frustum_planes(*vp);
+                self.draw_world_depth(&mut fp, &offsets, |center, radius| {
+                    sphere_in_frustum(&face_planes, center, radius)
+                });
+                if !inst_ranges.is_empty() {
+                    fp.set_pipeline(&self.pshadow_inst_pipeline);
+                    fp.set_bind_group(0, &self.pshadow_g_bg, &[off]);
+                    self.draw_world_depth_instanced(&mut fp, &inst_ranges);
                 }
             }
         }
@@ -2362,7 +2440,22 @@ impl Renderer3D {
     }
 }
 
-/// The six frustum planes (a,b,c,d) from a view-projection matrix.
+/// Whether a queued draw is WORLD geometry, which is all a depth-only pass may rasterize.
+///
+/// A viewmodel - the first-person arms and weapon - is drawn a few centimetres in front of the
+/// camera IN WORLD SPACE, under the same view-projection as everything else, so any pass that
+/// tests it for occlusion finds it occluding nearly everything behind it. It must not cast a
+/// directional shadow, must not darken the ambient occlusion at the camera, and must not enter a
+/// point light's distance cube.
+///
+/// One function because it was two `if`s and three doc comments, and the count never matched: the
+/// point-shadow cube pass had no test at all, so a player standing near a point light cast the
+/// silhouette of their own weapon across the world. `draw_world_depth` is the only caller, which
+/// is what keeps the rule and the set of passes that obey it from drifting apart again.
+fn is_world_geometry(cmd: &DrawCmd) -> bool {
+    !cmd.viewmodel
+}
+
 /// Whether a caster (bounding sphere `center`/`radius`) can cast into a camera-centred cascade of
 /// footprint half-width `e`. The cascades are concentric squares centred on the camera, and the
 /// shader selects a fragment's cascade by its distance from the camera - so a caster only matters
@@ -2389,6 +2482,7 @@ fn cull_bounds(model: &Mat4, mesh_radius: f32) -> (Vec3, f32) {
     (center, mesh_radius * scale)
 }
 
+/// The six frustum planes (a,b,c,d) from a view-projection matrix.
 pub(crate) fn frustum_planes(vp: Mat4) -> [glam::Vec4; 6] {
     let r = vp.to_cols_array_2d();
     // Row-vector extraction (column-major storage: m[col][row]).
@@ -2913,10 +3007,15 @@ fn vs_pshadow(in: VsIn) -> VsOut {
     out.tangent_w = 1.0;
     return out;
 }
+// Distance-to-light: the one value a cube face stores. Shared by the per-object
+// and the instanced fragment stage, the way shade() is shared by the lit ones.
+fn pshadow_dist(world_pos: vec3<f32>) -> vec4<f32> {
+    let dist = length(world_pos - pface.light_pos.xyz);
+    return vec4<f32>(dist, dist, dist, dist);
+}
 @fragment
 fn fs_pshadow(in: VsOut) -> @location(0) vec4<f32> {
-    let dist = length(in.world_pos - pface.light_pos.xyz);
-    return vec4<f32>(dist, dist, dist, dist);
+    return pshadow_dist(in.world_pos);
 }
 
 // Shared lighting: PBR direct (directional + shadow + point lights) + ambient +
@@ -3059,6 +3158,25 @@ fn fs_prepass_inst(in: InstOut) -> @location(0) vec4<f32> {
 fn vs_shadow_inst(in: InstIn) -> @builtin(position) vec4<f32> {
     let model = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     return csm.vp * (model * vec4<f32>(in.pos, 1.0));
+}
+// The point-shadow twin of vs_shadow_inst: instanced batches cast into a light's
+// cube for the same reason they cast into the cascades.
+@vertex
+fn vs_pshadow_inst(in: InstIn) -> InstOut {
+    let model = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
+    let world = model * vec4<f32>(in.pos, 1.0);
+    var out: InstOut;
+    out.clip = pface.vp * world;
+    out.world_pos = world.xyz;
+    // A cube face stores distance, not shading, so the rest of InstOut is unread.
+    out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.uv = vec2<f32>(0.0);
+    out.tint = vec4<f32>(1.0);
+    return out;
+}
+@fragment
+fn fs_pshadow_inst(in: InstOut) -> @location(0) vec4<f32> {
+    return pshadow_dist(in.world_pos);
 }
 "#);
         s
@@ -3247,6 +3365,79 @@ mod frame_uniform_layout {
         assert!(
             shader().contains(&format!("array<mat4x4<f32>, {MAX_JOINTS}>")),
             "the joints array length in the WGSL is not MAX_JOINTS ({MAX_JOINTS})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod world_depth_rule {
+    use super::*;
+
+    fn draw(viewmodel: bool) -> DrawCmd {
+        // The keys are never dereferenced by the rule under test; generation 1,
+        // index 0 is simply a well-formed one. Spelled out per field rather than
+        // through a helper because each is a Key over a different type.
+        const WELL_FORMED: i64 = 1 << 32;
+        DrawCmd {
+            mesh: aurora_slot::Key::from_i64(WELL_FORMED).expect("generation 1 is well formed"),
+            material: aurora_slot::Key::from_i64(WELL_FORMED).expect("generation 1 is well formed"),
+            model: Mat4::IDENTITY,
+            joints: None,
+            tint: [1.0; 3],
+            shield: [0.0; 2],
+            flash: [0.0; 3],
+            viewmodel,
+        }
+    }
+
+    /// The rule itself. A viewmodel sits centimetres from the camera in world
+    /// space, so any depth-only pass that rasterizes it finds it occluding
+    /// nearly everything behind it.
+    #[test]
+    fn a_viewmodel_is_not_world_geometry() {
+        assert!(
+            !is_world_geometry(&draw(true)),
+            "a viewmodel entered a depth-only pass: it would cast its own silhouette \
+             into the shadow map, the AO, or a point light's cube"
+        );
+        assert!(
+            is_world_geometry(&draw(false)),
+            "an ordinary draw was excluded from the depth passes, so it would cast no shadow"
+        );
+    }
+
+    /// And the rule has exactly ONE enforcement site.
+    ///
+    /// This is the check that would have caught the original defect, which no
+    /// test could: the rule was CORRECT in both places it was written and simply
+    /// absent from the third pass. A count of the sites sees an absence; an
+    /// assertion about behaviour at a site cannot.
+    #[test]
+    fn the_viewmodel_rule_is_enforced_in_exactly_one_place() {
+        let src = include_str!("render.rs");
+        // Comments come out first: the rule's own doc comment and this test's
+        // explanation both discuss the field, and a source rule that trips over
+        // the prose explaining it is a rule nobody keeps. Truncating at `//`
+        // also drops WGSL comments inside the shader string, which can only
+        // remove text that is already commentary.
+        let code = src
+            .lines()
+            .map(|l| l.find("//").map_or(l, |i| &l[..i]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Assembled rather than written out, and this is not a style choice: as a
+        // literal, the needle occurs in this very file and the scan counts
+        // ITSELF. Measured - the first run of this test reported 2 sites and
+        // named the second one here. Stripping comments is not enough for a rule
+        // that reads its own source; it must also not be quotable in it.
+        let needle = format!(".{}", "viewmodel");
+        let sites = code.matches(&needle).count();
+        assert_eq!(
+            sites, 1,
+            "the `viewmodel` field is read at {sites} places in render.rs, and it must be read \
+             only by is_world_geometry. A depth-only pass that tests the field itself is a second \
+             copy of the rule - which is exactly how the point-shadow cube came to be missing it. \
+             Call draw_world_depth instead."
         );
     }
 }
