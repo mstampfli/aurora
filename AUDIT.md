@@ -1584,6 +1584,15 @@ nobody assumes either one.**
   unchanged, so a slice and an array stay different types everywhere that is not
   a coercion position - which is what keeps the runtime length meaningful.
   16/16 green; deleting the array arm turns exactly 2 red.
+  THE RULE IS IN; NOTHING CALLS IT YET. `coerce` has no callers outside its own
+  tests - the checker reaches `unify` at one site, `expect()` - so no coercion
+  position actually coerces today. Measured with the release binary, three of
+  the four positions in the spec's §8.5 are refused with `E0300`: a function
+  argument, a `let`, and a return from a `&[T; N]` parameter. That is the
+  correct behaviour while the runtime representation is missing, because
+  accepting them would type-check a program the backend cannot lower; it is
+  recorded here because the bullet above says the rule is in, which is true of
+  the RULE and reads like a claim about the conversion. §8.5 now says so too.
 - The escape rules, `crates/aurora-check/src/slices.rs`. `E0321`: a slice may not
   be a struct/component field, an enum variant's field, an array or tuple
   ELEMENT, or a `const`. `E0322`: a returned slice must derive from a `[T]`

@@ -1004,6 +1004,28 @@ total(a)                     // 66 - the array coerces at the argument
 let xs: [i64] = a            // ..and at a let
 ```
 
+> **NOT YET APPLIED BY THE COMPILER.** The rule above is the specified
+> semantics, and it is written down in exactly one place: `InferCtx::coerce`
+> in `aurora-types`, which implements it and is covered by its own tests. But
+> nothing calls it: the type checker compares types through `unify`, which
+> deliberately keeps a slice and an array distinct. So the example above does
+> not compile today. Measured with the release binary, three of the four
+> positions are refused with `E0300`:
+>
+> ```text
+> total(a)             type mismatch in function argument:      expected `[i64]`, found `[{integer}; 3]`
+> let xs: [i64] = a    type mismatch in let binding:            expected `[i64]`, found `[{integer}; 3]`
+> fn view(a: &[i64; 3]) -> [i64] { a }
+>                      type mismatch in function return value:  expected `[i64]`, found `&[i64; 3]`
+> ```
+>
+> This is deliberate rather than an oversight. A slice is a fat `[ptr, len]`
+> value and that representation does not exist yet, so a program accepted here
+> could not be lowered correctly, and the compile error is the honest answer until
+> the runtime half lands. `AUDIT.md` item 27 tracks it: step 1, `[T]` as a real
+> slice, is half done. The escape rules below (`E0221`/`E0222`) are the half
+> that IS in force, and they run today.
+
 A slice may not stand in for an array anywhere: it has no static length, so
 there would be nothing for the bounds check to be a check against.
 
