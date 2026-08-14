@@ -33,7 +33,7 @@ build on a duplicate, a gap, or a row outside the table.
 | 10 | `panic!` cannot cross `extern "C"` | FIXED at the 3 sites it named; ITS SURVEY WAS WRONG (grepped for the word `panic!`) - see the item |
 | 11 | the `unsafe extern "C"` surface is unaudited | REWORDED - the pointers are sound; the SCALARS beside them and the two non-codegen pointer paths are not |
 | 12 | nothing has run under a sanitiser | `tools/asan.sh` is the repeatable gate; the three bump allocators are being made visible to it |
-| 13 | exhaustive `match` is absent | OPEN - the spec's phase model needs it |
+| 13 | exhaustive `match` is absent | FIXED - `exhaustive.rs` reports E0318 naming the uncovered variant; 22 tests, controls both ways |
 | 14 | `get_component` per entity per component | FIXED |
 | 15 | `query_entity` per entity | FIXED |
 | 16 | `image_pixel` per pixel | OPEN - the headline number was wrong; see the item |
@@ -1112,10 +1112,37 @@ runtime deliberately keeps calling compiled functions through paths the lifetime
 does not reach, so "no compiled function is called afterwards" is enforced by
 convention there, not by the type.
 
-### 13. Exhaustive `match` is absent
+### 13. Exhaustive `match` is absent - FIXED
 `EnumDecl` exists; typeck infers arm types and nothing errors on a missing
 variant. "A match that forgets `Ready` does not compile" is not true today, and
 the phase model in the poly-souls spec depends on it.
+
+**It is true today.** A `match` covering two of three variants is refused:
+
+```text
+error[E0318]: non-exhaustive `match` on `Phase`
+3 |     match p {
+  |     ^^^^^^^^^ `Phase::Done` is not covered - add an arm for it, or `_`
+```
+
+The diagnostic names the uncovered variant and both ways to satisfy it, and both
+work: covering all three arms checks clean, and so does the `_` it suggests. That
+control is the point rather than decoration - a pass that had simply broken
+`match` would also refuse the two-arm program.
+
+Enforced by `crates/aurora-typeck/src/exhaustive.rs`, with 22 tests in
+`crates/aurora-typeck/tests/exhaustive_match.rs` whose header holds the same
+line: "The CONTROL half is not decoration. Widening a checker is how it starts
+refusing correct programs, and this pass could pass every RED test by refusing
+every `match` in the language".
+
+Unlike item 1, this entry made ONE claim rather than listing several programs, so
+there was no untested half hiding behind the stale status. Checked, because item
+1's stale status was hiding exactly that.
+
+Still open: exhaustiveness for nested patterns, tuple payloads and guards was not
+probed here - the suite's breadth suggests it is covered, but that is the suite's
+claim rather than a measurement made when this status was corrected.
 
 ---
 
