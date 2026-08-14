@@ -5,16 +5,48 @@ use crate::{build_object, jit_call, jit_call_f64};
 use aurora_parser::parse_str;
 use object::{Object, ObjectSymbol, SymbolKind, SymbolScope};
 
-fn compile_call(src: &str, entry: &str, args: &[i64]) -> i64 {
+/// Parse a test snippet and insist it parsed, SAYING WHICH error if it did not.
+///
+/// Every test below starts this way, and the assertion used to be written out at
+/// each one - 34 times, of which 32 threw the diagnostics away. Twenty-six passed
+/// no message at all, so a snippet with a typo failed as
+/// `assertion failed: !diags.iter().any(|d| d.is_error())`: the author was told
+/// something in their Aurora source was wrong, but not what and not where. Six
+/// more added the bare string "parse failed", which says the same nothing at
+/// greater length.
+///
+/// The two that got it right were both inside [`file_program`], which rendered
+/// the diagnostics. This is that answer, made the file's only one and given
+/// `Diagnostic::render`, so a failure arrives as `error[E0001]: message` with a
+/// `--> line:col` anchor and a caret under the offending span.
+fn parse_ok(src: &str) -> aurora_parser::ast::Module {
     let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()), "parse failed");
-    jit_call(&module, entry, args).expect("jit failed")
+    let file = aurora_span::SourceFile::new("test.aur", src);
+    let errors: Vec<String> = diags
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.render(&file))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "the test source did not parse:\n{}",
+        errors.join("\n")
+    );
+    module
+}
+
+/// [`parse_ok`], then compile it. The three lines 26 of the tests below opened
+/// with, and none of them wanted the module afterwards.
+fn jit_ok(src: &str) -> crate::Jit {
+    crate::build(&parse_ok(src)).expect("the parsed module must compile")
+}
+
+fn compile_call(src: &str, entry: &str, args: &[i64]) -> i64 {
+    jit_call(&parse_ok(src), entry, args).expect("jit failed")
 }
 
 fn compile_call_f64(src: &str, entry: &str, args: &[f64]) -> f64 {
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()), "parse failed");
-    jit_call_f64(&module, entry, args).unwrap_or_else(|e| panic!("jit error: {e}"))
+    jit_call_f64(&parse_ok(src), entry, args).unwrap_or_else(|e| panic!("jit error: {e}"))
 }
 
 fn defined_text_symbol_scopes(obj: &[u8], name: &str) -> Vec<SymbolScope> {
@@ -52,8 +84,7 @@ fn exported_text_symbols(obj: &[u8]) -> Vec<String> {
 fn assert_lowers_to_a_runtime_call() {
     let src = "fn twice(n: i64) -> i64 {\n assert(n > 0)\n n * 2\n }
     fn main() { println(twice(21)) }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()), "parse failed");
+    let module = parse_ok(src);
     let (_, failed) = build_object(&module).expect("object emission failed");
     assert!(failed.is_empty(), "`assert` did not lower: {failed:?}");
     assert_eq!(compile_call(src, "twice", &[21]), 42);
@@ -73,8 +104,7 @@ fn sys_builtins_read_the_process_environment() {
                fn missing_len() -> i64 { env_len(\"AURORA_TEST_MISSING_XYZ\") }\n\
                fn noname_len() -> i64 { env_len(\"\") }\n\
                fn main() { println(argc()) }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()), "parse failed");
+    let module = parse_ok(src);
     let (_, failed) = build_object(&module).expect("object emission failed");
     assert!(
         failed.is_empty(),
@@ -133,8 +163,7 @@ fn build_object_emits_aot_object_with_entry_symbol() {
     // exporting helper/prelude symbols that can interpose libc/driver symbols.
     let src = "fn helper(n: i64) -> i64 { n * 2 }
     fn main() { println(helper(21)) }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()), "parse failed");
+    let module = parse_ok(src);
     let (obj, failed) = build_object(&module).expect("object emission failed");
     assert!(
         failed.is_empty(),
@@ -481,8 +510,7 @@ fn main_with_native_print_compiles_and_runs() {
         println(fib(15))  // 610
         println(\"compiled and running natively\")
     }";
-    let (m, _) = parse_str(src);
-    let jit = crate::build(&m).unwrap();
+    let jit = jit_ok(src);
     assert!(
         jit.compiled("main"),
         "main should compile to native code, not be stubbed"
@@ -551,8 +579,7 @@ fn struct_main_runs_natively() {
         for v in xs { acc += v }
         println(acc)               // 20
     }";
-    let (m, _) = parse_str(src);
-    let jit = crate::build(&m).unwrap();
+    let jit = jit_ok(src);
     assert!(
         jit.compiled("main"),
         "struct/array main must compile natively"
@@ -691,9 +718,7 @@ fn ecs_compiles_to_native() {
         for p in query<&Position> { total += p.x }
         total                      // (0+10) + (100-2) = 108
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert!(jit.compiled("run"), "ECS code must compile natively");
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 108);
 }
@@ -710,9 +735,7 @@ fn astar_pathfinding_routes_around_walls() {
         nav_wall(2, 3, 1)
         nav_find(0, 0, 4, 0)
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 13);
 }
 
@@ -736,9 +759,7 @@ fn rapier_physics_impulse_and_raycast() {
         let hit = phys_raycast(0.0, 0.0, 1.0, 0.0, 100.0) as i64
         moved * 100 + hit
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     let r = jit.call_i64("run", &[]).unwrap();
     let (moved, hit) = (r / 100, r % 100);
     assert!(
@@ -763,9 +784,7 @@ fn rapier_physics_body_falls_and_rests_on_floor() {
         }
         phys_y(ball) as i64
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     let y = jit.call_i64("run", &[]).unwrap();
     // Floor top is at 190; the box (half-height 10) rests with centre near 180.
     assert!(
@@ -783,9 +802,7 @@ fn f32_closures_compile_and_run() {
         let g = |a: f32, b: f32| a + b
         (f(4.0 as f32) + g(1.5 as f32, 2.0 as f32)) as i64   // 10.0 + 3.5 = 13
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 13);
 }
 
@@ -800,9 +817,7 @@ fn ffi_marshals_f32_aggregates_to_c_layout() {
         let v = [4.0 as f32, 5.0 as f32, 6.0 as f32]
         aurora_ffi_dotf(u, v, 3) as i64        // 32
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 32);
 }
 
@@ -821,9 +836,7 @@ fn ffi_passes_arrays_and_structs_by_pointer() {
         let q = V3 { x: 3.0, y: 9.0, z: 4.0 }
         (aurora_ffi_dot(u, v, 3) + dot3(p, q, 3)) as i64   // 32 + 10 = 42
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 42);
 }
 
@@ -834,9 +847,7 @@ fn ffi_calls_a_c_library_function() {
     let src = "@extern fn hypot(x: f64, y: f64) -> f64
     @extern fn cbrt(x: f64) -> f64
     fn run() -> i64 { (hypot(3.0, 4.0) + cbrt(27.0)) as i64 }"; // 5 + 3 = 8
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 8);
 }
 
@@ -851,9 +862,7 @@ fn float_closures_compile_and_run() {
         let r = f(2.0) + f(5.0) + 0.5     // 6.0 + 15.0 + 0.5 = 21.5
         r as i64                          // 21
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 21);
 }
 
@@ -866,9 +875,7 @@ fn i64_closures_still_work_after_float_support() {
         let f = |i| i * i + k
         f(7)                              // 49 + 3 = 52
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 52);
 }
 
@@ -882,9 +889,7 @@ fn unannotated_float_closure_param_is_inferred() {
         let f = |x| x * scale
         f(4.0) as i64       // 8.0 -> 8
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 8);
 }
 
@@ -897,9 +902,7 @@ fn bitwise_builtins_compute_correctly() {
             + shl(1, 4) * 1000000 + shr(256, 2) * 100000000
     }";
     // 8 + 15*100 + 6*10000 + 16*1000000 + 64*100000000 = 6,416,061,508
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 6_416_061_508);
 }
 
@@ -917,9 +920,7 @@ fn dyn_dispatch_with_f64_params_and_return() {
         let b = Box { v: 3.0 }
         apply(b, 2.5) as i64        // 7.5 -> 7
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 7);
 }
 
@@ -935,9 +936,7 @@ fn nested_generic_instantiation_compiles() {
         let c = Box { v: Box { v: Box { v: 100 } } }
         a.v.v + b.v.v + c.v.v.v          // 40 + 2 + 100 = 142
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 142);
 }
 
@@ -951,9 +950,7 @@ fn nested_generic_with_two_params_compiles() {
         let p = Pair { a: Box { v: 30 }, b: 12 }
         p.a.v + p.b                       // 42
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 42);
 }
 
@@ -973,9 +970,7 @@ fn generic_enum_multiple_instantiations_compile_correctly() {
         match b { Opt::Some(y) => r = r + (y as i64), Opt::None => r = r + 0 }
         r                       // 10 + 2 = 12
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 12);
 }
 
@@ -993,8 +988,7 @@ fn unresolvable_generic_enum_instantiation_errors_not_miscompiles() {
         match c { Opt::Some(x) => x, Opt::None => 0 }
     }
     fn run() -> i64 { mk(9) }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
+    let module = parse_ok(src);
     let err = crate::build(&module)
         .err()
         .expect("must reject unresolvable instantiation");
@@ -1015,9 +1009,7 @@ fn generic_enum_instantiation_inferred_from_payload_literal() {
         match b { Opt::Some(y) => r = r + (y as i64), Opt::None => r = r + 0 }
         r                       // 10 + 2 = 12
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 12);
 }
 
@@ -1046,8 +1038,7 @@ fn nonconflicting_systems_run_in_parallel() {
         for h in query<&Health>   { total += h.hp }  // 3 ents * 2 runs * 10 = 60
         total                                        // = 66
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
+    let module = parse_ok(src);
     // The two independent systems must form a single concurrent layer.
     let layers = aurora_ast::parallel_layers(&module);
     assert_eq!(
@@ -1089,8 +1080,7 @@ fn parallel_scheduler_is_correct_under_contention() {
         for x in query<&C> { total += x.v }   // 40 * 25 * 3 = 3000
         total                                 // = 6000
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
+    let module = parse_ok(src);
     assert_eq!(
         aurora_ast::parallel_layers(&module),
         vec![vec![0, 1, 2]],
@@ -1115,8 +1105,7 @@ fn conflicting_systems_serialize_in_order() {
         for p in query<&Position> { total += p.x }
         total                         // = 2
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
+    let module = parse_ok(src);
     let layers = aurora_ast::parallel_layers(&module);
     assert_eq!(
         layers,
@@ -1294,8 +1283,7 @@ fn float_recursion() {
         x + geo(n - 1, x / 2.0)
     }";
     // geo(3, 1.0) = 1 + 0.5 + 0.25 = 1.75
-    let (module, _) = parse_str(src);
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     // mixed (i64, f64) signature: callable internally; verify via a wrapper.
     let _ = jit; // internal-only; checked indirectly below
     let wrapped = "fn geo(n: i64, x: f64) -> f64 {
@@ -1309,7 +1297,7 @@ fn float_recursion() {
 #[test]
 fn wrong_entry_type_errors_clearly() {
     // Calling a float function through the integer entry helper is rejected.
-    let (module, _) = parse_str("fn f(x: f32) -> f32 { x }");
+    let module = parse_ok("fn f(x: f32) -> f32 { x }");
     assert!(jit_call(&module, "f", &[1]).is_err());
 }
 
@@ -1338,7 +1326,7 @@ fn self_referential_const_is_reported_not_a_stack_overflow() {
     let src = "const A: i64 = B
     const B: i64 = A
     fn run() -> i64 { A }";
-    let (module, _) = parse_str(src);
+    let module = parse_ok(src);
     let err = jit_call(&module, "run", &[]).expect_err("a const cycle must be rejected");
     assert!(
         err.contains("defined in terms of itself"),
@@ -1371,12 +1359,10 @@ fn file_program(tag: &str, files: &[(&str, &str)]) -> aurora_parser::ast::Module
         !diags.iter().any(|d| d.is_error()),
         "module loading failed: {diags:?}"
     );
-    let (module, diags) = parse_str(&expanded);
-    assert!(
-        !diags.iter().any(|d| d.is_error()),
-        "parse failed: {diags:?}"
-    );
-    module
+    // The assertion above is about module LOADING, which fails for reasons
+    // parsing never sees - a missing file, a cycle in the module graph - so it
+    // keeps its own message. Only the parse goes through the shared helper.
+    parse_ok(&expanded)
 }
 
 #[test]
@@ -1585,8 +1571,7 @@ fn array_repeat_count_accepts_consts_and_arithmetic() {
 #[test]
 fn array_repeat_rejects_a_runtime_count() {
     let src = "fn main(n: i64) -> i64 { let a = [0; n]; len(a) as i64 }";
-    let (module, diags) = aurora_parser::parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()), "parse failed");
+    let module = parse_ok(src);
     let err = crate::jit_call(&module, "main", &[3]).err();
     // Either the call fails outright or the function is reported as not lowered; what
     // must not happen is a silently wrong array.
@@ -1624,9 +1609,7 @@ fn a_large_aggregate_round_trips_through_a_call() {
         b.a[29999] + b.n
     }}"
     );
-    let (module, diags) = parse_str(&src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(&src);
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 8484);
 }
 
@@ -1655,9 +1638,7 @@ fn a_loop_does_not_grow_the_arena_with_its_trip_count() {
         acc
     }}"
     );
-    let (module, diags) = parse_str(&src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(&src);
 
     aurora_runtime::aurora_vstack_reset_peak();
     assert_eq!(jit.call_i64("run", &[10]).unwrap(), 45);
@@ -1693,9 +1674,7 @@ fn recursion_gives_each_activation_its_own_buffer() {
     }}
     fn run() -> i64 {{ deep(120) }}"
     );
-    let (module, diags) = parse_str(&src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(&src);
     // 120 activations x 240 KB = ~29 MB live at the deepest point, which could
     // not fit on a 1 MB thread stack at all.
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 120);
@@ -1710,9 +1689,7 @@ fn a_returned_call_releases_its_arena_frame() {
         "{BIG_SRC}
     fn run() -> i64 {{ let b = mk(7) ; b.a[29999] }}"
     );
-    let (module, diags) = parse_str(&src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(&src);
     let before = aurora_runtime::aurora_vstack_used();
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 7);
     assert_eq!(
@@ -1736,9 +1713,7 @@ fn small_aggregates_do_not_touch_the_arena() {
         while i < 500 { let s = mks(i) ; t = t + s.y ; i = i + 1 }
         t
     }";
-    let (module, diags) = parse_str(src);
-    assert!(!diags.iter().any(|d| d.is_error()));
-    let jit = crate::build(&module).unwrap();
+    let jit = jit_ok(src);
     aurora_runtime::aurora_vstack_reset_peak();
     let base = aurora_runtime::aurora_vstack_peak();
     assert_eq!(jit.call_i64("run", &[]).unwrap(), 249500);
@@ -1747,4 +1722,36 @@ fn small_aggregates_do_not_touch_the_arena() {
         base,
         "a 16-byte struct belongs in the frame, not the arena"
     );
+}
+
+#[cfg(test)]
+mod the_parse_rule_has_one_home {
+    /// Every test in this file asserts that its Aurora snippet parsed, and that
+    /// assertion is `parse_ok`. It was written out 34 times before, and 32 of
+    /// those copies threw the diagnostics away - which is why a snippet with a
+    /// typo used to fail as a bare `assertion failed: !diags.iter()...`.
+    ///
+    /// A count catches what no behavioural test can: a NEW test that calls
+    /// `parse_str` itself is not wrong, it is silent, and silence passes.
+    #[test]
+    fn parse_str_is_called_in_exactly_one_place() {
+        let src = include_str!("tests.rs");
+        // Comments come out first, and the needle is assembled rather than
+        // written: as a literal it occurs in this file and the scan would count
+        // itself. Measured on a sibling rule in render.rs, which reported one
+        // site too many and named its own source line as the extra.
+        let code = src
+            .lines()
+            .map(|l| l.find("//").map_or(l, |i| &l[..i]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let needle = format!("parse_{}(", "str");
+        let sites = code.matches(&needle).count();
+        assert_eq!(
+            sites, 1,
+            "parse_str is called at {sites} places in tests.rs; it belongs only to parse_ok. \
+             A test that parses its own source discards the diagnostics unless it remembers \
+             not to, and 32 of them did not. Call parse_ok or jit_ok instead."
+        );
+    }
 }
