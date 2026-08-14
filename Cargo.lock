@@ -265,6 +265,10 @@ name = "aurora-fixtures"
 version = "0.1.0"
 
 [[package]]
+name = "aurora-fmt"
+version = "0.1.0"
+
+[[package]]
 name = "aurora-gfx"
 version = "0.1.0"
 
@@ -284,6 +288,7 @@ version = "0.1.0"
 dependencies = [
  "aurora-abi",
  "aurora-ast",
+ "aurora-fmt",
  "aurora-gfx",
  "aurora-parser",
 ]
@@ -349,6 +354,7 @@ dependencies = [
  "aurora-abi",
  "aurora-audio",
  "aurora-fault",
+ "aurora-fmt",
  "aurora-gfx",
  "aurora-gpu",
  "aurora-net",
