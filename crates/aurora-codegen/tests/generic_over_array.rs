@@ -77,7 +77,11 @@ fn call_in(src: &'static str, f: &'static str) -> i64 {
 
 #[test]
 fn a_user_generic_takes_an_array() {
-    assert_eq!(call_in(SRC, "user_first"), 11, "`Box<[i64; 3]>` lost its head");
+    assert_eq!(
+        call_in(SRC, "user_first"),
+        11,
+        "`Box<[i64; 3]>` lost its head"
+    );
     assert_eq!(call_in(SRC, "user_sum"), 66, "its contents did not survive");
 }
 
@@ -90,7 +94,11 @@ fn a_user_generic_takes_an_array() {
 
 #[test]
 fn an_array_of_arrays_is_its_own_type() {
-    assert_eq!(call_in(SRC, "nested"), 3, "`[[i64; 2]; 2]` collided with `[i64; 2]`");
+    assert_eq!(
+        call_in(SRC, "nested"),
+        3,
+        "`[[i64; 2]; 2]` collided with `[i64; 2]`"
+    );
 }
 
 #[test]

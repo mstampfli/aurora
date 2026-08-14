@@ -170,7 +170,10 @@ fn two_types() -> i64 {
 fn call_in(src: &'static str, f: &'static str) -> i64 {
     std::thread::spawn(move || {
         let (module, diags) = parse_str(src);
-        assert!(!diags.iter().any(|d| d.is_error()), "parse failed: {diags:?}");
+        assert!(
+            !diags.iter().any(|d| d.is_error()),
+            "parse failed: {diags:?}"
+        );
         let jit = aurora_codegen::build(&module).expect("must compile natively");
         jit.call_i64(f, &[]).expect("run")
     })
