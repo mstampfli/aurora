@@ -902,6 +902,21 @@ impl<T> Once<T> {
     }
     // Is there anything to apply? ASK THIS BEFORE `take`.
     fn pending(self) -> i64 { self.armed }
+    // What is pending, without taking it - the read `Impulse` has had all along,
+    // and the one a PROJECTION needs.
+    //
+    // A projection is how a reader sees a statement that has been posted and not
+    // yet drained: the owner applies it on its next tick, and everything that
+    // asks in between has to be told the same answer the owner is about to
+    // reach. `pending` says WHETHER, which is enough for a carrier that means
+    // one thing, and says nothing at all about a carrier that means "begin THIS
+    // attack". Without this, such a carrier can only be read by consuming it,
+    // and a reader that consumes is racing the owner for the statement - if the
+    // reader wins, the owner finds nothing pending and the input is simply lost.
+    //
+    // ASK `pending` FIRST, exactly as for `take`: this returns whatever the box
+    // was seeded with when nobody has armed it, and a seed is not a statement.
+    fn peek(self) -> T { self.v }
     // TICK side: the statement, once. The next tick of the same frame finds
     // nothing pending, which is what "exactly one tick" means.
     fn take(self) -> T {

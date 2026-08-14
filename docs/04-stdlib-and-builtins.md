@@ -1647,6 +1647,7 @@ than a bug that appears at 30 fps. `Impulse` has `take`; `Held` does not.
 | `once(v) -> Once<T>` | a one-off absolute statement, seeded with `v` and NOT armed. Generic, like `Held` - an absolute statement means something for any type, where a sum needs arithmetic |
 | `Once::put(v)` | frame side: LAST WINS and arms it. Stating it twice before a tick runs is not an error and not a sum - the second statement is the true one |
 | `Once::pending() -> i64` | 1 if something is waiting, 0 if not. ASK THIS BEFORE `take` |
+| `Once::peek() -> T` | what is pending, without taking it - the read a PROJECTION needs, so a reader can be told the answer the owner is about to reach on its next tick. AT THE EDGE: exactly as for `take`, on a box nobody armed this returns the seed, so `pending` is not optional |
 | `Once::take() -> T` | tick side: the statement, once, and disarms. AT THE EDGE: on a box nobody armed this returns the seed, which is why `pending` is not optional - applying a stale statement is the spring-back a `Held` would have caused |
 
 **`Held` is generic because "true until restated" is a property of the CARRY, not
