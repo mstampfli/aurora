@@ -21,7 +21,7 @@ build on a duplicate, a gap, or a row outside the table.
 
 | # | what | state |
 |---|---|---|
-| 1 | an escaping closure was a use-after-free | REOPENED - a shadowing `let` inside the closure defeats the capture check; see below |
+| 1 | an escaping closure was a use-after-free | FIXED, and the REOPENED shadowing hole with it: `RefsAndBinds` carries scoped binding sets and decides at the reference. All three recorded programs are refused, one test each |
 | 2 | `f32_blob` had no deallocator | FIXED, superseded by 8 |
 | 3 | the frame arena was never framed | FIXED; the reset is explicit now (25) |
 | 4 | ECS storage and generational entity handles | FIXED |
@@ -213,7 +213,33 @@ precisely so a subexpression cannot be invisible to a pass. `QueryExpr.filter` i
 one of the two subexpressions walkers measured hand-written arms routinely
 dropping. Repro at `.fleet/scratch/verify-ecs-semantics/p/w_undef.aur`.
 
-## Item 1 REOPENED: shadowing defeats `closure_captures`
+## Item 1 REOPENED: shadowing defeats `closure_captures` - NOW CLOSED
+
+**Closed.** The fix is the one prescribed below, scoped binding sets rather than a
+bigger filter: `RefsAndBinds` in `aurora-ast/src/captures.rs` carries
+`scopes: Vec<HashSet<String>>`, pushed and popped per block, `match` arm and
+nested closure, and decides AT THE REFERENCE (`if !self.is_bound(n)`) instead of
+filtering afterwards against every name the body binds anywhere.
+
+All three programs listed below are refused, and each has its own test in
+`crates/aurora-check/tests/check.rs`:
+
+- the shadowing `let` - `a_shadowing_let_does_not_hide_a_capture`
+- the closed block - `a_binding_in_a_closed_block_does_not_hide_a_later_capture`
+- the `for` binding shadowing its own iterator -
+  `a_for_binding_does_not_hide_the_capture_its_iterator_reads`
+
+The third was the last one without a test, and it fails through different code
+from the other two: theirs depends on `visit_stmt` walking a `let`'s initialiser
+before `bind_pat`, this one on `visit_expr` walking a `For`'s iterator before
+`push()`. Either ordering can be reversed without touching the other.
+
+The status above said REOPENED after the fix had landed, which cost a later
+reader a full investigation before finding the hole was already closed. That is
+the reason to record a closure in the same change that makes it.
+
+The original entry follows, unchanged, because it states the defect and the
+reasoning that closed it.
 
 Found by the VERIFIER of walkers' change, not by its author - which is the whole
 reason the verify phase refutes rather than reviews.

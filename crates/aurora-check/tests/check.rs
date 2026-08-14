@@ -1364,6 +1364,31 @@ fn a_binding_in_a_closed_block_does_not_hide_a_later_capture() {
     );
 }
 
+/// The THIRD program AUDIT item 1 recorded, and the one that had no test: a
+/// `for` binding shadowing the very name its own ITERATOR reads.
+///
+/// It fails through DIFFERENT code from the two above, which is why one of them
+/// cannot stand for it. Theirs rests on `visit_stmt` walking a `let`'s
+/// initialiser before `bind_pat`; this one rests on `visit_expr` walking a
+/// `For`'s iterator before `push()`. Either ordering can be reversed without
+/// touching the other, and reversing this one is a one-line edit that hands the
+/// escaping closure a dangling frame again.
+#[test]
+fn a_for_binding_does_not_hide_the_capture_its_iterator_reads() {
+    let ctl = check_src("fn make(s: i64) -> fn() -> i64 { || s }");
+    assert!(
+        ctl.iter().any(|e| e.contains("cannot be returned")),
+        "control did not fire, so this test proves nothing: {ctl:?}"
+    );
+    let errs = check_src(
+        "fn make(s: i64) -> fn() -> i64 { || { let t = 0 \n for s in 0..s { t = t + s } \n t } }",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("cannot be returned")),
+        "a `for` binding hid the capture of the `s` its own iterator reads: {errs:?}"
+    );
+}
+
 // --- system parameters are always 0 (E0214) ---------------------------------
 
 #[test]
