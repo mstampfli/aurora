@@ -39,11 +39,22 @@ struct ImmApp {
     open: bool,
     /// Mouse position in framebuffer pixels, and button states.
     mouse: (i64, i64),
-    mouse_down: bool,
-    mouse_right: bool,
-    mouse_middle: bool,
-    mouse_back: bool,
-    mouse_forward: bool,
+    /// Held buttons, one BIT per button, indexed by the button NUMBER the
+    /// `mouse_button` builtin takes.
+    ///
+    /// This was five separate bools, which meant the button number was not a
+    /// fact the state carried and every consumer had to respell the order. It
+    /// was respelled five times: `mouse_button`, `inject_mouse_button`, the
+    /// tape's record mask, the tape's replay decode, and `MOUSE_NAMES` in
+    /// `aurora-runtime`. Nothing made them agree, and the decay had already
+    /// started - `mouse_button`'s doc named three buttons over a body handling
+    /// five.
+    ///
+    /// The record and replay halves are the dangerous pair: a shift edited on
+    /// one side only would replay a DIFFERENT button, silently, in the
+    /// mechanism whose whole purpose is reproducing a session bit-for-bit. As
+    /// one word they are the same object and cannot drift.
+    buttons: u32,
     /// Raw mouse motion accumulated since the last present (for FPS look).
     mouse_dx: f64,
     mouse_dy: f64,
@@ -193,11 +204,7 @@ impl ImmApp {
     /// precisely what makes a HELD key stick.
     fn release_input(&mut self) {
         self.keys.clear();
-        self.mouse_down = false;
-        self.mouse_right = false;
-        self.mouse_middle = false;
-        self.mouse_back = false;
-        self.mouse_forward = false;
+        self.buttons = 0;
         self.typed.clear();
     }
 }
@@ -239,13 +246,19 @@ impl ImmApp {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
-                match button {
-                    MouseButton::Left => self.mouse_down = down,
-                    MouseButton::Right => self.mouse_right = down,
-                    MouseButton::Middle => self.mouse_middle = down,
-                    MouseButton::Back => self.mouse_back = down,
-                    MouseButton::Forward => self.mouse_forward = down,
-                    _ => {}
+                // THE one statement of the order, and the only one left: the
+                // boundary where winit's enum becomes Aurora's button number.
+                // Everything downstream carries the number as a bit position.
+                let n = match button {
+                    MouseButton::Left => Some(0),
+                    MouseButton::Right => Some(1),
+                    MouseButton::Middle => Some(2),
+                    MouseButton::Back => Some(3),
+                    MouseButton::Forward => Some(4),
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    set_button(&mut self.buttons, n, down);
                 }
                 // Clicking back into the window re-captures the cursor after
                 // Escape released it (standard FPS / pointer-lock behaviour).
@@ -370,11 +383,7 @@ fn new_app(width: u32, height: u32, headless: bool, max_frames: u64, tape: Tape)
         typed: std::collections::VecDeque::new(),
         open: true,
         mouse: (0, 0),
-        mouse_down: false,
-        mouse_right: false,
-        mouse_middle: false,
-        mouse_back: false,
-        mouse_forward: false,
+        buttons: 0,
         mouse_dx: 0.0,
         mouse_dy: 0.0,
         scroll: 0.0,
@@ -418,18 +427,36 @@ fn reset_frame_input(app: &mut ImmApp) {
     app.expire_typed();
 }
 
-/// Whether mouse button `b` is held: 0 = left, 1 = right, 2 = middle.
+/// Is button `n` held: 0 left, 1 right, 2 middle, 3 back, 4 forward.
+///
+/// One statement, kept beside its setter. The number IS the bit.
+fn button_held(buttons: u32, n: u32) -> bool {
+    n < u32::BITS && buttons & (1 << n) != 0
+}
+
+fn set_button(buttons: &mut u32, n: u32, down: bool) {
+    if n >= u32::BITS {
+        return;
+    }
+    if down {
+        *buttons |= 1 << n;
+    } else {
+        *buttons &= !(1 << n);
+    }
+}
+
+/// Whether mouse button `b` is held: 0 = left, 1 = right, 2 = middle,
+/// 3 = back, 4 = forward.
+///
+/// The doc used to stop at middle while the body handled back and forward -
+/// the drift a hand-respelled order produces. There is nothing to respell now.
+/// A number naming no button answers false, where the old `_ =>` arm folded
+/// every unknown number onto LEFT.
 pub fn mouse_button(b: u32) -> bool {
     IMM.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|(_, app)| match b {
-                1 => app.mouse_right,
-                2 => app.mouse_middle,
-                3 => app.mouse_back,
-                4 => app.mouse_forward,
-                _ => app.mouse_down,
-            })
+            .map(|(_, app)| button_held(app.buttons, b))
             .unwrap_or(false)
     })
 }
@@ -553,7 +580,7 @@ pub fn mouse() -> (i64, i64, bool) {
     IMM.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|(_, app)| (app.mouse.0, app.mouse.1, app.mouse_down))
+            .map(|(_, app)| (app.mouse.0, app.mouse.1, button_held(app.buttons, 0)))
             .unwrap_or((0, 0, false))
     })
 }
@@ -2019,11 +2046,9 @@ fn tape_tick(app: &mut ImmApp) {
                 })
                 .map(|c| c.to_string())
                 .collect();
-            let buttons = (app.mouse_down as u32)
-                | (app.mouse_right as u32) << 1
-                | (app.mouse_middle as u32) << 2
-                | (app.mouse_back as u32) << 3
-                | (app.mouse_forward as u32) << 4;
+            // The state IS the mask, so there is nothing to translate and
+            // nothing for the replay side to disagree with.
+            let buttons = app.buttons;
             let typed: Vec<String> = app.typed.iter().map(|(_, c)| c.to_string()).collect();
             let _ = writeln!(
                 out,
@@ -2056,11 +2081,7 @@ fn tape_tick(app: &mut ImmApp) {
             app.mouse_dy = fr.dy;
             app.mouse = (fr.mx, fr.my);
             app.scroll = fr.scroll;
-            app.mouse_down = fr.buttons & 1 != 0;
-            app.mouse_right = fr.buttons & 2 != 0;
-            app.mouse_middle = fr.buttons & 4 != 0;
-            app.mouse_back = fr.buttons & 8 != 0;
-            app.mouse_forward = fr.buttons & 16 != 0;
+            app.buttons = fr.buttons;
             // Stamp the replayed characters with the frame that is about to read
             // them, so they survive exactly one body like every other input.
             app.typed = fr.typed.iter().map(|&c| (app.frame, c)).collect();
@@ -2106,13 +2127,7 @@ pub fn inject_mouse_pos(x: i64, y: i64) {
 pub fn inject_mouse_button(b: u32, down: bool) {
     IMM.with(|s| {
         if let Some((_, app)) = s.borrow_mut().as_mut() {
-            match b {
-                1 => app.mouse_right = down,
-                2 => app.mouse_middle = down,
-                3 => app.mouse_back = down,
-                4 => app.mouse_forward = down,
-                _ => app.mouse_down = down,
-            }
+            set_button(&mut app.buttons, b, down);
         }
     });
 }
@@ -2626,8 +2641,8 @@ mod live_input_tests {
         let mut a = app();
         a.on_window_event(WindowEvent::Focused(true));
         a.keys.insert(winit::keyboard::KeyCode::KeyW);
-        a.mouse_down = true;
-        a.mouse_right = true;
+        set_button(&mut a.buttons, 0, true);
+        set_button(&mut a.buttons, 1, true);
         a.push_typed(b'w' as u32);
 
         a.on_window_event(WindowEvent::Focused(false));
@@ -2637,10 +2652,74 @@ mod live_input_tests {
             "a key held at focus loss is still held"
         );
         assert!(
-            !a.mouse_down,
+            !button_held(a.buttons, 0),
             "a mouse button held at focus loss is still held"
         );
-        assert!(!a.mouse_right);
+        assert!(!button_held(a.buttons, 1));
         assert!(a.typed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod button_bits {
+    use super::{button_held, set_button};
+
+    /// A button recorded is the button replayed.
+    ///
+    /// The tape had NO round-trip check at all. Its record path built a mask by
+    /// shifting five bools and its replay path decoded `&1 &2 &4 &8 &16` back
+    /// into them - two spellings of one ordering, agreeing only by maintenance.
+    /// A shift edited on one side would have replayed a DIFFERENT button,
+    /// silently, in the mechanism whose whole purpose is reproducing a session
+    /// bit-for-bit. The key table in this file got derivation AND a round-trip
+    /// test after a shipped bug; the buttons got neither.
+    ///
+    /// Now the state IS the mask, so record and replay are the same word and
+    /// this pins the remaining fact: the button NUMBER is the bit position.
+    #[test]
+    fn a_button_recorded_is_the_button_replayed() {
+        for n in 0..5u32 {
+            let mut recorded = 0u32;
+            set_button(&mut recorded, n, true);
+
+            // What the tape writes, and what it reads back.
+            let replayed = recorded;
+
+            for other in 0..5u32 {
+                assert_eq!(
+                    button_held(replayed, other),
+                    other == n,
+                    "pressed button {n}, replayed as button {other}"
+                );
+            }
+        }
+    }
+
+    /// Releasing clears only that button.
+    #[test]
+    fn releasing_one_button_leaves_the_others_held() {
+        let mut b = 0u32;
+        set_button(&mut b, 0, true);
+        set_button(&mut b, 3, true);
+        set_button(&mut b, 0, false);
+        assert!(!button_held(b, 0));
+        assert!(button_held(b, 3));
+    }
+
+    /// A number naming no button is not a button.
+    ///
+    /// This is a deliberate CHANGE: the old `_ =>` arm folded every unknown
+    /// number onto left, so `mouse_button(99)` answered whatever the left
+    /// button was doing. An unknown button is not the left button.
+    #[test]
+    fn an_unknown_button_number_is_not_left() {
+        let mut b = 0u32;
+        set_button(&mut b, 0, true);
+        assert!(button_held(b, 0), "left is held");
+        assert!(!button_held(b, 99), "99 is not a button, and is not left");
+        // Out of range must not shift past the word either.
+        let mut wide = 0u32;
+        set_button(&mut wide, 64, true);
+        assert_eq!(wide, 0, "a shift past the word width sets nothing");
     }
 }
