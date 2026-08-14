@@ -14,14 +14,32 @@ use aurora_parser::parse_str;
 /// clock check matches the name, which is what a real program presents too.
 const CLOCK: &str = "@extern(\"test_tick_count\") fn tick_count() -> i64\n";
 
-fn errors(src: &str) -> Vec<String> {
+/// The parsed fragment, refusing one that does not parse.
+///
+/// THE CONTROLS IN THIS FILE CANNOT WORK WITHOUT THIS. A control asserts that a
+/// report field stays EMPTY, and a fragment that fails to parse yields a partial
+/// module whose report is empty too - so the assertion is satisfied either way
+/// and the test reports that the rule correctly stayed silent when the rule
+/// never saw the program. Measured, before this existed: putting a stray `@`
+/// into the fragment in `an_idempotent_frame_only_writer_is_not_reported` left
+/// it passing, `test result: ok. 1 passed`.
+///
+/// This assertion was already here, inside `errors`. The tests that ask
+/// `clocks::report` directly needed the module rather than the error list and
+/// reached for `parse_str`, which was the shortest way to get one and dropped
+/// the diagnostics on the floor.
+fn module_of(src: &str) -> aurora_parser::ast::Module {
     let (module, pdiags) = parse_str(src);
     assert!(
         !pdiags.iter().any(|d| d.is_error()),
         "source failed to parse: {:?}",
         pdiags.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
-    check(&module)
+    module
+}
+
+fn errors(src: &str) -> Vec<String> {
+    check(&module_of(src))
         .into_iter()
         .filter(|d| d.is_error())
         .map(|d| d.message)
@@ -72,21 +90,19 @@ fn spawning_from_both_clocks_is_refused() {
 fn the_message_names_the_route_from_each_clock() {
     // "reached from both" is not actionable; the ROUTE is. This is the property
     // that makes an ambiguous finding decidable by a person.
-    let e = errors(
-        "component Body { x: f32 }
+    // ONE copy of the program, asked twice. It used to be written out in full for
+    // each call, so editing one copy would have left this asserting a route
+    // through one program while claiming exactly one error in another, with both
+    // assertions still passing. The other two tests here that need both answers
+    // already bound the source to a local; this one now does too.
+    let src = "component Body { x: f32 }
          fn owe(d: f32) { for b in query<&mut Body> { b.x = b.x + d } }
          fn steer() { owe(1.0) }
          system physics(dt: Time) stage(FixedUpdate) { owe(1.0) }
-         fn main() { steer() }",
-    );
+         fn main() { steer() }";
+    let e = errors(src);
     // Rendered notes are not in `message`, so ask the report directly.
-    let (module, _) = parse_str(
-        "component Body { x: f32 }
-         fn owe(d: f32) { for b in query<&mut Body> { b.x = b.x + d } }
-         fn steer() { owe(1.0) }
-         system physics(dt: Time) stage(FixedUpdate) { owe(1.0) }
-         fn main() { steer() }",
-    );
+    let module = module_of(src);
     let r = aurora_check::clocks::report(&module);
     let f = r
         .findings
@@ -169,7 +185,7 @@ fn a_method_that_writes_off_both_clocks_is_refused() {
 fn a_clock_read_through_a_method_is_reported_as_the_reason() {
     // The `why` note has to see through a method too: `t.start_for(6)` reads the
     // clock inside the prelude, and the caller shows nothing.
-    let (module, _) = parse_str(&format!(
+    let module = module_of(&format!(
         "{CLOCK}
          component Body {{ x: f32 }}
          struct Timer {{ at: i64 }}
@@ -328,7 +344,7 @@ fn a_dual_clock_clock_reader_that_touches_nothing_is_ambiguous_not_an_error() {
     let e = errors(&src);
     assert!(e.is_empty(), "must not be an error, got {e:?}");
 
-    let (module, _) = parse_str(&src);
+    let module = module_of(&src);
     let r = aurora_check::clocks::report(&module);
     let f = r
         .findings
@@ -347,7 +363,7 @@ fn a_function_no_clock_reaches_is_counted_as_a_blind_spot() {
     // Not an error - a helper nothing calls yet is legitimate - but it is the
     // set the rule cannot see, and a rule's blind spot should be countable
     // rather than invisible.
-    let (module, _) = parse_str(
+    let module = module_of(
         "fn orphan(i: i64) -> i64 { i }
          system physics(dt: Time) stage(FixedUpdate) { let a = 1 }",
     );
@@ -363,7 +379,7 @@ fn a_function_no_clock_reaches_is_counted_as_a_blind_spot() {
 fn an_anyclock_that_silences_nothing_is_reported_as_idle() {
     // Debt that has already been paid, or a mark in the wrong place. Not an
     // error: adding a frame caller tomorrow makes it load-bearing again.
-    let (module, _) = parse_str(
+    let module = module_of(
         "component Body { x: f32 }
          @anyclock fn place(v: f32) { for b in query<&mut Body> { b.x = v } }
          system physics(dt: Time) stage(FixedUpdate) { place(1.0) }",
@@ -476,7 +492,7 @@ fn accumulating_through_a_local_is_still_accumulating() {
          fn main() { owe(2.0) }";
     let e = only(src);
     assert!(e.contains("`owe`"), "{e}");
-    let (module, _) = parse_str(src);
+    let module = module_of(src);
     let r = aurora_check::clocks::report(&module);
     let f = r.findings.iter().find(|f| f.name == "owe").unwrap();
     assert!(
@@ -508,7 +524,7 @@ fn a_call_through_a_value_is_reported_as_unfollowable() {
     // The graph stops at an indirect call, so every conclusion about the body
     // making one is drawn from an incomplete graph. That is not "clean", and a
     // rule that cannot see must say so.
-    let (module, _) = parse_str(
+    let module = module_of(
         "fn run(f: fn() -> i64) -> i64 { f() }
          system physics(dt: Time) stage(FixedUpdate) { let a = 1 }",
     );
@@ -526,7 +542,7 @@ fn an_accumulating_frame_only_writer_of_sim_state_is_reported() {
     // driving vertical velocity, so a rope pull lasted twice as long at 30fps as
     // at 60. Only ONE clock reaches it, so the dual-clock rule is blind to it -
     // and that is worse, not better.
-    let (module, _) = parse_str(
+    let module = module_of(
         "component Player { grapple: i64 }
          fn tick_pull() { for p in query<&mut Player> { p.grapple = p.grapple - 1 } }
          system rules(dt: Time) stage(FixedUpdate) { for p in query<&mut Player> { p.grapple = 0 } }
@@ -551,7 +567,7 @@ fn an_idempotent_frame_only_writer_is_not_reported() {
     // of simulation state in one game, of which only the ACCUMULATING ones are
     // defects. `set_intent` writing `Intent` from the frame is the mailbox
     // between the clocks working exactly as designed.
-    let (module, _) = parse_str(
+    let module = module_of(
         "component Intent { drive: f32 }
          fn set_drive(v: f32) { for i in query<&mut Intent> { i.drive = v } }
          system rules(dt: Time) stage(FixedUpdate) { for i in query<&mut Intent> { i.drive = 0.0 } }
@@ -575,7 +591,7 @@ fn an_idempotent_frame_only_writer_is_not_reported() {
 /// The names `frame_driven_sim` reports - where `accumulates` is the GATE
 /// rather than a note, so a miss here is a defect that goes unreported.
 fn driven(src: &str) -> Vec<String> {
-    let (m, _) = parse_str(src);
+    let m = module_of(src);
     aurora_check::clocks::report(&m)
         .frame_driven_sim
         .into_iter()
@@ -648,7 +664,7 @@ fn read_modify_write_across_functions_is_reported() {
     // performs no write; `set_x` writes but is a plain setter; `get_x` only
     // reads. Each half looks innocent, and this codebase is written in exactly
     // that style - so the coarse fact is reported instead of nothing.
-    let (m, _) = parse_str(
+    let m = module_of(
         "component B { x: i64 }
          fn get_x() -> i64 { let mut v = 0; for b in query<&B> { v = b.x } v }
          fn set_x(v: i64) { for b in query<&mut B> { b.x = v } }
@@ -668,7 +684,7 @@ fn read_modify_write_across_functions_is_reported() {
 fn a_plain_setter_is_not_a_read_modify_write() {
     // THE CONTROL, and the reason the tier is worth having rather than "every
     // frame writer": a setter reads nothing, so it cannot be modifying anything.
-    let (m, _) = parse_str(
+    let m = module_of(
         "component B { x: i64 }
          fn set_x(v: i64) { for b in query<&mut B> { b.x = v } }
          fn place(d: i64) { set_x(d) }
