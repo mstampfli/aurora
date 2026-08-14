@@ -5,6 +5,41 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::model::{Model, Skeleton};
 
+/// Below this, a requested fade DURATION counts as instant.
+///
+/// `1.0 / fade` stops being a meaningful rate long before `fade` reaches zero,
+/// so the cutoff is a real decision and not a guard against division by zero.
+const FADE_EPSILON: f32 = 0.0001;
+
+/// "Instant" expressed as a rate: large enough to finish a fade inside one
+/// frame at any dt the engine runs at.
+const INSTANT_FADE_RATE: f32 = 1_000_000.0;
+
+/// The per-second rate that carries a fade from 0 to 1 over `fade` seconds.
+///
+/// One function because it was five copies of the same two bare literals, in
+/// `play_upper`, `aim_upper` and `stop_upper`. With the rule written out at
+/// every site, changing what counts as an instant fade meant finding all five
+/// and getting all five right; missing one leaves an overlay easing in beside
+/// an overlay that snaps.
+///
+/// NOT every `0.0001` in this file is this question, and the two that are not
+/// stay where they are. `restart` and `blend_space` test `fade > FADE_EPSILON
+/// && self.posed` to decide whether to crossfade AT ALL, and answer "no" with
+/// `blend = 1.0, blend_rate = 0.0` - the fade already COMPLETE, which is the
+/// opposite of finishing quickly - so they share the epsilon and nothing more.
+/// `sample_pair` tests a WEIGHT, not a duration - and pairs it with a `0.9999`
+/// cutoff at the other end, which is what a weight epsilon looks like and what
+/// a duration never has. The digits agreeing is a coincidence, and tying them
+/// together would mean a change to one silently moving the other.
+fn fade_rate(fade: f32) -> f32 {
+    if fade > FADE_EPSILON {
+        1.0 / fade
+    } else {
+        INSTANT_FADE_RATE
+    }
+}
+
 /// Which skin joints are HIDDEN on one body.
 ///
 /// A rig has as many joints as the artist authored it with, so the only bound
@@ -250,7 +285,7 @@ impl AnimPlayer {
     pub fn restart(&mut self, clip: usize, looping: bool, speed: f32, fade: f32) {
         // `posed`: there is nothing to fade out of before the first state is declared. See the
         // field's comment - fading from the defaults means fading from clip 0's rest pose.
-        if fade > 0.0001 && self.posed {
+        if fade > FADE_EPSILON && self.posed {
             // Crossfade out of what the base layer is SHOWING.
             //
             // Captured before `looping`/`speed` below are overwritten with the INCOMING clip's,
@@ -373,7 +408,7 @@ impl AnimPlayer {
             // already blending, is a composed pose rather than one clip. Its
             // dominant half is the source, exactly as `play_upper` takes the
             // dominant half of an aim blend.
-            if fade > 0.0001 && self.posed {
+            if fade > FADE_EPSILON && self.posed {
                 let (c, t, looping, spd) = self.base_dominant();
                 self.prev_clip = c;
                 self.prev_time = t;
@@ -488,11 +523,7 @@ impl AnimPlayer {
             self.uprev_looping = self.ulooping;
             self.uprev_speed = self.uspeed;
             self.ufade = 0.0;
-            self.ufade_rate = if fade > 0.0001 {
-                1.0 / fade
-            } else {
-                1_000_000.0
-            };
+            self.ufade_rate = fade_rate(fade);
         } else {
             self.uweight = 0.0;
             self.ufade = 1.0; // coming from the base; the uweight fade-in covers it, no clip crossfade
@@ -505,11 +536,7 @@ impl AnimPlayer {
         self.uspeed = speed;
         self.umask_root = mask_root;
         self.uweight_target = 1.0;
-        self.uweight_rate = if fade > 0.0001 {
-            1.0 / fade
-        } else {
-            1_000_000.0
-        };
+        self.uweight_rate = fade_rate(fade);
     }
 
     /// Drive the upper-body overlay as a weighted BLEND of two clips (`clip_a` at weight 0,
@@ -537,11 +564,7 @@ impl AnimPlayer {
             self.uprev_looping = self.ulooping;
             self.uprev_speed = self.uspeed;
             self.ufade = 0.0;
-            self.ufade_rate = if fade > 0.0001 {
-                1.0 / fade
-            } else {
-                1_000_000.0
-            };
+            self.ufade_rate = fade_rate(fade);
         }
         self.upper = true;
         self.ublend_on = true;
@@ -553,22 +576,14 @@ impl AnimPlayer {
         self.umask_root = mask_root;
         self.uweight_target = 1.0;
         if !was_blend {
-            self.uweight_rate = if fade > 0.0001 {
-                1.0 / fade
-            } else {
-                1_000_000.0
-            };
+            self.uweight_rate = fade_rate(fade);
         }
     }
 
     /// Fade the upper-body overlay back out over `fade` seconds (arms return to the base clip).
     pub fn stop_upper(&mut self, fade: f32) {
         self.uweight_target = 0.0;
-        self.uweight_rate = if fade > 0.0001 {
-            1.0 / fade
-        } else {
-            1_000_000.0
-        };
+        self.uweight_rate = fade_rate(fade);
     }
 
     /// The single clip + time currently dominating the upper overlay (the crossfade source): the
@@ -993,6 +1008,10 @@ fn sample_pair(
     w: f32,
 ) -> (Vec<Vec3>, Vec<Quat>, Vec<Vec3>) {
     let (mut t, mut r, mut s) = sample_locals(skel, model.clips.get(c0), time);
+    // Deliberately NOT FADE_EPSILON, despite the same digits: `w` is a blend
+    // WEIGHT, paired with the 0.9999 cutoff just below. Folding the two together
+    // would let a change to the fade-duration cutoff silently move the weight at
+    // which the second clip stops being sampled.
     if c1 == c0 || w <= 0.0001 {
         return (t, r, s);
     }
@@ -2115,5 +2134,63 @@ mod root_motion {
         p.play(1, true, 1.0, 0.2);
         assert_eq!(p.blend, 0.0, "the second state fades out of the first");
         assert_eq!(p.prev_clip, 0);
+    }
+}
+
+#[cfg(test)]
+mod fade_duration_to_rate {
+    use super::*;
+
+    #[test]
+    fn a_real_duration_becomes_its_reciprocal() {
+        assert_eq!(fade_rate(0.5), 2.0, "half a second is two units per second");
+        assert_eq!(fade_rate(0.25), 4.0);
+    }
+
+    #[test]
+    fn a_zero_duration_is_instant_rather_than_infinite() {
+        assert_eq!(fade_rate(0.0), INSTANT_FADE_RATE);
+        assert!(
+            fade_rate(0.0).is_finite(),
+            "an instant fade must be a usable rate, not 1.0/0.0"
+        );
+    }
+
+    /// What INSTANT_FADE_RATE is FOR, rather than what it currently equals.
+    ///
+    /// A fade advances by `rate * dt` each update, so "instant" means the fade
+    /// completes within a single update. Asserting the number would only restate
+    /// the constant; this fails if the value is ever lowered to something that
+    /// no longer finishes in one frame, which is the way it could actually go
+    /// wrong. 1/1000s is far shorter than any frame this engine renders.
+    #[test]
+    fn instant_really_does_finish_inside_one_frame() {
+        let shortest_plausible_dt = 1.0 / 1000.0;
+        assert!(
+            fade_rate(0.0) * shortest_plausible_dt >= 1.0,
+            "an instant fade did not complete in one update at dt = {shortest_plausible_dt}"
+        );
+    }
+
+    /// The rule has ONE home, so the five collapsed sites cannot quietly return.
+    ///
+    /// The needle is assembled rather than written out: as a literal it would
+    /// occur in this file and the scan would count itself.
+    #[test]
+    fn the_instant_rate_is_written_in_exactly_one_place() {
+        let src = include_str!("anim.rs");
+        let code = src
+            .lines()
+            .map(|l| l.find("//").map_or(l, |i| &l[..i]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let needle = format!("1_000_{}", "000.0");
+        let sites = code.matches(&needle).count();
+        assert_eq!(
+            sites, 1,
+            "the instant fade rate is spelled out at {sites} places in anim.rs; it belongs only \
+             to INSTANT_FADE_RATE. It was written out five times before, so changing what \
+             instant means meant changing five sites and getting all five right."
+        );
     }
 }
