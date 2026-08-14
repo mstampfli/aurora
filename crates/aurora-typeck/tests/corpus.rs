@@ -79,6 +79,8 @@ fn every_shipped_aurora_source_type_checks_clean() {
 
     let mut bad: Vec<String> = Vec::new();
     let mut unexpectedly_clean: Vec<String> = Vec::new();
+    // Files that never reached the type checker at all. See the skip below.
+    let mut unparseable: Vec<String> = Vec::new();
     for path in &files {
         let rel = path
             .strip_prefix(&root)
@@ -95,7 +97,22 @@ fn every_shipped_aurora_source_type_checks_clean() {
         let (module, pdiags) = parse_str(&src);
         if pdiags.iter().any(|d| d.is_error()) {
             // A parse error is not this pass's business, and blaming the type
-            // checker for one would send the reader to the wrong crate.
+            // checker for one would send the reader to the wrong crate - so it
+            // is REPORTED SEPARATELY rather than skipped. It used to be a bare
+            // `continue`, which dropped the file out of the set this test says
+            // it covers: it was counted as neither bad nor clean, it left the
+            // clean set with no reason recorded anywhere, and the test passed.
+            // That is the same "pass by not looking" the walk above already
+            // guards against, one loop later.
+            unparseable.push(format!(
+                "{rel}\n    {}",
+                pdiags
+                    .iter()
+                    .filter(|d| d.is_error())
+                    .map(|d| d.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n    ")
+            ));
             continue;
         }
         let errs: Vec<String> = check_types(&module)
@@ -137,6 +154,14 @@ fn every_shipped_aurora_source_type_checks_clean() {
         }
     }
 
+    assert!(
+        unparseable.is_empty(),
+        "{} shipped Aurora source(s) no longer PARSE, so they were never type-checked at all.\n\
+         This test says it covers every .aur the repo ships, and a file that cannot be parsed\n\
+         leaves that set - it may not do so silently. Fix the file, or the parser:\n\n{}",
+        unparseable.len(),
+        unparseable.join("\n")
+    );
     assert!(
         bad.is_empty(),
         "{} shipped Aurora source(s) no longer type-check.\n\

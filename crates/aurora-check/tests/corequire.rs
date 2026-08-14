@@ -8,13 +8,26 @@
 use aurora_check::check;
 use aurora_parser::parse_str;
 
-fn errors(src: &str) -> Vec<String> {
+/// The parsed fragment, refusing one that does not parse.
+///
+/// The CONTROLS need this. A control asserts that the check said NOTHING - that
+/// no message contains some phrase - and a fragment that fails to parse yields a
+/// partial module the check has nothing to say about either, so the assertion is
+/// satisfied whether the rule cleared the program or never saw it. This
+/// assertion already lived inside `errors`; the control that asked `check`
+/// directly reached for `parse_str` and dropped the diagnostics.
+fn module_of(src: &str) -> aurora_parser::ast::Module {
     let (module, pdiags) = parse_str(src);
     assert!(
         !pdiags.iter().any(|d| d.is_error()),
         "source failed to parse: {:?}",
         pdiags.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
+    module
+}
+
+fn errors(src: &str) -> Vec<String> {
+    let module = module_of(src);
     check(&module)
         .into_iter()
         .filter(|d| d.is_error())
@@ -173,7 +186,7 @@ fn a_spawn_this_pass_cannot_read_is_not_guessed_at() {
 /// pass - the same reason the partition check refuses to skip without saying so.
 #[test]
 fn a_spawn_it_cannot_read_is_reported_as_unchecked() {
-    let (module, _) = parse_str(
+    let module = module_of(
         "component Shown { vis: i64 }
          component Hull2 requires Shown { hp: i64 }
          fn hp() -> i64 { 1 }
@@ -199,7 +212,7 @@ fn a_spawn_it_cannot_read_is_reported_as_unchecked() {
 /// would train the reader to ignore the warning that matters.
 #[test]
 fn a_dynamic_spawn_with_no_requirements_says_nothing() {
-    let (module, _) = parse_str(
+    let module = module_of(
         "component Plain { vis: i64 }
          fn plain() -> Plain { Plain { vis: 1 } }
          fn make() { spawn(plain()) }
@@ -295,7 +308,7 @@ fn two_helpers_that_satisfy_the_requirement_are_accepted() {
 fn a_call_that_returns_no_component_still_suppresses_the_check() {
     // The honest limit stays honest: a function whose return type is not a
     // component tells this pass nothing, so the site is still incomplete.
-    let (module, _) = parse_str(
+    let module = module_of(
         "component Shown { vis: i64 }
          component Hull requires Shown { hp: i64 }
          fn hp() -> i64 { 1 }

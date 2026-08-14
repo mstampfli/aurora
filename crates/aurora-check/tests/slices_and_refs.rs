@@ -261,6 +261,8 @@ fn every_example_is_still_accepted() {
         .expect("examples/ must exist");
     let mut seen = 0usize;
     let mut bad: Vec<String> = Vec::new();
+    // Examples that never reached the check. See the skip below.
+    let mut unparseable: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(&dir).expect("read examples/") {
         let path = entry.expect("dir entry").path();
         if path.extension().and_then(|e| e.to_str()) != Some("aur") {
@@ -272,7 +274,23 @@ fn every_example_is_still_accepted() {
             // A parse error is somebody else's problem, and skipping it here
             // would be this file passing by not looking - so it is recorded
             // rather than ignored, and it still counts as a file seen.
+            //
+            // It said that before it did it. The count was kept and the file
+            // was never recorded anywhere, so `seen >= 20` still fired if the
+            // corpus vanished, but ONE example that stopped parsing slipped
+            // through the E0221/E0222/E0223 check in silence - under this
+            // comment.
             seen += 1;
+            unparseable.push(format!(
+                "{}: {}",
+                path.display(),
+                pdiags
+                    .iter()
+                    .filter(|d| d.is_error())
+                    .map(|d| d.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
             continue;
         }
         seen += 1;
@@ -288,6 +306,10 @@ fn every_example_is_still_accepted() {
     assert!(
         seen >= 20,
         "expected the examples corpus, found {seen} file(s)"
+    );
+    assert!(
+        unparseable.is_empty(),
+        "example(s) no longer parse, so this check never saw them: {unparseable:#?}"
     );
     assert!(bad.is_empty(), "a working example is now refused: {bad:#?}");
 }
