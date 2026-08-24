@@ -11,7 +11,7 @@ Aurora is opinionated about a small set of things:
 - **The compiler is the engine.** `component`, `system`, and `query` are syntax,
   not a library. `spawn`/`despawn`/`run_systems` are builtins. So are 2D and 3D
   graphics (a GPU renderer with depth, lighting, textures, and skeletal
-  animation), glTF/FBX/OBJ model loading, a real-time window, keyboard/mouse input,
+  animation, HDR rendering with bloom and an ACES tonemap), glTF/FBX/OBJ model loading, a real-time window, keyboard/mouse input,
   audio, networking, 2D/3D physics, and 2D/3D pathfinding. You write a game, not
   glue code.
 - **Parallel systems are proven safe, not hoped safe.** `run_systems()` groups

@@ -1044,6 +1044,18 @@ pub fn r3d_ssao(on: i64) {
         s.set_ssao(on != 0);
     });
 }
+pub fn r3d_bloom(strength: f64, threshold: f64) {
+    with_gfx((), |gf| {
+        let (_, _, s) = gf.scene_mut();
+        s.set_bloom(strength as f32, threshold as f32);
+    });
+}
+pub fn r3d_exposure(e: f64) {
+    with_gfx((), |gf| {
+        let (_, _, s) = gf.scene_mut();
+        s.set_exposure(e as f32);
+    });
+}
 pub fn r3d_viewmodel(on: i64) {
     with_gfx((), |gf| {
         let (_, _, s) = gf.scene_mut();

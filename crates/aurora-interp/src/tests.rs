@@ -1091,6 +1091,8 @@ const NO_INTERPRETER_ARM: &[&str] = &[
     "r3d_root_dz",
     "r3d_screen_x",
     "r3d_screen_y",
+    "r3d_bloom",
+    "r3d_exposure",
     "r3d_shadows",
     "r3d_show_joints",
     "r3d_sky",

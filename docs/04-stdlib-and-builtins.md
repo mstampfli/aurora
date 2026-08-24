@@ -819,8 +819,12 @@ A frame loop is `while r3d_present() { r3d_begin(); ...camera/draw...; }`. See
 [`examples/shooter3d.aur`](../examples/shooter3d.aur). Materials are physically
 based (metallic/roughness, normal maps, emissive, read from glTF and FBX
 alike) with
-image-based lighting + reflections from the sky; the renderer applies 4x MSAA,
-cascaded shadows, and (optionally) SSAO automatically.
+image-based lighting + reflections from the sky - a cosine-convolved irradiance
+cube for diffuse and a roughness-prefiltered cube for reflections, both baked
+from the sky and rebaked only when it changes. The scene is rendered in HDR and
+resolved through bloom, exposure, an ACES tonemap and the sRGB encode; the
+renderer applies 4x MSAA, cascaded shadows, and (optionally) SSAO
+automatically.
 
 More rendering controls:
 
@@ -829,6 +833,8 @@ More rendering controls:
 | `r3d_sky(on, tr,tg,tb, hr,hg,hb)` | procedural sky | zenith + horizon colors, sun from the light |
 | `r3d_shadows(on)` | cascaded directional shadow maps (PCF) | on by default |
 | `r3d_ssao(on)` | screen-space ambient occlusion | off by default |
+| `r3d_bloom(strength, threshold)` | how much light bleeds out of bright surfaces | `strength` 0 disables it; `threshold` is the level a pixel has to pass to glow at all (default 0.04 / 1.0). This is what makes an emissive material read as GLOWING rather than merely bright - without it an emissive above 1.0 simply clipped to white |
+| `r3d_exposure(e)` | linear exposure applied before the tonemap | 1.0 by default. Meaningless before there was a tonemap: everything above 1.0 was clipped, so scaling only moved where the clipping began |
 | `r3d_point_shadows(on)` | omnidirectional shadows for the key point light | off by default |
 | `r3d_fog(r,g,b, density)` | exponential distance fog | density 0 = off |
 | `r3d_point_light(x,y,z, r,g,b, range, intensity)` | add a point light | up to 16; `r3d_clear_lights()` resets |

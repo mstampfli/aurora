@@ -121,7 +121,32 @@ const JOINT_BYTES: u64 = (MAX_JOINTS * 64) as u64;
 fn joints_wgsl() -> String {
     format!("struct Joints {{ m: array<mat4x4<f32>, {MAX_JOINTS}> }};\n")
 }
+use crate::resolve::HDR_FORMAT;
+
 const SHADOW_SIZE: u32 = 1024;
+
+/// The shadow map's texel size, for the PCF kernel, from the ONE place the
+/// resolution is declared.
+///
+/// Generated for the same reason as [`joints_wgsl`]: this was written out in the
+/// shader as `1.0 / 2048.0` while `SHADOW_SIZE` was 1024, so the 3x3 kernel
+/// sampled a 1.5x1.5 texel footprint instead of 3x3. It compiles, it draws, and
+/// every shadow edge is simply harder and more aliased than the filter was
+/// designed to make it - the kind of wrong that never announces itself.
+fn shadow_texel_wgsl() -> String {
+    format!("const SHADOW_TEXEL: f32 = 1.0 / {SHADOW_SIZE}.0;\n")
+}
+
+/// The specular cube's top mip index, from the ONE place the chain length is
+/// declared. `shade` maps roughness onto it, so a hardcoded copy here would
+/// silently clamp or over-run the chain the moment `SPECULAR_MIPS` changed.
+fn spec_mip_wgsl() -> String {
+    format!(
+        "const SPEC_MIP_MAX: f32 = {:?};\n",
+        (crate::ibl::SPECULAR_MIPS - 1) as f32
+    )
+}
+
 const NUM_CASCADES: usize = 3;
 const PCUBE_SIZE: u32 = 1024;
 
@@ -324,8 +349,9 @@ pub struct Renderer3D {
     depth: wgpu::TextureView,
     depth_size: (u32, u32),
     sample_count: u32,
-    color_format: wgpu::TextureFormat,
     msaa_color: Option<wgpu::TextureView>,
+    resolve: crate::resolve::Resolve,
+    ibl: crate::ibl::Ibl,
 
     shadow_layer_views: Vec<wgpu::TextureView>,
     csm_buf: wgpu::Buffer,
@@ -549,6 +575,13 @@ impl Renderer3D {
                     count: None,
                 },
                 samp_entry(1),
+                // The baked environment: convolved irradiance + roughness-
+                // prefiltered specular. They ride in group 4 with the point
+                // shadow cube because both are per-frame environment, bound once
+                // and never per draw.
+                cube_entry(2),
+                cube_entry(3),
+                samp_entry(4),
             ],
         });
         let pshadow_g_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -594,7 +627,7 @@ impl Renderer3D {
                 entry_point: "fs",
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
+                    format: HDR_FORMAT,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -764,7 +797,7 @@ impl Renderer3D {
                 entry_point: "fs_sky",
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
+                    format: HDR_FORMAT,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -805,7 +838,7 @@ impl Renderer3D {
                 entry_point: "fs_line",
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
+                    format: HDR_FORMAT,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -865,7 +898,7 @@ impl Renderer3D {
                 entry_point: "fs_inst",
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
+                    format: HDR_FORMAT,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -950,7 +983,7 @@ impl Renderer3D {
         let msaa_color = if sample_count > 1 {
             Some(make_msaa_color(
                 device,
-                color_format,
+                HDR_FORMAT,
                 crate::tex_dim(w),
                 crate::tex_dim(h),
                 sample_count,
@@ -1178,6 +1211,7 @@ impl Renderer3D {
                 }),
             }],
         });
+        let ibl = crate::ibl::Ibl::new(device);
         let pshadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pcube"),
             layout: &pshadow_layout,
@@ -1189,6 +1223,18 @@ impl Renderer3D {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&ibl.irradiance),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ibl.specular),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
                 },
             ],
         });
@@ -1315,8 +1361,9 @@ impl Renderer3D {
             depth,
             depth_size: (crate::tex_dim(w), crate::tex_dim(h)),
             sample_count,
-            color_format,
             msaa_color,
+            resolve: crate::resolve::Resolve::new(device, color_format, w, h),
+            ibl,
             shadow_layer_views,
             csm_buf,
             shadow_pipeline,
@@ -1379,14 +1426,10 @@ impl Renderer3D {
         if (w, h) != self.depth_size && w > 0 && h > 0 {
             self.depth = make_depth(device, w, h, self.sample_count);
             if self.sample_count > 1 {
-                self.msaa_color = Some(make_msaa_color(
-                    device,
-                    self.color_format,
-                    w,
-                    h,
-                    self.sample_count,
-                ));
+                self.msaa_color =
+                    Some(make_msaa_color(device, HDR_FORMAT, w, h, self.sample_count));
             }
+            self.resolve.resize(device, w, h);
             self.ssao = build_ssao(
                 device,
                 &self.ssao_layout,
@@ -1404,6 +1447,25 @@ impl Renderer3D {
     /// Toggle screen-space ambient occlusion.
     pub fn set_ssao(&mut self, on: bool) {
         self.ssao_on = on;
+    }
+
+    /// How much bloom is composited back over the scene. 0 disables it.
+    ///
+    /// This is the knob that decides whether an emissive surface reads as
+    /// GLOWING or merely bright; the threshold below it decides what counts as
+    /// bright enough to glow at all.
+    pub fn set_bloom(&mut self, strength: f32, threshold: f32) {
+        self.resolve.bloom = strength.max(0.0);
+        self.resolve.threshold = threshold.max(0.0);
+    }
+
+    /// Linear exposure applied before the tonemap.
+    ///
+    /// Before the tonemap existed there was nothing this could mean: values
+    /// above 1.0 were simply clipped, so scaling them only moved where the
+    /// clipping started.
+    pub fn set_exposure(&mut self, e: f32) {
+        self.resolve.exposure = e.max(0.0);
     }
 
     /// Toggle omnidirectional shadows for the first (key) point light.
@@ -2327,9 +2389,26 @@ impl Renderer3D {
 
         // With MSAA, render into the multisampled color target and resolve into
         // the caller's view; otherwise render straight into it.
+        // The scene is drawn in FLOAT and resolved at the end. Everything that
+        // makes the image look right - exposure, the tonemap, the sRGB encode -
+        // needs range an 8-bit target has already thrown away.
+        let hdr_view = self.resolve.hdr_view();
+        // The environment is baked from the sky parameters, so it is rebuilt
+        // only when one of them changes - not per frame.
+        self.ibl.ensure(
+            queue,
+            encoder,
+            crate::ibl::SkyParams {
+                top: self.globals.sky_top,
+                horizon: self.globals.sky_horizon,
+                sun_dir: self.globals.dir_dir,
+                sun_color: self.globals.dir_color,
+            },
+        );
+
         let (attach_view, resolve) = match &self.msaa_color {
-            Some(msaa) if self.sample_count > 1 => (msaa, Some(color_view)),
-            _ => (color_view, None),
+            Some(msaa) if self.sample_count > 1 => (msaa, Some(hdr_view)),
+            _ => (hdr_view, None),
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("render3d"),
@@ -2437,6 +2516,11 @@ impl Renderer3D {
         }
         drop(pass);
         self.last_drawn = drawn;
+
+        // Bloom, exposure, tonemap, sRGB encode - into whatever view the caller
+        // asked for. Downstream (postfx, the HUD) composites onto a finished LDR
+        // image exactly as it did when the scene was drawn straight to it.
+        self.resolve.run(queue, encoder, color_view);
     }
 }
 
@@ -2765,6 +2849,20 @@ fn make_pixel_tex(
     make_tex(device, queue, &rgba, 1, 1, srgb)
 }
 
+/// A cube-map texture binding.
+fn cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::Cube,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 fn uniform_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
@@ -2807,6 +2905,16 @@ struct ObjU { model: mat4x4<f32>, normal_mat: mat4x4<f32>, params: vec4<f32>, pa
 @group(1) @binding(0) var<uniform> obj: ObjU;
 "#);
         s.push_str(&joints_wgsl());
+        // The shadow map's texel size, from the ONE place its resolution is
+        // declared. This was written out as `1.0 / 2048.0` while SHADOW_SIZE was
+        // 1024, so the 3x3 PCF kernel spanned half the footprint it was designed
+        // for and every shadow edge was harder than intended. A number derived
+        // from a constant has to come FROM the constant.
+        s.push_str(&shadow_texel_wgsl());
+        // The sky, from its single definition, and the specular chain's top mip
+        // index from the single declaration of how many mips there are.
+        s.push_str(crate::ibl::SKY_WGSL);
+        s.push_str(&spec_mip_wgsl());
         s.push_str(r#"@group(1) @binding(1) var<uniform> joints: Joints;
 
 struct MatU { base_color: vec4<f32>, emissive: vec4<f32>, mr: vec4<f32>, flags: vec4<f32> };
@@ -2820,6 +2928,9 @@ struct MatU { base_color: vec4<f32>, emissive: vec4<f32>, mr: vec4<f32>, flags: 
 @group(3) @binding(1) var ao_samp: sampler;
 @group(4) @binding(0) var pcube: texture_cube<f32>;
 @group(4) @binding(1) var pcube_samp: sampler;
+@group(4) @binding(2) var irr_cube: texture_cube<f32>;
+@group(4) @binding(3) var spec_cube: texture_cube<f32>;
+@group(4) @binding(4) var ibl_samp: sampler;
 // The current cube face's matrix + light position (point-shadow pass, binding 5).
 struct PFace { vp: mat4x4<f32>, light_pos: vec4<f32> };
 @group(0) @binding(5) var<uniform> pface: PFace;
@@ -2888,15 +2999,23 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     o.ndc = p[i];
     return o;
 }
-// The sky/environment radiance in a direction (gradient + sun). Used to draw the
-// skybox AND as the image-based lighting environment.
+// The skybox, from the SAME `sky_radiance` the IBL bake integrates. Two copies
+// of a sky function is two skies that drift, and the drift reads as ambient
+// light that does not match the background behind it.
 fn sky_color(dir: vec3<f32>) -> vec3<f32> {
-    let t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-    var col = mix(g.sky_horizon.rgb, g.sky_top.rgb, pow(t, 0.6));
-    let sun = max(dot(dir, normalize(g.dir_dir.xyz)), 0.0);
-    col = col + g.dir_color.rgb * pow(sun, 600.0) * 3.0; // sun disk
-    col = col + g.dir_color.rgb * pow(sun, 8.0) * 0.15;  // glow
-    return col;
+    return sky_radiance(dir, g.sky_top.rgb, g.sky_horizon.rgb, g.dir_dir.xyz, g.dir_color.rgb);
+}
+
+// The split-sum's second half, Karis's analytic fit. A lookup texture is the
+// usual way; this is one less resource and one less bind, and the error sits
+// well under what the bloom pass would hide.
+fn env_brdf_approx(f0: vec3<f32>, rough: f32, ndv: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = rough * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
 }
 
 @fragment
@@ -2932,7 +3051,7 @@ fn shadow_factor(world_pos: vec3<f32>, ndl: f32) -> f32 {
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, 1.0 - (proj.y * 0.5 + 0.5));
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }
     let bias = max(0.0015 * (1.0 - ndl), 0.0004);
-    let texel = 1.0 / 2048.0;
+    let texel = SHADOW_TEXEL;
     var sum = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
@@ -3039,14 +3158,21 @@ fn shade(world_pos: vec3<f32>, n_in: vec3<f32>, albedo: vec3<f32>, alpha: f32, m
         let radiance = g.lights[i].color_int.rgb * g.lights[i].color_int.w * att * att * psh;
         lo = lo + brdf(n, v, l, radiance, albedo, metallic, rough);
     }
-    // Image-based ambient + specular reflection from the sky environment.
+    // Image-based ambient, from the CONVOLVED environment.
+    //
+    // The diffuse term reads a cosine-weighted hemisphere integral rather than
+    // the sky's radiance in one direction: sampling raw put the sun disk
+    // (pow(sun, 600) * 3) straight into diffuse, so any surface facing the sun
+    // grew a hard bright dot no light in the scene had placed there.
+    //
+    // The specular term picks its mip from roughness, so a rough surface gets a
+    // wide lobe instead of a mirror-sharp sun.
     let amb = g.dir_color.w;
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let ndv = max(dot(n, v), 0.0);
-    let irradiance = sky_color(n) * albedo * (1.0 - metallic);
-    let env = sky_color(reflect(-v, n));
-    let fr = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
-    let ambient = (irradiance + env * fr) * amb * ao;
+    let irradiance = textureSampleLevel(irr_cube, ibl_samp, n, 0.0).rgb * albedo * (1.0 - metallic);
+    let env = textureSampleLevel(spec_cube, ibl_samp, reflect(-v, n), rough * SPEC_MIP_MAX).rgb;
+    let ambient = (irradiance + env * env_brdf_approx(f0, rough, ndv)) * amb * ao;
     var color = lo + ambient + emissive;
     if (g.fog_color.w > 0.0) {
         let f = clamp(exp(-length(g.cam_pos.xyz - world_pos) * g.fog_color.w), 0.0, 1.0);
@@ -3055,30 +3181,66 @@ fn shade(world_pos: vec3<f32>, n_in: vec3<f32>, albedo: vec3<f32>, alpha: f32, m
     return vec4<f32>(color, alpha);
 }
 
-@fragment
-fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    // params.yzw is an additive colour OFFSET (not a multiply): it shifts the albedo
+// One material evaluation, shared by the per-object and the instanced fragment
+// stages.
+//
+// It used to be written twice, and the copies had drifted: the instanced one
+// sampled no normal map, no metallic-roughness map and no emissive map, and fed
+// `shade` the raw uniform metallic while the per-object one fed the
+// texture-modulated value. The same material therefore rendered differently
+// depending on which path happened to draw it, which is invisible until two
+// copies of one prop sit side by side.
+struct Surface {
+    albedo: vec4<f32>,
+    metallic: f32,
+    rough: f32,
+    emissive: vec3<f32>,
+    normal: vec3<f32>,
+};
+
+fn surface_of(uv: vec2<f32>, world_normal: vec3<f32>, world_tangent: vec3<f32>,
+              tangent_w: f32, tint: vec4<f32>, offset: vec3<f32>) -> Surface {
+    var s: Surface;
+    // `offset` is an additive colour OFFSET (not a multiply): it shifts the albedo
     // toward a hue without crushing the other channels to black. Identity is (0,0,0).
-    var albedo = vec4<f32>(max(mat.base_color.rgb + vec3<f32>(obj.params.y, obj.params.z, obj.params.w), vec3<f32>(0.0)), mat.base_color.a);
-    if (mat.flags.x > 0.5) { albedo = albedo * textureSample(base_tex, samp, in.uv); }
+    var albedo = vec4<f32>(max(mat.base_color.rgb + offset, vec3<f32>(0.0)), mat.base_color.a) * tint;
+    if (mat.flags.x > 0.5) { albedo = albedo * textureSample(base_tex, samp, uv); }
+    s.albedo = albedo;
+
     var metallic = mat.mr.x;
     var rough = mat.mr.y;
     if (mat.flags.z > 0.5) {
-        let m = textureSample(mr_tex, samp, in.uv);
+        let m = textureSample(mr_tex, samp, uv);
         rough = rough * m.g;
         metallic = metallic * m.b;
     }
-    rough = clamp(rough, 0.04, 1.0);
+    s.metallic = metallic;
+    s.rough = clamp(rough, 0.04, 1.0);
 
-    var n = normalize(in.world_normal);
+    // glTF defines emissive as emissiveFactor * emissiveTexture. This ADDED the
+    // texture instead, so the factor could never tint or dim its own map and a
+    // material with both was brighter than either described.
+    var emissive = mat.emissive.rgb;
+    if (mat.flags.w > 0.5) { emissive = emissive * textureSample(emissive_tex, samp, uv).rgb; }
+    s.emissive = emissive;
+
+    var n = normalize(world_normal);
     if (mat.flags.y > 0.5) {
-        let t = normalize(in.world_tangent - n * dot(n, in.world_tangent));
-        let b = cross(n, t) * in.tangent_w;
-        let tn = textureSample(normal_tex, samp, in.uv).xyz * 2.0 - 1.0;
+        let t = normalize(world_tangent - n * dot(n, world_tangent));
+        let b = cross(n, t) * tangent_w;
+        let tn = textureSample(normal_tex, samp, uv).xyz * 2.0 - 1.0;
         n = normalize(mat3x3<f32>(t, b, n) * tn);
     }
-    var emissive = mat.emissive.rgb;
-    if (mat.flags.w > 0.5) { emissive = emissive + textureSample(emissive_tex, samp, in.uv).rgb; }
+    s.normal = n;
+    return s;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let s = surface_of(in.uv, in.world_normal, in.world_tangent, in.tangent_w,
+                       vec4<f32>(1.0), vec3<f32>(obj.params.y, obj.params.z, obj.params.w));
+    let n = s.normal;
+    var emissive = s.emissive;
     // Energy-shield FIELD: a cyan shell enveloping the whole body (base sheen + Fresnel rim +
     // crackle + scrolling scan bands), not just a thin edge. params2.x = strength, .y = time.
     let shield_str = obj.params2.x;
@@ -3100,7 +3262,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // shifts base_color is multiplied away by a dark texture; this is not.
     emissive = emissive + obj.params3.rgb;
     let ao = textureSample(ao_tex, ao_samp, in.clip.xy / g.screen.xy).r;
-    return shade(in.world_pos, n, albedo.rgb, albedo.a, metallic, rough, emissive, ao);
+    return shade(in.world_pos, n, s.albedo.rgb, s.albedo.a, s.metallic, s.rough, emissive, ao);
 }
 
 // Geometry prepass: world normal (rgb) + distance-from-camera (a) for SSAO.
@@ -3129,6 +3291,8 @@ struct InstOut {
     @location(1) uv: vec2<f32>,
     @location(2) world_pos: vec3<f32>,
     @location(3) tint: vec4<f32>,
+    @location(4) world_tangent: vec3<f32>,
+    @location(5) tangent_w: f32,
 };
 @vertex
 fn vs_inst(in: InstIn) -> InstOut {
@@ -3137,6 +3301,8 @@ fn vs_inst(in: InstIn) -> InstOut {
     var out: InstOut;
     out.clip = g.view_proj * world;
     out.world_normal = (model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.world_tangent = (model * vec4<f32>(in.tangent.xyz, 0.0)).xyz;
+    out.tangent_w = in.tangent.w;
     out.uv = in.uv;
     out.world_pos = world.xyz;
     out.tint = in.tint;
@@ -3144,11 +3310,10 @@ fn vs_inst(in: InstIn) -> InstOut {
 }
 @fragment
 fn fs_inst(in: InstOut) -> @location(0) vec4<f32> {
-    var albedo = mat.base_color * in.tint;
-    if (mat.flags.x > 0.5) { albedo = albedo * textureSample(base_tex, samp, in.uv); }
-    let rough = clamp(mat.mr.y, 0.04, 1.0);
+    let s = surface_of(in.uv, in.world_normal, in.world_tangent, in.tangent_w,
+                       in.tint, vec3<f32>(0.0));
     let ao = textureSample(ao_tex, ao_samp, in.clip.xy / g.screen.xy).r;
-    return shade(in.world_pos, in.world_normal, albedo.rgb, albedo.a, mat.mr.x, rough, mat.emissive.rgb, ao);
+    return shade(in.world_pos, s.normal, s.albedo.rgb, s.albedo.a, s.metallic, s.rough, s.emissive, ao);
 }
 @fragment
 fn fs_prepass_inst(in: InstOut) -> @location(0) vec4<f32> {

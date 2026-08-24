@@ -3452,7 +3452,6 @@ fn push_query_frame(
     len
 }
 
-
 #[no_mangle]
 pub unsafe extern "C" fn aurora_query_begin(
     ids: *const i64,
@@ -6585,6 +6584,16 @@ pub extern "C" fn aurora_r3d_shadows(on: i64) {
 #[no_mangle]
 pub extern "C" fn aurora_r3d_ssao(on: i64) {
     aurora_window::imm_r3d_ssao(on);
+}
+
+#[no_mangle]
+pub extern "C" fn aurora_r3d_bloom(strength: f64, threshold: f64) {
+    aurora_window::imm_r3d_bloom(strength, threshold);
+}
+
+#[no_mangle]
+pub extern "C" fn aurora_r3d_exposure(e: f64) {
+    aurora_window::imm_r3d_exposure(e);
 }
 #[no_mangle]
 pub extern "C" fn aurora_r3d_viewmodel(on: i64) {

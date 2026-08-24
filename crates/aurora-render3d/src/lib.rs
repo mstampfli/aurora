@@ -13,9 +13,11 @@
 
 mod anim;
 pub mod hud;
+mod ibl;
 mod mesh;
 pub mod postfx;
 mod render;
+mod resolve;
 mod scene;
 pub use hud::HudOverlay;
 pub mod terrain;

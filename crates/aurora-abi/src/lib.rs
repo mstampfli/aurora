@@ -673,6 +673,8 @@ macro_rules! for_each_builtin {
         [scalar,   r3d_sky,                       aurora_r3d_sky,                        [I64, F64, F64, F64, F64, F64, F64],             void, owner, none]
         [scalar,   r3d_shadows,                   aurora_r3d_shadows,                    [I64],                                           void, owner, none]
         [scalar,   r3d_ssao,                      aurora_r3d_ssao,                       [I64],                                           void, owner, none]
+        [scalar,   r3d_bloom,                     aurora_r3d_bloom,                      [F64, F64],                                      void, owner, none]
+        [scalar,   r3d_exposure,                  aurora_r3d_exposure,                   [F64],                                           void, owner, none]
         [scalar,   r3d_viewmodel,                 aurora_r3d_viewmodel,                  [I64],                                           void, owner, none]
         [scalar,   r3d_point_shadows,             aurora_r3d_point_shadows,              [I64],                                           void, owner, none]
         [scalar,   r3d_clear_lights,              aurora_r3d_clear_lights,               [],                                              void, owner, none]

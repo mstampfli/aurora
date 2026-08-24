@@ -311,6 +311,12 @@ impl Scene {
     pub fn set_ssao(&mut self, on: bool) {
         self.renderer.set_ssao(on);
     }
+    pub fn set_bloom(&mut self, strength: f32, threshold: f32) {
+        self.renderer.set_bloom(strength, threshold);
+    }
+    pub fn set_exposure(&mut self, e: f32) {
+        self.renderer.set_exposure(e);
+    }
     pub fn set_point_shadows(&mut self, on: bool) {
         self.renderer.set_point_shadows(on);
     }
