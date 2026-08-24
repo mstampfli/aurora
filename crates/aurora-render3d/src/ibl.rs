@@ -1055,12 +1055,12 @@ mod tests {
         }
     }
 
-    fn bake(sky: SkyParams) -> Option<(wgpu::Device, wgpu::Queue, Ibl)> {
-        let (device, queue) = crate::headless_device()?;
-        let mut ibl = Ibl::new(&device);
+    fn bake(sky: SkyParams) -> Option<(&'static wgpu::Device, &'static wgpu::Queue, Ibl)> {
+        let (device, queue) = crate::shared_headless_device()?;
+        let mut ibl = Ibl::new(device);
         let mut enc =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        ibl.ensure(&queue, &mut enc, sky);
+        ibl.ensure(queue, &mut enc, sky);
         queue.submit(Some(enc.finish()));
         device.poll(wgpu::Maintain::Wait);
         Some((device, queue, ibl))
@@ -1091,12 +1091,12 @@ mod tests {
         let Some((device, queue, ibl)) = bake(sky) else {
             return;
         };
-        let reference = Reference::bake(&device, &queue, sky);
-        let c = read_sh(&device, &queue, &ibl);
+        let reference = Reference::bake(device, queue, sky);
+        let c = read_sh(device, queue, &ibl);
 
         let mut worst = 0.0f32;
         for (face, axis) in AXES.iter().enumerate() {
-            let want = centre_half(&device, &queue, &reference.tex, REF_SIZE, face as u32);
+            let want = centre_half(device, queue, &reference.tex, REF_SIZE, face as u32);
             let got = sh_eval(&c, *axis);
             for j in 0..3 {
                 let scale = want[j].abs().max(0.05);
@@ -1139,7 +1139,7 @@ mod tests {
         let Some((device, queue, ibl)) = bake(sky) else {
             return;
         };
-        let c = read_sh(&device, &queue, &ibl);
+        let c = read_sh(device, queue, &ibl);
 
         for axis in AXES.iter() {
             let e = sh_eval(&c, *axis);
@@ -1154,7 +1154,7 @@ mod tests {
         // And the specular chain must hold that same energy at every roughness,
         // or reflections darken or brighten as a surface gets rougher.
         for face in 0..6 {
-            let spec = centre_half(&device, &queue, &ibl.spec_tex, SPECULAR_SIZE, face);
+            let spec = centre_half(device, queue, &ibl.spec_tex, SPECULAR_SIZE, face);
             assert!(
                 (spec[0] - l).abs() < 0.03,
                 "face {face}: specular {spec:?} but the prefilter must preserve {l}"
@@ -1174,7 +1174,7 @@ mod tests {
         }) else {
             return;
         };
-        let c = read_sh(&device, &queue, &ibl);
+        let c = read_sh(device, queue, &ibl);
         let up = sh_eval(&c, [0.0, 1.0, 0.0]);
         let down = sh_eval(&c, [0.0, -1.0, 0.0]);
 
@@ -1205,8 +1205,8 @@ mod tests {
         }) else {
             return;
         };
-        let up = centre_half(&device, &queue, &ibl.spec_tex, SPECULAR_SIZE, 2);
-        let down = centre_half(&device, &queue, &ibl.spec_tex, SPECULAR_SIZE, 3);
+        let up = centre_half(device, queue, &ibl.spec_tex, SPECULAR_SIZE, 2);
+        let down = centre_half(device, queue, &ibl.spec_tex, SPECULAR_SIZE, 3);
         assert!(
             up[0] > 0.9 && up[2] < 0.1,
             "+Y face centre should be the red zenith, got {up:?}"
@@ -1230,9 +1230,9 @@ mod tests {
         }) else {
             return;
         };
-        let pos_z = centre_half(&device, &queue, &ibl.spec_tex, SPECULAR_SIZE, 4);
-        let neg_z = centre_half(&device, &queue, &ibl.spec_tex, SPECULAR_SIZE, 5);
-        let pos_x = centre_half(&device, &queue, &ibl.spec_tex, SPECULAR_SIZE, 0);
+        let pos_z = centre_half(device, queue, &ibl.spec_tex, SPECULAR_SIZE, 4);
+        let neg_z = centre_half(device, queue, &ibl.spec_tex, SPECULAR_SIZE, 5);
+        let pos_x = centre_half(device, queue, &ibl.spec_tex, SPECULAR_SIZE, 0);
         assert!(
             pos_z[0] > 2.0,
             "the sun points at +Z, so that face centre must carry the sun disk, got {pos_z:?}"
@@ -1251,10 +1251,10 @@ mod tests {
     #[test]
     #[ignore = "timing, not correctness"]
     fn bake_timing() {
-        let Some((device, queue)) = crate::headless_device() else {
+        let Some((device, queue)) = crate::shared_headless_device() else {
             return;
         };
-        let mut ibl = Ibl::new(&device);
+        let mut ibl = Ibl::new(device);
         let mut best = f64::MAX;
         for r in 0..12 {
             let sky = SkyParams {
@@ -1266,7 +1266,7 @@ mod tests {
             let t = std::time::Instant::now();
             let mut enc =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            ibl.ensure(&queue, &mut enc, sky);
+            ibl.ensure(queue, &mut enc, sky);
             queue.submit(Some(enc.finish()));
             device.poll(wgpu::Maintain::Wait);
             let ms = t.elapsed().as_secs_f64() * 1000.0;

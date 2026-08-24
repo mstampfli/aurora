@@ -20,11 +20,12 @@
 //!    shape of defect this audit keeps finding.
 
 use aurora_render3d::{
-    headless_device, model::Clip, model::Joint, model::Skeleton, Mat4, Model, Quat, Scene, Vec3,
+    model::Clip, model::Joint, model::Skeleton, shared_headless_device, Mat4, Model, Quat, Scene,
+    Vec3,
 };
 
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    match headless_device() {
+fn device() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+    match shared_headless_device() {
         Some(d) => Some(d),
         None if std::env::var("AURORA_SKIP_GPU_TESTS").as_deref() == Ok("1") => None,
         None => panic!(
@@ -86,8 +87,8 @@ fn the_batch_positions_are_the_per_joint_positions() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
     s.anim_play(h, 0, true, 1.0, 0.0);
     s.anim_update(h, 0.25);
 
@@ -121,8 +122,8 @@ fn the_batch_bases_are_the_per_joint_bases() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
     let yaw = PLACE.3;
 
     let mut out = vec![f32::NAN; JOINTS * 9];
@@ -157,8 +158,8 @@ fn the_clip_batches_are_the_per_joint_clip_readers() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
     let (x, y, z, yaw, scale) = PLACE;
     let t = 0.4;
 
@@ -194,8 +195,8 @@ fn a_short_buffer_is_refused_and_nothing_is_written() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
     let (x, y, z, yaw, scale) = PLACE;
 
     for short in [0usize, 3, JOINTS * 3 - 1] {
@@ -233,9 +234,9 @@ fn the_batch_refuses_what_the_single_readers_refuse() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
-    let box_h = s.make_box(&device, &queue, [1.0; 4]);
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
+    let box_h = s.make_box(device, queue, [1.0; 4]);
     let (x, y, z, yaw, scale) = PLACE;
     let mut out = vec![-77.0f32; JOINTS * 9];
 

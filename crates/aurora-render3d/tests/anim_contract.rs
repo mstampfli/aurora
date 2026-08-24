@@ -15,7 +15,9 @@
 //! the licensed pack.
 
 use aurora_render3d::model::{Channel, Clip, Interp, Joint, Path, Skeleton};
-use aurora_render3d::{headless_device, AnimPlayer, JointMask, Mat4, Model, Quat, Scene, Vec3};
+use aurora_render3d::{
+    shared_headless_device, AnimPlayer, JointMask, Mat4, Model, Quat, Scene, Vec3,
+};
 
 /// A GPU, or a loud failure.
 ///
@@ -23,8 +25,8 @@ use aurora_render3d::{headless_device, AnimPlayer, JointMask, Mat4, Model, Quat,
 /// without executing an assertion because a missing fixture made them return
 /// early, and the same shape applies to a missing adapter. Set
 /// `AURORA_SKIP_GPU_TESTS=1` to say on purpose that this machine has no GPU.
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    match headless_device() {
+fn device() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+    match shared_headless_device() {
         Some(d) => Some(d),
         None if std::env::var("AURORA_SKIP_GPU_TESTS").as_deref() == Ok("1") => None,
         None => panic!(
@@ -116,8 +118,8 @@ fn a_clip_the_model_does_not_have_is_not_played() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
 
     // The control: a clip this model DOES have plays, and moves the body.
     s.anim_play(h, 0, false, 1.0, 0.0);
@@ -153,8 +155,8 @@ fn a_negative_clip_index_does_not_become_clip_zero() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
 
     // This is exactly how the -1 arises in a real program.
     let missing = s.clip_index(h, "NoSuchMove");
@@ -177,8 +179,8 @@ fn every_clip_taking_call_refuses_an_index_that_names_nothing() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
     let bad = CLIPS as i64 + 1;
     s.anim_play(h, 0, true, 1.0, 0.0);
     s.anim_update(h, 0.3);
@@ -233,8 +235,8 @@ fn a_primitive_handle_is_not_playing_clip_zero() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let box_h = s.make_box(&device, &queue, [1.0, 1.0, 1.0, 1.0]);
+    let mut s = scene(device, queue);
+    let box_h = s.make_box(device, queue, [1.0, 1.0, 1.0, 1.0]);
 
     assert_eq!(s.anim_clip(box_h), -1, "a box reported playing clip 0");
     assert_eq!(s.anim_speed(box_h), -1.0, "a box reported a playback rate");
@@ -247,7 +249,7 @@ fn a_primitive_handle_is_not_playing_clip_zero() {
 
     // And a real model answers all of them for real, so the test is not passing
     // by everything being -1 everywhere.
-    let h = s.add_model(&device, &queue, rig());
+    let h = s.add_model(device, queue, rig());
     s.anim_play(h, 1, true, 2.0, 0.0);
     s.anim_update(h, 0.1);
     assert_eq!(s.anim_clip(h), 1);
@@ -265,7 +267,7 @@ fn a_clip_duration_of_zero_means_a_clip_that_is_zero_long() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
+    let mut s = scene(device, queue);
     let mut m = rig();
     m.clips.push(Clip {
         name: "single_frame".into(),
@@ -273,7 +275,7 @@ fn a_clip_duration_of_zero_means_a_clip_that_is_zero_long() {
         channels: Vec::new(),
         root: None,
     });
-    let h = s.add_model(&device, &queue, m);
+    let h = s.add_model(device, queue, m);
 
     assert_eq!(s.clip_duration(h, 0), 1.0);
     assert_eq!(s.clip_duration(h, 1), 2.0);
@@ -288,7 +290,7 @@ fn a_clip_duration_of_zero_means_a_clip_that_is_zero_long() {
         "an index the model does not have answered like a real clip"
     );
     assert_eq!(s.clip_duration(h, -1), -1.0);
-    let box_h = s.make_box(&device, &queue, [1.0; 4]);
+    let box_h = s.make_box(device, queue, [1.0; 4]);
     assert_eq!(s.clip_duration(box_h, 0), -1.0);
 }
 
@@ -303,8 +305,8 @@ fn a_joint_the_rig_does_not_have_is_refused() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
 
     assert!(s.joint_pos(h, 0).is_some(), "the control: joint 0 exists");
     assert_eq!(s.joint_pos(h, JOINTS as i64), None);
@@ -344,8 +346,8 @@ fn the_ninth_pose_override_moves_its_bone() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
     let target = 12; // well past the old cap of 8
     let before = s.joint_pos(h, target as i64 + 1).unwrap();
     for j in 0..=target {
@@ -383,8 +385,8 @@ fn hide_joint_reaches_past_sixty_four_and_refuses_past_the_rig() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
-    let h = s.add_model(&device, &queue, rig());
+    let mut s = scene(device, queue);
+    let h = s.add_model(device, queue, rig());
     // 64..70 exist on this rig and must be hideable.
     let n = s.refusals();
     for j in 64..JOINTS as i64 {
@@ -412,7 +414,7 @@ fn a_point_behind_the_camera_has_no_screen_coordinate() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let mut s = scene(&device, &queue);
+    let mut s = scene(device, queue);
     s.set_camera(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 60.0);
 
     // In front, centred: a real coordinate, and on screen.

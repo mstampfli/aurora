@@ -18,13 +18,13 @@
 //!    on reporting the window size - two sources of truth for the frame size,
 //!    disagreeing, with nothing to say so.
 
-use aurora_render3d::{headless_device, PostFxParams, Scene, Vec3};
+use aurora_render3d::{shared_headless_device, PostFxParams, Scene, Vec3};
 
 /// A GPU, or a loud failure. Never a silent early return: a test that skips is a
 /// test that passes by not looking, and this workspace has already paid for that
 /// once (eight fixture tests that returned early and reported ok for months).
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    match headless_device() {
+fn device() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+    match shared_headless_device() {
         Some(d) => Some(d),
         None if std::env::var("AURORA_SKIP_GPU_TESTS").as_deref() == Ok("1") => None,
         None => panic!(
@@ -74,7 +74,7 @@ fn a_capture_composites_every_post_process_pass() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let (mut s, b) = scene(&device, &queue);
+    let (mut s, b) = scene(device, queue);
     // `draw` takes the handle the box was registered under.
     let draw = |s: &mut Scene, device: &wgpu::Device, queue: &wgpu::Queue| {
         s.begin();
@@ -83,7 +83,7 @@ fn a_capture_composites_every_post_process_pass() {
     };
 
     *s.postfx_mut() = PostFxParams::default();
-    let plain = draw(&mut s, &device, &queue);
+    let plain = draw(&mut s, device, queue);
 
     // Each pass, alone, must change the picture.
     let cases: [(&str, PostFxParams); 4] = [
@@ -119,7 +119,7 @@ fn a_capture_composites_every_post_process_pass() {
     ];
     for (what, params) in cases {
         *s.postfx_mut() = params;
-        let with = draw(&mut s, &device, &queue);
+        let with = draw(&mut s, device, queue);
         let d = diff(&plain, &with);
         assert!(
             d > 0.5,
@@ -135,7 +135,7 @@ fn a_capture_composites_every_post_process_pass() {
         blur: 12.0,
         ..Default::default()
     };
-    let blurred = draw(&mut s, &device, &queue);
+    let blurred = draw(&mut s, device, queue);
     assert!(
         diff(&plain, &blurred) > 0.5,
         "the paused/menu blur is not composited into a capture"
@@ -154,7 +154,7 @@ fn a_capture_does_not_resize_the_scene_it_captured() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let (mut s, b) = scene(&device, &queue);
+    let (mut s, b) = scene(device, queue);
     let probe = Vec3::new(0.4, 0.25, 0.0);
 
     let before = s.project(probe);
@@ -162,9 +162,9 @@ fn a_capture_does_not_resize_the_scene_it_captured() {
 
     // Capture at a DIFFERENT size, twice over, and at a wildly different aspect
     // so a leaked resize could not coincidentally agree.
-    let _ = capture(&mut s, &device, &queue, b);
-    let _ = s.capture(&device, &queue, 640, 360, None);
-    let _ = s.capture(&device, &queue, 1280, 200, None);
+    let _ = capture(&mut s, device, queue, b);
+    let _ = s.capture(device, queue, 640, 360, None);
+    let _ = s.capture(device, queue, 1280, 200, None);
 
     let after = s.project(probe);
     assert_eq!(
@@ -179,9 +179,9 @@ fn a_capture_is_the_size_it_was_asked_for() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let (mut s, _) = scene(&device, &queue);
-    let px = s.capture(&device, &queue, 128, 32, None);
+    let (mut s, _) = scene(device, queue);
+    let px = s.capture(device, queue, 128, 32, None);
     assert_eq!(px.len(), 128 * 32 * 4, "a capture came back the wrong size");
-    let px = s.capture(&device, &queue, W, H, None);
+    let px = s.capture(device, queue, W, H, None);
     assert_eq!(px.len(), (W * H * 4) as usize);
 }

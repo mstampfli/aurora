@@ -133,6 +133,29 @@ pub fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     Some((device, queue))
 }
 
+/// THE headless GPU the tests share, created at most once per process.
+///
+/// [`headless_device`] builds a NEW device every call, and the test suite had
+/// five copies of a helper that called it once per test. Rust runs the tests in
+/// a binary in parallel, so `anim_contract`'s twelve tests asked the driver for
+/// twelve devices at once, and `tonemap` asked for three per test and dropped
+/// them again between calls.
+///
+/// That is not a hypothetical: the suite died with SIGSEGV inside the driver,
+/// and this machine went down with it. Device creation is the operation drivers
+/// are least willing to have raced - the crate already said so, in the note on
+/// the crate-private `gpu_guard` that unit tests use and integration tests
+/// cannot reach.
+///
+/// So: one device, handed out by reference, created behind a `OnceLock`. Tests
+/// may still run in parallel - sharing a device is what wgpu is built for; it is
+/// CREATING several at once that is not.
+pub fn shared_headless_device() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+    static GPU: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
+        std::sync::OnceLock::new();
+    GPU.get_or_init(headless_device).as_ref()
+}
+
 /// Render the renderer's queued draws into a fresh offscreen `Rgba8Unorm`
 /// texture and read the pixels back (tight `w*h*4` bytes). For tests/tools.
 /// A camera's vertical field of view in radians, clamped away from the
@@ -316,14 +339,14 @@ mod tests {
     #[test]
     fn renders_a_lit_depth_tested_cube() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             eprintln!("no GPU adapter - skipping 3D render test");
             return;
         };
         let (w, h) = (96u32, 96u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let red = r.add_material(&device, &queue, &MaterialDesc::flat([0.9, 0.1, 0.1, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let red = r.add_material(device, queue, &MaterialDesc::flat([0.9, 0.1, 0.1, 1.0]));
 
         let view = look_at(Vec3::new(3.0, 2.5, 4.0), Vec3::ZERO, Vec3::Y);
         let proj = perspective(60f32.to_radians(), w as f32 / h as f32, 0.1, 100.0);
@@ -332,7 +355,7 @@ mod tests {
 
         r.begin();
         r.draw(cube, red, Mat4::IDENTITY, None);
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
 
         // The cube fills the center; that pixel must be a lit red, not the black
         // clear color.
@@ -350,15 +373,15 @@ mod tests {
     #[test]
     fn emissive_material_glows_without_lights() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (48u32, 48u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let cube = r.add_mesh(&device, &MeshData::cube());
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let cube = r.add_mesh(device, &MeshData::cube());
         let glow = r.add_material(
-            &device,
-            &queue,
+            device,
+            queue,
             &MaterialDesc {
                 base_color: [0.0, 0.0, 0.0, 1.0],
                 metallic: 0.0,
@@ -379,7 +402,7 @@ mod tests {
         r.set_light(Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO, 0.0);
         r.begin();
         r.draw(cube, glow, Mat4::IDENTITY, None);
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         let c = px(&img, w, w / 2, h / 2);
         assert!(
             c[1] > 150 && c[0] < 60,
@@ -390,13 +413,13 @@ mod tests {
     #[test]
     fn point_light_illuminates_an_unlit_scene() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (48u32, 48u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let white = r.add_material(&device, &queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let white = r.add_material(device, queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
         let view = look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
         r.set_camera(
             perspective(60f32.to_radians(), 1.0, 0.1, 100.0) * view,
@@ -407,7 +430,7 @@ mod tests {
         r.add_point_light(Vec3::new(0.0, 0.0, 3.0), Vec3::ONE, 20.0, 5.0);
         r.begin();
         r.draw(cube, white, Mat4::IDENTITY, None);
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         let c = px(&img, w, w / 2, h / 2);
         assert!(
             c[0] > 40,
@@ -418,14 +441,14 @@ mod tests {
     #[test]
     fn ssao_darkens_creases() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (96u32, 96u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let plane = r.add_mesh(&device, &MeshData::plane(20.0, 1.0));
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let white = r.add_material(&device, &queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let plane = r.add_mesh(device, &MeshData::plane(20.0, 1.0));
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let white = r.add_material(device, queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
         r.set_camera(
             perspective(55f32.to_radians(), 1.0, 0.1, 100.0)
                 * look_at(Vec3::new(4.0, 5.0, 6.0), Vec3::new(0.0, 0.5, 0.0), Vec3::Y),
@@ -451,10 +474,10 @@ mod tests {
         };
         r.set_ssao(true);
         scene(&mut r);
-        let with = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let with = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         r.set_ssao(false);
         scene(&mut r);
-        let without = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let without = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         let (a, b) = (luma(&with), luma(&without));
         assert!(
             a < b,
@@ -469,14 +492,14 @@ mod tests {
     #[test]
     fn point_light_casts_a_shadow() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (96u32, 96u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let plane = r.add_mesh(&device, &MeshData::plane(30.0, 1.0));
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let white = r.add_material(&device, &queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let plane = r.add_mesh(device, &MeshData::plane(30.0, 1.0));
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let white = r.add_material(device, queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
         r.set_camera(
             perspective(60f32.to_radians(), 1.0, 0.1, 100.0)
                 * look_at(Vec3::new(6.0, 5.0, 6.0), Vec3::new(0.0, 0.5, 0.0), Vec3::Y),
@@ -506,10 +529,10 @@ mod tests {
 
         r.set_point_shadows(true);
         scene(&mut r);
-        let with = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let with = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         r.set_point_shadows(false);
         scene(&mut r);
-        let without = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let without = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
 
         let (a, b) = (luma(&with), luma(&without));
         assert!(
@@ -531,14 +554,14 @@ mod tests {
     #[test]
     fn shadows_darken_the_scene() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (96u32, 96u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let plane = r.add_mesh(&device, &MeshData::plane(20.0, 1.0));
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let white = r.add_material(&device, &queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let plane = r.add_mesh(device, &MeshData::plane(20.0, 1.0));
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let white = r.add_material(device, queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
         let view = look_at(Vec3::new(4.0, 6.0, 8.0), Vec3::new(0.0, 0.5, 0.0), Vec3::Y);
         r.set_camera(
             perspective(55f32.to_radians(), 1.0, 0.1, 200.0) * view,
@@ -565,10 +588,10 @@ mod tests {
 
         r.set_shadows(true);
         draw_scene(&mut r);
-        let with = render_offscreen(&mut r, &device, &queue, w, h, [0.1, 0.1, 0.12, 1.0]);
+        let with = render_offscreen(&mut r, device, queue, w, h, [0.1, 0.1, 0.12, 1.0]);
         r.set_shadows(false);
         draw_scene(&mut r);
-        let without = render_offscreen(&mut r, &device, &queue, w, h, [0.1, 0.1, 0.12, 1.0]);
+        let without = render_offscreen(&mut r, device, queue, w, h, [0.1, 0.1, 0.12, 1.0]);
 
         // The only difference between the two renders is the shadow map, so the
         // entire luma drop is the cast shadow.
@@ -583,15 +606,15 @@ mod tests {
     #[test]
     fn msaa_renders_and_resolves() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (64u32, 64u32);
         // 4x MSAA: render() uses a multisampled target and resolves into the
         // single-sample offscreen texture.
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 4);
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let red = r.add_material(&device, &queue, &MaterialDesc::flat([0.9, 0.1, 0.1, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 4);
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let red = r.add_material(device, queue, &MaterialDesc::flat([0.9, 0.1, 0.1, 1.0]));
         let view = look_at(Vec3::new(2.5, 2.0, 3.0), Vec3::ZERO, Vec3::Y);
         r.set_camera(
             perspective(60f32.to_radians(), 1.0, 0.1, 100.0) * view,
@@ -600,7 +623,7 @@ mod tests {
         r.set_light(Vec3::new(0.5, 1.0, 0.4), Vec3::ONE, 0.2);
         r.begin();
         r.draw(cube, red, Mat4::IDENTITY, None);
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         let c = px(&img, w, w / 2, h / 2);
         assert!(
             c[0] > 32 && c[0] > c[2],
@@ -611,16 +634,16 @@ mod tests {
     #[test]
     fn metallic_surface_reflects_the_sky() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (64u32, 64u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let sphere = r.add_mesh(&device, &MeshData::sphere(1.0, 32));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let sphere = r.add_mesh(device, &MeshData::sphere(1.0, 32));
         // A polished metal: it has no diffuse, so its color is the reflected sky.
         let metal = r.add_material(
-            &device,
-            &queue,
+            device,
+            queue,
             &MaterialDesc {
                 base_color: [0.6, 0.6, 0.6, 1.0],
                 metallic: 1.0,
@@ -642,7 +665,7 @@ mod tests {
         r.set_light(Vec3::new(0.0, 1.0, 0.2), Vec3::splat(0.05), 1.6);
         r.begin();
         r.draw(sphere, metal, Mat4::IDENTITY, None);
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         let c = px(&img, w, w / 2, h / 2);
         assert!(
             c[2] > c[0] + 15,
@@ -653,11 +676,11 @@ mod tests {
     #[test]
     fn skybox_fills_the_background() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (64u32, 64u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
         let view = look_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.2, -1.0), Vec3::Y);
         r.set_camera(
             perspective(70f32.to_radians(), 1.0, 0.1, 100.0) * view,
@@ -667,7 +690,7 @@ mod tests {
         r.begin();
         // No geometry: the whole frame is sky. Clear color is red so we can tell
         // the sky actually drew over it.
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [1.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [1.0, 0.0, 0.0, 1.0]);
         let top = px(&img, w, w / 2, 2);
         assert!(
             top[2] > top[0],
@@ -679,13 +702,13 @@ mod tests {
     #[test]
     fn gpu_instancing_draws_many_in_one_call() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (64u32, 64u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let red = r.add_material(&device, &queue, &MaterialDesc::flat([0.9, 0.2, 0.2, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let red = r.add_material(device, queue, &MaterialDesc::flat([0.9, 0.2, 0.2, 1.0]));
         r.set_camera(
             perspective(60f32.to_radians(), 1.0, 0.1, 100.0)
                 * look_at(Vec3::new(0.0, 1.0, 8.0), Vec3::ZERO, Vec3::Y),
@@ -709,7 +732,7 @@ mod tests {
             ),
         ];
         r.draw_instanced(cube, red, insts);
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         // The center and both flanking instances should be lit red.
         assert!(
             px(&img, w, w / 2, h / 2)[0] > 32,
@@ -725,13 +748,13 @@ mod tests {
     #[test]
     fn frustum_culls_offscreen_draws() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (48u32, 48u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let white = r.add_material(&device, &queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let white = r.add_material(device, queue, &MaterialDesc::flat([1.0, 1.0, 1.0, 1.0]));
         r.set_camera(
             perspective(60f32.to_radians(), 1.0, 0.1, 100.0)
                 * look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y),
@@ -751,7 +774,7 @@ mod tests {
         };
         r.set_frustum_cull(true);
         draw(&mut r);
-        let _ = render_offscreen(&mut r, &device, &queue, w, h, [0.0; 4]);
+        let _ = render_offscreen(&mut r, device, queue, w, h, [0.0; 4]);
         assert_eq!(
             r.last_drawn(),
             1,
@@ -760,18 +783,18 @@ mod tests {
 
         r.set_frustum_cull(false);
         draw(&mut r);
-        let _ = render_offscreen(&mut r, &device, &queue, w, h, [0.0; 4]);
+        let _ = render_offscreen(&mut r, device, queue, w, h, [0.0; 4]);
         assert_eq!(r.last_drawn(), 2, "with culling off, both draws issue");
     }
 
     #[test]
     fn debug_lines_draw() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (48u32, 48u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
         r.set_camera(
             perspective(60f32.to_radians(), 1.0, 0.1, 100.0)
                 * look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y),
@@ -783,14 +806,14 @@ mod tests {
                 .sum()
         };
         r.begin();
-        let blank = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let blank = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         r.begin();
         r.debug_line(
             Vec3::new(-3.0, 0.0, 0.0),
             Vec3::new(3.0, 0.0, 0.0),
             Vec3::new(1.0, 1.0, 1.0),
         );
-        let withln = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let withln = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         assert!(
             luma(&withln) > luma(&blank) + 100,
             "a debug line should add bright pixels"
@@ -800,15 +823,15 @@ mod tests {
     #[test]
     fn billboard_quad_renders_unlit() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (48u32, 48u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let quad = r.add_mesh(&device, &MeshData::quad());
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let quad = r.add_mesh(device, &MeshData::quad());
         let green = r.add_material(
-            &device,
-            &queue,
+            device,
+            queue,
             &MaterialDesc {
                 base_color: [0.0, 0.0, 0.0, 1.0],
                 metallic: 0.0,
@@ -829,7 +852,7 @@ mod tests {
         r.set_light(Vec3::Y, Vec3::ZERO, 0.0); // no lighting; emissive only
         r.begin();
         r.draw(quad, green, Mat4::from_scale(Vec3::splat(2.0)), None);
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         let c = px(&img, w, w / 2, h / 2);
         assert!(
             c[1] > 150 && c[0] < 60,
@@ -934,13 +957,13 @@ mod tests {
     #[test]
     fn gpu_skinning_applies_joint_matrix() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (64u32, 64u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let red = r.add_material(&device, &queue, &MaterialDesc::flat([1.0, 0.2, 0.2, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let red = r.add_material(device, queue, &MaterialDesc::flat([1.0, 0.2, 0.2, 1.0]));
         let view = look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::Y);
         r.set_camera(
             perspective(60f32.to_radians(), 1.0, 0.1, 100.0) * view,
@@ -956,7 +979,7 @@ mod tests {
             Mat4::IDENTITY,
             Some(std::sync::Arc::new(vec![Mat4::IDENTITY])),
         );
-        let lit = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let lit = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         assert!(
             px(&lit, w, w / 2, h / 2)[0] > 60,
             "identity-skinned cube should render"
@@ -974,7 +997,7 @@ mod tests {
                 0.0001,
             ))])),
         );
-        let collapsed = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let collapsed = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
         assert!(
             px(&collapsed, w, w / 2, h / 2)[0] < 20,
             "collapsed-skin cube should vanish"
@@ -984,14 +1007,14 @@ mod tests {
     #[test]
     fn depth_test_occludes_far_cube() {
         let _g = guard();
-        let Some((device, queue)) = headless_device() else {
+        let Some((device, queue)) = shared_headless_device() else {
             return;
         };
         let (w, h) = (64u32, 64u32);
-        let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
-        let cube = r.add_mesh(&device, &MeshData::cube());
-        let near_red = r.add_material(&device, &queue, &MaterialDesc::flat([1.0, 0.0, 0.0, 1.0]));
-        let far_green = r.add_material(&device, &queue, &MaterialDesc::flat([0.0, 1.0, 0.0, 1.0]));
+        let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+        let cube = r.add_mesh(device, &MeshData::cube());
+        let near_red = r.add_material(device, queue, &MaterialDesc::flat([1.0, 0.0, 0.0, 1.0]));
+        let far_green = r.add_material(device, queue, &MaterialDesc::flat([0.0, 1.0, 0.0, 1.0]));
 
         let view = look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::Y);
         let proj = perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
@@ -1013,7 +1036,7 @@ mod tests {
             Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)) * Mat4::from_scale(Vec3::splat(0.8)),
             None,
         );
-        let img = render_offscreen(&mut r, &device, &queue, w, h, [0.0, 0.0, 0.0, 1.0]);
+        let img = render_offscreen(&mut r, device, queue, w, h, [0.0, 0.0, 0.0, 1.0]);
 
         let c = px(&img, w, w / 2, h / 2);
         assert!(

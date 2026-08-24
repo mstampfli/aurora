@@ -10,7 +10,7 @@
 //! when that is unset. Writes the frame it judged to `AURORA_TEST_FRAME_DIR`
 //! when that is set, so a human can look at what the assertions saw.
 
-use aurora_render3d::{headless_device, render_offscreen, Scene, Vec3};
+use aurora_render3d::{render_offscreen, shared_headless_device, Scene, Vec3};
 
 const SLOTS: &[&str] = &[
     "Head",
@@ -48,13 +48,13 @@ fn eleven_modular_parts_render_as_one_body() {
     let Some(dir) = aurora_fixtures::dir() else {
         return;
     };
-    let Some((device, queue)) = headless_device() else {
+    let Some((device, queue)) = shared_headless_device() else {
         eprintln!("no GPU adapter - skipping the modular character render");
         return;
     };
 
     let (w, h) = (256u32, 384u32);
-    let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+    let mut scene = Scene::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
     scene.set_clear(CLEAR[0], CLEAR[1], CLEAR[2]);
     // Lit from in front and slightly above, like an asset review rather than a
     // level: a front-facing chest under an overhead key sits at pure ambient and
@@ -70,8 +70,8 @@ fn eleven_modular_parts_render_as_one_body() {
     }
 
     let host = scene.load_model(
-        &device,
-        &queue,
+        device,
+        queue,
         &format!("{}/SK_Character_Male_King.fbx", dir.display()),
     );
     assert!(host >= 0, "host failed to load");
@@ -79,7 +79,7 @@ fn eleven_modular_parts_render_as_one_body() {
     // Control: the detector must see an empty frame as empty, or the real
     // assertion below passes vacuously.
     scene.begin();
-    let empty = render_offscreen(&mut scene.renderer, &device, &queue, w, h, CLEAR);
+    let empty = render_offscreen(&mut scene.renderer, device, queue, w, h, CLEAR);
     assert_eq!(
         empty.chunks_exact(4).filter(|p| is_background(p)).count(),
         (w * h) as usize,
@@ -89,8 +89,8 @@ fn eleven_modular_parts_render_as_one_body() {
     let mut parts = Vec::new();
     for slot in SLOTS {
         let p = scene.load_part(
-            &device,
-            &queue,
+            device,
+            queue,
             &format!("{}/modular/SK_Chr_{slot}_Male_00.fbx", dir.display()),
             host,
         );
@@ -103,7 +103,7 @@ fn eleven_modular_parts_render_as_one_body() {
     for part in &parts {
         scene.draw_skinned(*part, host, glam::Mat4::IDENTITY);
     }
-    let img = render_offscreen(&mut scene.renderer, &device, &queue, w, h, CLEAR);
+    let img = render_offscreen(&mut scene.renderer, device, queue, w, h, CLEAR);
 
     if let Ok(out) = std::env::var("AURORA_TEST_FRAME_DIR") {
         write_png(&out, "modular_character.ppm", &img, w, h);
@@ -175,13 +175,13 @@ fn a_character_plays_a_retargeted_sword_clip() {
     let Some(dir) = aurora_fixtures::dir() else {
         return;
     };
-    let Some((device, queue)) = headless_device() else {
+    let Some((device, queue)) = shared_headless_device() else {
         eprintln!("no GPU adapter - skipping the animated character render");
         return;
     };
 
     let (w, h) = (256u32, 384u32);
-    let mut scene = Scene::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+    let mut scene = Scene::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
     scene.set_clear(CLEAR[0], CLEAR[1], CLEAR[2]);
     scene.set_light(Vec3::new(0.3, 0.5, 1.0), Vec3::ONE, 0.5);
     scene.set_camera(Vec3::new(0.0, 1.0, 3.2), Vec3::new(0.0, 0.9, 0.0), 45.0);
@@ -190,8 +190,8 @@ fn a_character_plays_a_retargeted_sword_clip() {
     }
 
     let hero = scene.load_character(
-        &device,
-        &queue,
+        device,
+        queue,
         &format!("{}/SK_Character_Male_King.fbx", dir.display()),
         &[(
             &format!(
@@ -210,7 +210,7 @@ fn a_character_plays_a_retargeted_sword_clip() {
     // nothing" from "nothing is being drawn".
     scene.begin();
     scene.draw(hero, glam::Mat4::IDENTITY);
-    let rest = render_offscreen(&mut scene.renderer, &device, &queue, w, h, CLEAR);
+    let rest = render_offscreen(&mut scene.renderer, device, queue, w, h, CLEAR);
     if let Ok(out) = std::env::var("AURORA_TEST_FRAME_DIR") {
         write_png(&out, "swing_rest.ppm", &rest, w, h);
     }
@@ -244,7 +244,7 @@ fn a_character_plays_a_retargeted_sword_clip() {
         }
         scene.begin();
         scene.draw(hero, glam::Mat4::IDENTITY);
-        let img = render_offscreen(&mut scene.renderer, &device, &queue, w, h, CLEAR);
+        let img = render_offscreen(&mut scene.renderer, device, queue, w, h, CLEAR);
 
         if let Ok(out) = std::env::var("AURORA_TEST_FRAME_DIR") {
             write_png(&out, &format!("swing_{step}.ppm"), &img, w, h);
