@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::mesh::{MeshData, Vertex};
 use crate::model::{Channel, Clip, Interp, Joint, Model, Path, Primitive, Skeleton, Tex};
@@ -312,20 +312,20 @@ fn build_primitives(scene: &ufbx::Scene, joint_of: &JointIndex, dir: &FsPath) ->
             }
             data.compute_tangents();
             let material = mesh.materials.get(i).map(|m| &**m);
-            let (base_color, texture) = material_of(material, dir);
+            let mat = material_of(material, dir);
             out.push(Primitive {
                 mesh: data,
                 material: material
                     .map(|m| m.element.name.to_string())
                     .unwrap_or_default(),
-                base_color,
-                metallic: 0.0,
-                roughness: 0.9,
-                emissive: [0.0; 3],
-                texture,
-                normal_tex: None,
-                mr_tex: None,
-                emissive_tex: None,
+                base_color: mat.base_color,
+                metallic: mat.metallic,
+                roughness: mat.roughness,
+                emissive: mat.emissive,
+                texture: mat.texture,
+                normal_tex: mat.normal_tex,
+                mr_tex: mat.mr_tex,
+                emissive_tex: mat.emissive_tex,
                 skinned,
             });
         }
@@ -506,46 +506,248 @@ fn build_clips(scene: &ufbx::Scene, joint_of: &JointIndex) -> Vec<Clip> {
     clips
 }
 
-/// Base colour and base-colour texture for one material.
-fn material_of(material: Option<&ufbx::Material>, dir: &FsPath) -> ([f32; 4], Option<Tex>) {
+/// Every material channel Aurora's renderer can express, read from one FBX
+/// material. Mirrors the material half of [`Primitive`], so filling one fills
+/// the other with nothing left over.
+///
+/// The defaults are what a material that says nothing gets: a mid grey that is
+/// fully dielectric and fairly rough. They are also exactly what this importer
+/// used to hardcode for EVERY material, and that is why they are kept - a
+/// stylised pack authored as plain Lambert/Phong genuinely carries no metalness
+/// and no roughness, so falling back here is the correct reading of that file
+/// rather than data lost on the way in.
+struct MaterialInfo {
+    base_color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    emissive: [f32; 3],
+    texture: Option<Tex>,
+    normal_tex: Option<Tex>,
+    mr_tex: Option<Tex>,
+    emissive_tex: Option<Tex>,
+}
+
+impl Default for MaterialInfo {
+    fn default() -> Self {
+        MaterialInfo {
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            metallic: 0.0,
+            roughness: 0.9,
+            emissive: [0.0; 3],
+            texture: None,
+            normal_tex: None,
+            mr_tex: None,
+            emissive_tex: None,
+        }
+    }
+}
+
+/// Does this map carry anything at all - a constant, a texture, or both?
+///
+/// `feature_disabled` is the artist switching the whole feature off in the DCC.
+/// A map behind a disabled feature still holds whatever value it was last given,
+/// so reading it would apply a channel the file explicitly says is not there.
+fn map_present(map: &ufbx::MaterialMap) -> bool {
+    !map.feature_disabled && (map.has_value || map.texture.is_some())
+}
+
+/// The constant a material map carries, or `None` when it carries none.
+fn map_value(map: &ufbx::MaterialMap) -> Option<Vec4> {
+    if !map.has_value || map.feature_disabled {
+        return None;
+    }
+    Some(Vec4::new(
+        map.value_vec4.x as f32,
+        map.value_vec4.y as f32,
+        map.value_vec4.z as f32,
+        map.value_vec4.w as f32,
+    ))
+}
+
+/// The texture a material map is driven by, decoded, or `None`.
+///
+/// `texture_enabled` is the per-map switch and `feature_disabled` the
+/// per-feature one; both have to hold, or the map is bound in the file but muted
+/// and binding it anyway renders something the artist turned off.
+fn map_texture(map: &ufbx::MaterialMap, dir: &FsPath) -> Option<Tex> {
+    if map.feature_disabled || !map.texture_enabled {
+        return None;
+    }
+    load_texture(map.texture.as_deref()?, dir)
+}
+
+/// Read every channel of one FBX material.
+///
+/// FBX's OWN material model is Lambert/Phong and has no notion of metalness,
+/// which is where "FBX cannot carry PBR" comes from. No modern DCC uses it.
+/// They write PBR as extra shader properties, and ufbx normalises thirteen
+/// shader dialects - Arnold Standard Surface, 3ds Max Physical, Max PBR
+/// metal/rough and spec/gloss, glTF, OpenPBR, OSL, Blender - into the single
+/// `pbr` struct read here. So the metalness of an FBX exported from Max is
+/// available exactly the way it is from a glTF, and every channel below is read
+/// rather than assumed absent. What a file genuinely does not have still falls
+/// back to [`MaterialInfo::default`].
+fn material_of(material: Option<&ufbx::Material>, dir: &FsPath) -> MaterialInfo {
     let Some(m) = material else {
-        return ([0.8, 0.8, 0.8, 1.0], None);
+        return MaterialInfo::default();
     };
+    let d = MaterialInfo::default();
 
     // Prefer the PBR interpretation; fall back to the classic FBX Lambert/Phong
     // diffuse, which is all an older export carries.
-    let map = if m.pbr.base_color.has_value {
-        Some(&m.pbr.base_color)
-    } else if m.fbx.diffuse_color.has_value {
-        Some(&m.fbx.diffuse_color)
-    } else {
-        None
-    };
-    let base_color = map
-        .map(|c| {
-            [
-                c.value_vec4.x as f32,
-                c.value_vec4.y as f32,
-                c.value_vec4.z as f32,
-                1.0,
-            ]
-        })
-        .unwrap_or([0.8, 0.8, 0.8, 1.0]);
+    //
+    // `base_factor` is FBX's `DiffuseFactor`, and the FBX material model DEFINES
+    // diffuse as `DiffuseColor * DiffuseFactor` - the factor is part of the
+    // colour, not a separate effect. So it is folded in, because that is what
+    // the file says the colour IS. Worth knowing what that means in practice:
+    // every Synty material ships 0.8, so 2372 of the 2979 primitives in the
+    // staged library read a fifth darker than an importer that ignores the
+    // factor. That is the art's authored value, not a tint applied here.
+    //
+    // A material that omits the factor means 1.0. Defaulting it to 0 would black
+    // out every model that never mentions it.
+    let factor = map_value(&m.pbr.base_factor).map(|v| v.x).unwrap_or(1.0);
+    let rgb = map_value(&m.pbr.base_color)
+        .or_else(|| map_value(&m.fbx.diffuse_color))
+        .map(|v| [v.x * factor, v.y * factor, v.z * factor])
+        .unwrap_or([d.base_color[0], d.base_color[1], d.base_color[2]]);
 
-    let tex = map
-        .and_then(|c| c.texture.as_deref())
+    // Opacity is FBX's alpha. glTF carries alpha in the base-colour factor's
+    // `w`, so reading it here is what lets a transparent material survive
+    // identically from either format.
+    let alpha = map_value(&m.pbr.opacity)
+        .map(|v| v.x.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let base_color = [rgb[0], rgb[1], rgb[2], alpha];
+
+    let texture = map_texture(&m.pbr.base_color, dir)
+        .or_else(|| map_texture(&m.fbx.diffuse_color, dir))
         .or_else(|| {
+            // Some exports bind the atlas through a property ufbx does not map
+            // onto base colour, so the last resort is the property's name.
             m.textures
                 .iter()
                 .find(|t| {
                     let p = &*t.material_prop;
                     p == "DiffuseColor" || p == "BaseColor"
                 })
-                .map(|t| &*t.texture)
-        })
-        .and_then(|t| load_texture(t, dir));
+                .and_then(|t| {
+                    let tex: &ufbx::Texture = &t.texture;
+                    load_texture(tex, dir)
+                })
+        });
 
-    (base_color, tex)
+    let metallic = map_value(&m.pbr.metalness)
+        .map(|v| v.x)
+        .unwrap_or(d.metallic);
+
+    // Roughness has three spellings across the dialects ufbx unifies, and ufbx
+    // does NOT fold them together:
+    //   - a roughness map, the common case;
+    //   - a roughness map that actually holds GLOSSINESS, flagged by the
+    //     `roughness_as_glossiness` feature (spec/gloss workflows);
+    //   - a separate `glossiness` map, which some shaders fill instead.
+    // Gloss is the complement of roughness, so both gloss spellings invert.
+    // Reading only the first would import every spec/gloss asset MIRRORED: a
+    // polished blade would arrive as the roughest surface in the scene, and it
+    // would read as a lighting bug rather than an import one.
+    let gloss_in_roughness = m.features.roughness_as_glossiness.enabled;
+    let rough_src = if map_present(&m.pbr.roughness) {
+        Some((&m.pbr.roughness, gloss_in_roughness))
+    } else if map_present(&m.pbr.glossiness) {
+        Some((&m.pbr.glossiness, true))
+    } else {
+        None
+    };
+    let roughness = rough_src
+        .and_then(|(map, is_gloss)| map_value(map).map(|v| if is_gloss { 1.0 - v.x } else { v.x }))
+        .unwrap_or(d.roughness);
+
+    // `emission_factor` scales `emission_color`, the same relationship
+    // `base_factor` has to `base_color`.
+    let em_factor = map_value(&m.pbr.emission_factor)
+        .map(|v| v.x)
+        .unwrap_or(1.0);
+    let emissive = map_value(&m.pbr.emission_color)
+        .map(|v| [v.x * em_factor, v.y * em_factor, v.z * em_factor])
+        .unwrap_or(d.emissive);
+
+    let mr_tex = pack_mr(
+        rough_src.and_then(|(map, is_gloss)| map_texture(map, dir).map(|t| (t, is_gloss))),
+        map_texture(&m.pbr.metalness, dir),
+    );
+
+    MaterialInfo {
+        base_color,
+        metallic,
+        roughness,
+        emissive,
+        texture,
+        normal_tex: map_texture(&m.pbr.normal_map, dir),
+        mr_tex,
+        emissive_tex: map_texture(&m.pbr.emission_color, dir),
+    }
+}
+
+/// Pack separate roughness and metalness maps into the one texture the renderer
+/// samples.
+///
+/// This is the single real mismatch between the two formats. glTF ships ONE
+/// metallic-roughness image with roughness in G and metalness in B, and the
+/// shader reads exactly that (`rough * m.g`, `metallic * m.b`). FBX ships two
+/// independent greyscale maps. Packing them here means the runtime keeps one
+/// sampling path for both formats, and the cost lands in `aurorac asset import`
+/// once rather than in every load, because the bake stores the packed result.
+///
+/// A channel with no map is left at 255, never 0, because the shader MULTIPLIES
+/// by it. Zero would silently turn every material carrying only one of the two
+/// maps into perfectly smooth mirror metal.
+fn pack_mr(rough: Option<(Tex, bool)>, metal: Option<Tex>) -> Option<Tex> {
+    fn usable(t: &Tex) -> bool {
+        t.1 > 0 && t.2 > 0 && t.0.len() >= t.1 as usize * t.2 as usize * 4
+    }
+    let rough_tex = rough.as_ref().map(|(t, _)| t).filter(|t| usable(t));
+    let invert = rough.as_ref().map(|(_, g)| *g).unwrap_or(false);
+    let metal_tex = metal.as_ref().filter(|t| usable(t));
+    if rough_tex.is_none() && metal_tex.is_none() {
+        return None;
+    }
+
+    // The two maps are authored independently and need not agree on size, so the
+    // packed image takes the larger of each axis and the smaller map is point
+    // sampled up. Taking the smaller instead would throw away detail the artist
+    // authored into the other one.
+    let w = rough_tex
+        .map_or(1, |t| t.1)
+        .max(metal_tex.map_or(1, |t| t.1));
+    let h = rough_tex
+        .map_or(1, |t| t.2)
+        .max(metal_tex.map_or(1, |t| t.2));
+
+    let mut out = vec![255u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let o = (y * w as usize + x) * 4;
+            if let Some(t) = rough_tex {
+                let v = sample_nearest(t, x, y, w, h);
+                out[o + 1] = if invert { 255 - v } else { v };
+            }
+            if let Some(t) = metal_tex {
+                out[o + 2] = sample_nearest(t, x, y, w, h);
+            }
+        }
+    }
+    Some((out, w, h))
+}
+
+/// Point sample `tex` at position `(x, y)` of a `(w, h)` grid.
+///
+/// A roughness or metalness map is greyscale, so red is the channel to take.
+fn sample_nearest(tex: &Tex, x: usize, y: usize, w: u32, h: u32) -> u8 {
+    let (pixels, tw, th) = tex;
+    let sx = (x as u64 * *tw as u64 / w as u64).min(*tw as u64 - 1) as usize;
+    let sy = (y as u64 * *th as u64 / h as u64).min(*th as u64 - 1) as usize;
+    pixels[(sy * *tw as usize + sx) * 4]
 }
 
 /// How far up from the model file to look for a texture directory.
@@ -619,4 +821,110 @@ fn matrix(m: &ufbx::Matrix) -> Mat4 {
 
 fn vec3(v: ufbx::Vec3) -> Vec3 {
     Vec3::new(v.x as f32, v.y as f32, v.z as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A solid greyscale texture, `n` x `n`, every channel `v`.
+    fn grey(v: u8, n: u32) -> Tex {
+        (vec![v; (n * n) as usize * 4], n, n)
+    }
+
+    fn px(t: &Tex, x: u32, y: u32) -> [u8; 4] {
+        let o = ((y * t.1 + x) * 4) as usize;
+        [t.0[o], t.0[o + 1], t.0[o + 2], t.0[o + 3]]
+    }
+
+    /// The channel assignment has to match what the shader samples exactly -
+    /// `rough * m.g` and `metallic * m.b`. Swapping them produces a scene that
+    /// renders without an error and is wrong everywhere.
+    #[test]
+    fn packing_puts_roughness_in_g_and_metalness_in_b() {
+        let t = pack_mr(Some((grey(60, 2), false)), Some(grey(200, 2))).unwrap();
+        assert_eq!((t.1, t.2), (2, 2));
+        for y in 0..2 {
+            for x in 0..2 {
+                assert_eq!(px(&t, x, y), [255, 60, 200, 255], "at {x},{y}");
+            }
+        }
+    }
+
+    /// The half a material does not author must multiply as IDENTITY, not zero.
+    /// At zero the shader reads every such surface as a perfect mirror, which is
+    /// the failure this default exists to prevent.
+    #[test]
+    fn a_missing_channel_is_white_not_black() {
+        let rough_only = pack_mr(Some((grey(40, 1), false)), None).unwrap();
+        assert_eq!(px(&rough_only, 0, 0), [255, 40, 255, 255]);
+
+        let metal_only = pack_mr(None, Some(grey(90, 1))).unwrap();
+        assert_eq!(px(&metal_only, 0, 0), [255, 255, 90, 255]);
+    }
+
+    #[test]
+    fn no_maps_at_all_is_no_texture() {
+        assert!(pack_mr(None, None).is_none());
+    }
+
+    /// Gloss is the complement of roughness. A spec/gloss source imported
+    /// without this arrives MIRRORED - a polished blade becomes the roughest
+    /// surface in the scene, and it reads as a lighting bug, not an import one.
+    #[test]
+    fn a_glossiness_map_is_inverted_into_roughness() {
+        let t = pack_mr(Some((grey(200, 1), true)), None).unwrap();
+        assert_eq!(px(&t, 0, 0)[1], 55);
+    }
+
+    /// The two maps are authored independently and need not agree on size.
+    #[test]
+    fn mismatched_sizes_take_the_larger_and_point_sample_the_smaller() {
+        // A gradient rather than a constant, so a sampler that ignores the
+        // coordinates cannot pass this by reading the same texel every time.
+        let mut metal = grey(0, 4);
+        for (i, texel) in metal.0.chunks_mut(4).enumerate() {
+            texel[0] = (i * 16) as u8;
+        }
+
+        let t = pack_mr(Some((grey(77, 1), false)), Some(metal)).unwrap();
+        assert_eq!((t.1, t.2), (4, 4));
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let p = px(&t, x, y);
+                assert_eq!(p[1], 77, "roughness at {x},{y}");
+                assert_eq!(p[2], ((y * 4 + x) * 16) as u8, "metalness at {x},{y}");
+            }
+        }
+    }
+
+    /// A corrupt or truncated texture counts as absent. The importer reads whole
+    /// libraries unattended, so one bad image must not take the run down.
+    #[test]
+    fn a_degenerate_map_is_treated_as_missing() {
+        assert!(pack_mr(Some(((vec![], 0, 0), false)), None).is_none());
+        // Claims 4x4 and carries one pixel.
+        assert!(pack_mr(None, Some((vec![1, 2, 3, 4], 4, 4))).is_none());
+    }
+
+    /// A material that says nothing must still import exactly as it did before
+    /// any of the PBR channels were read, because a stylised Lambert/Phong pack
+    /// genuinely carries none of them.
+    #[test]
+    fn a_material_with_nothing_to_say_keeps_the_old_defaults() {
+        let d = MaterialInfo::default();
+        assert_eq!(d.base_color, [0.8, 0.8, 0.8, 1.0]);
+        assert_eq!(d.metallic, 0.0);
+        assert_eq!(d.roughness, 0.9);
+        assert_eq!(d.emissive, [0.0; 3]);
+        assert!(d.texture.is_none());
+        assert!(d.normal_tex.is_none());
+        assert!(d.mr_tex.is_none());
+        assert!(d.emissive_tex.is_none());
+
+        let m = material_of(None, FsPath::new("."));
+        assert_eq!(m.base_color, d.base_color);
+        assert_eq!(m.metallic, d.metallic);
+        assert_eq!(m.roughness, d.roughness);
+    }
 }

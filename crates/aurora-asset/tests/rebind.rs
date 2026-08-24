@@ -324,7 +324,7 @@ fn two_source_joints_cannot_collapse_onto_one_target() {
         sk.joints[1].name = "Rig|spine_01".into();
     }
     let out = m.rebind_skin(&target(), 1e-5);
-    if let Ok(_) = out {
+    if out.is_ok() {
         let v = &m.primitives[0].mesh.vertices;
         assert_ne!(
             (v[0].joints[0], v[0].joints[1]),

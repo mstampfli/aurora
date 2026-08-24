@@ -8,7 +8,14 @@
 //! Prints geometry counts, the bone tree with rest positions, and every clip
 //! with its duration and channel coverage.
 
-use aurora_asset::model::Model;
+use aurora_asset::model::{Model, Tex};
+
+/// A texture's dimensions, or `none`.
+fn dims(t: &Option<Tex>) -> String {
+    t.as_ref()
+        .map(|(_, w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| "none".into())
+}
 
 fn main() {
     let files: Vec<String> = std::env::args().skip(1).collect();
@@ -48,18 +55,32 @@ fn main() {
         for p in &model.primitives {
             let b = p.mesh.bounds();
             println!(
-                "    prim: {:>6} tris  mat={:<28} base_color=[{:.2} {:.2} {:.2}]  bounds y {:.3}..{:.3}  tex={}",
+                "    prim: {:>6} tris  mat={:<28} base_color=[{:.2} {:.2} {:.2} {:.2}]  bounds y {:.3}..{:.3}  tex={}",
                 p.mesh.indices.len() / 3,
                 if p.material.is_empty() { "<none>" } else { &p.material },
                 p.base_color[0],
                 p.base_color[1],
                 p.base_color[2],
+                p.base_color[3],
                 b[1],
                 b[4],
-                p.texture
-                    .as_ref()
-                    .map(|(_, w, h)| format!("{w}x{h}"))
-                    .unwrap_or_else(|| "none".into()),
+                dims(&p.texture),
+            );
+            // The PBR channels, so an import can be checked against the source
+            // MATERIAL rather than inferred from how the model looks once lit.
+            // An FBX that carries none of these is a Lambert/Phong export and
+            // reads as the importer's defaults; one that carries them and still
+            // prints defaults is a reader that dropped them.
+            println!(
+                "            metallic={:.2} roughness={:.2} emissive=[{:.2} {:.2} {:.2}]  normal={} mr={} emissive_tex={}",
+                p.metallic,
+                p.roughness,
+                p.emissive[0],
+                p.emissive[1],
+                p.emissive[2],
+                dims(&p.normal_tex),
+                dims(&p.mr_tex),
+                dims(&p.emissive_tex),
             );
         }
 

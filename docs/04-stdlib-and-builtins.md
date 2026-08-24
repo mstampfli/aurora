@@ -817,7 +817,8 @@ map is correctly two textures.
 
 A frame loop is `while r3d_present() { r3d_begin(); ...camera/draw...; }`. See
 [`examples/shooter3d.aur`](../examples/shooter3d.aur). Materials are physically
-based (metallic/roughness, normal maps, emissive, all read from glTF) with
+based (metallic/roughness, normal maps, emissive, read from glTF and FBX
+alike) with
 image-based lighting + reflections from the sky; the renderer applies 4x MSAA,
 cascaded shadows, and (optionally) SSAO automatically.
 

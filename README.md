@@ -11,7 +11,7 @@ Aurora is opinionated about a small set of things:
 - **The compiler is the engine.** `component`, `system`, and `query` are syntax,
   not a library. `spawn`/`despawn`/`run_systems` are builtins. So are 2D and 3D
   graphics (a GPU renderer with depth, lighting, textures, and skeletal
-  animation), glTF/OBJ model loading, a real-time window, keyboard/mouse input,
+  animation), glTF/FBX/OBJ model loading, a real-time window, keyboard/mouse input,
   audio, networking, 2D/3D physics, and 2D/3D pathfinding. You write a game, not
   glue code.
 - **Parallel systems are proven safe, not hoped safe.** `run_systems()` groups
@@ -96,7 +96,7 @@ renderer does the depth buffer, lighting, textures, and skeletal animation:
 
 ```aurora
 window_open(960, 540)
-let hero = r3d_load_model("hero.glb")   // glTF/GLB/OBJ; or r3d_make_box(r,g,b)
+let hero = r3d_load_model("hero.glb")   // glTF/GLB/FBX/OBJ; or r3d_make_box(r,g,b)
 r3d_anim_play(hero, 0, 1, 1.0, 0.0)     // clip 0, looping, 1x speed, no crossfade
 
 while r3d_present() {
@@ -206,7 +206,7 @@ up to 16 point lights with **omnidirectional shadows**, **SSAO**, a procedural s
 fog, 4x MSAA, transparency, **true GPU instancing**, billboards, debug lines,
 frustum culling, GPU vertex skinning, and **full-screen post effects** (speed
 lines, a directional damage vignette)),
-**glTF/OBJ model loading with skeletal animation and crossfade blending**, a
+**glTF/FBX/OBJ model loading with skeletal animation and crossfade blending**, a
 real-time window with **FPS mouse-look** (cursor capture + raw delta) and a HUD
 overlay, audio (including **3D positional** sound), reliable-UDP netcode plus a
 **game-ready multiplayer layer** (authoritative server, client-side prediction +
