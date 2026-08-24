@@ -819,9 +819,9 @@ A frame loop is `while r3d_present() { r3d_begin(); ...camera/draw...; }`. See
 [`examples/shooter3d.aur`](../examples/shooter3d.aur). Materials are physically
 based (metallic/roughness, normal maps, emissive, read from glTF and FBX
 alike) with
-image-based lighting + reflections from the sky - a cosine-convolved irradiance
-cube for diffuse and a roughness-prefiltered cube for reflections, both baked
-from the sky and rebaked only when it changes. The scene is rendered in HDR and
+image-based lighting + reflections from the sky - nine spherical-harmonic
+coefficients for diffuse irradiance and a roughness-prefiltered cube for
+reflections, both projected from the sky and rebuilt only when it changes. The scene is rendered in HDR and
 resolved through bloom, exposure, an ACES tonemap and the sRGB encode; the
 renderer applies 4x MSAA, cascaded shadows, and (optionally) SSAO
 automatically.

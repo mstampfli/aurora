@@ -579,7 +579,9 @@ impl Renderer3D {
                 // prefiltered specular. They ride in group 4 with the point
                 // shadow cube because both are per-frame environment, bound once
                 // and never per draw.
-                cube_entry(2),
+                // The nine irradiance coefficients, not a cube: irradiance is
+                // low-frequency by construction and nine numbers hold it.
+                uniform_entry(2, wgpu::ShaderStages::FRAGMENT, false, Some(144)),
                 cube_entry(3),
                 samp_entry(4),
             ],
@@ -1226,7 +1228,7 @@ impl Renderer3D {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ibl.irradiance),
+                    resource: ibl.sh_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -2914,6 +2916,7 @@ struct ObjU { model: mat4x4<f32>, normal_mat: mat4x4<f32>, params: vec4<f32>, pa
         // The sky, from its single definition, and the specular chain's top mip
         // index from the single declaration of how many mips there are.
         s.push_str(crate::ibl::SKY_WGSL);
+        s.push_str(crate::ibl::SH_WGSL);
         s.push_str(&spec_mip_wgsl());
         s.push_str(r#"@group(1) @binding(1) var<uniform> joints: Joints;
 
@@ -2928,7 +2931,8 @@ struct MatU { base_color: vec4<f32>, emissive: vec4<f32>, mr: vec4<f32>, flags: 
 @group(3) @binding(1) var ao_samp: sampler;
 @group(4) @binding(0) var pcube: texture_cube<f32>;
 @group(4) @binding(1) var pcube_samp: sampler;
-@group(4) @binding(2) var irr_cube: texture_cube<f32>;
+struct ShU { c: array<vec4<f32>, 9> };
+@group(4) @binding(2) var<uniform> sh: ShU;
 @group(4) @binding(3) var spec_cube: texture_cube<f32>;
 @group(4) @binding(4) var ibl_samp: sampler;
 // The current cube face's matrix + light position (point-shadow pass, binding 5).
@@ -3004,6 +3008,20 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
 // light that does not match the background behind it.
 fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     return sky_radiance(dir, g.sky_top.rgb, g.sky_horizon.rgb, g.dir_dir.xyz, g.dir_color.rgb);
+}
+
+// Irradiance from the nine coefficients: nine multiply-adds, and cheaper than
+// the cube fetch it replaces.
+//
+// Clamped at zero because an L2 reconstruction of a sky containing a bright sun
+// rings, and a negative irradiance would SUBTRACT light from whatever it landed
+// on - a black rim on the side of an object facing away from the sun.
+fn sh_irradiance(n: vec3<f32>) -> vec3<f32> {
+    var e = vec3<f32>(0.0);
+    for (var i = 0u; i < 9u; i = i + 1u) {
+        e = e + sh.c[i].rgb * sh_basis(i, n);
+    }
+    return max(e, vec3<f32>(0.0));
 }
 
 // The split-sum's second half, Karis's analytic fit. A lookup texture is the
@@ -3170,7 +3188,7 @@ fn shade(world_pos: vec3<f32>, n_in: vec3<f32>, albedo: vec3<f32>, alpha: f32, m
     let amb = g.dir_color.w;
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let ndv = max(dot(n, v), 0.0);
-    let irradiance = textureSampleLevel(irr_cube, ibl_samp, n, 0.0).rgb * albedo * (1.0 - metallic);
+    let irradiance = sh_irradiance(n) * albedo * (1.0 - metallic);
     let env = textureSampleLevel(spec_cube, ibl_samp, reflect(-v, n), rough * SPEC_MIP_MAX).rgb;
     let ambient = (irradiance + env * env_brdf_approx(f0, rough, ndv)) * amb * ao;
     var color = lo + ambient + emissive;
