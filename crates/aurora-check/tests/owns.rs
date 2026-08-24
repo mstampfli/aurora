@@ -785,3 +785,47 @@ fn a_placement_does_not_excuse_a_second_real_consumer() {
         "two ordinary consumers behind a placement must still be refused, got {e:?}"
     );
 }
+
+#[test]
+fn a_mailbox_field_does_not_buy_immunity_for_writes_through_a_helper() {
+    // THE HOLE A CARRIER USED TO OPEN. The mailbox exemption asks whether THIS
+    // body assigns a plain field. A body that hands the binding to a helper
+    // assigns nothing, so it answered no and was excused - and the write happened
+    // anyway, one call away.
+    //
+    // Measured: with `Body { x: i64 }` this is refused. Adding `push: Impulse`
+    // and changing nothing else made it clean. Every component that carries a
+    // carrier - which in poly-souls is most of the interesting ones - switched
+    // ownership enforcement off for anything routed through a helper.
+    let e = errors(
+        "component Body { x: i64, push: Impulse }
+         fn poke(b: &mut Body) { b.x = 1 }
+         fn stranger() { for b in query<&mut Body> { poke(b) } }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         fn main() { stranger() }",
+    );
+    assert!(
+        e.iter()
+            .any(|m| m.contains("stranger") && m.contains("Body")),
+        "a plain write moved into a helper is still a plain write, got {e:?}"
+    );
+}
+
+#[test]
+fn posting_through_a_helper_is_still_only_posting() {
+    // THE CONTROL. A helper that touches nothing but the mailbox is the
+    // chokepoint shape the carriers are FOR - poly-souls posts every guard wish
+    // through one - and closing the hole above must not refuse it.
+    let e = errors(
+        "component Body { x: i64, push: Impulse }
+         fn shove(b: &mut Body, d: f64) { b.push.add(d) }
+         fn stranger() { for b in query<&mut Body> { shove(b, 1.0) } }
+         system physics(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.x = 0 }
+         }
+         fn main() { stranger() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}

@@ -314,6 +314,20 @@ pub(crate) fn assigns_plain_field(
     if mine.is_empty() {
         return true;
     }
+    assigns_plain_field_of(body, &mine, boxes)
+}
+
+/// The scan itself, over bindings the caller has already worked out.
+///
+/// Split out so a HELPER's `&mut C` parameter can be scanned exactly the way a
+/// query binding is - the two must agree about what "writes a plain field of
+/// this component" means, or the exemption and the thing that defeats it are
+/// answering different questions.
+fn assigns_plain_field_of(
+    body: &aurora_ast::Block,
+    mine: &BTreeSet<String>,
+    boxes: &BTreeSet<String>,
+) -> bool {
     use aurora_ast::visit::{walk_expr, Visitor};
     struct Find<'a> {
         boxes: &'a BTreeSet<String>,
@@ -347,11 +361,90 @@ pub(crate) fn assigns_plain_field(
     }
     let mut f = Find {
         boxes,
-        mine: &mine,
+        mine,
         hit: false,
     };
     f.visit_block(body);
     f.hit
+}
+
+/// Helpers that write a PLAIN field of some component through a `&mut C`
+/// parameter, by component.
+///
+/// # The hole this closes
+///
+/// The mailbox exemption asks whether THIS body assigns a plain field. When the
+/// write sits in a helper the body merely hands the binding to, the answer is no
+/// and the caller was excused - so on any component carrying a single mailbox
+/// field, `E0213` could be walked straight past:
+///
+/// ```text
+/// fn poke(b: &mut Body) { b.x = 1 }              // the write
+/// fn stranger() { for b in query<&mut Body> { poke(b) } }   // excused
+/// ```
+///
+/// Measured: with `Body { x: i64 }` that is refused, and with
+/// `Body { x: i64, push: Impulse }` - one mailbox added, nothing else changed -
+/// it came back clean. Adding a carrier to a component silently switched
+/// ownership enforcement off for every write routed through a helper.
+///
+/// The poster rule already had this machinery and called it not an extra but the
+/// case it was written for. This is the same `via` map, for plain writes.
+fn plain_writing_helpers(
+    module: &Module,
+    boxes_of: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let none: BTreeSet<String> = BTreeSet::new();
+    for item in &module.items {
+        let ItemKind::Fn(f) = &item.kind else {
+            continue;
+        };
+        let Some(body) = &f.body else {
+            continue;
+        };
+        for prm in &f.params {
+            let aurora_ast::Param::Normal { name, ty, .. } = prm else {
+                continue;
+            };
+            let aurora_ast::TypeKind::Ref {
+                mutable: true,
+                inner,
+            } = &ty.kind
+            else {
+                continue;
+            };
+            let aurora_ast::TypeKind::Path(tp) = &inner.kind else {
+                continue;
+            };
+            let Some(comp) = tp.segments.last().map(|s| s.ident.name.clone()) else {
+                continue;
+            };
+            let mut one = BTreeSet::new();
+            one.insert(name.name.clone());
+            let boxes = boxes_of.get(&comp).unwrap_or(&none);
+            if assigns_plain_field_of(body, &one, boxes) {
+                out.entry(f.name.name.clone()).or_default().insert(comp);
+            }
+        }
+    }
+    out
+}
+
+/// Does this body hand one of `comp`'s bindings to a helper that writes it?
+fn hands_to_plain_writer(
+    body: &aurora_ast::Block,
+    comp: &str,
+    helpers: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let mine = bound_to(body, comp);
+    if mine.is_empty() {
+        return false;
+    }
+    let short = comp.rsplit("::").next().unwrap_or(comp);
+    helpers.iter().any(|(helper, comps)| {
+        (comps.contains(comp) || comps.contains(short)) && calls_with(body, helper, &mine) > 0
+    })
 }
 
 /// The components this body writes THROUGH A QUERY, and through a builtin that
@@ -1073,6 +1166,10 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
     }
 
     let boxes_of = mailbox_fields(module);
+    // Helpers that write a plain field through a `&mut C` parameter. Without
+    // this the mailbox exemption is defeated by moving the write one call away,
+    // and a component gains that immunity the moment it carries any carrier.
+    let plain_helpers = plain_writing_helpers(module, &boxes_of);
     let places_of = placing_fns(module);
 
     // And every DIRECT write anywhere, so the diagnostic names the function that
@@ -1107,8 +1204,16 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
             // other way: `Player.impact` is posted by the tick and spent by the
             // frame to drive hitstop. Reading a spend as a foreign write refused
             // that, and it is not a defect.
+            //
+            // The exemption asks whether this body touches only mailboxes, so a
+            // body that touches nothing and hands the binding to a helper used
+            // to satisfy it by saying nothing at all. That is the write moved
+            // one call away, and it excused every plain write on any component
+            // carrying a carrier.
             if let Some(boxes) = boxes_of.get(&comp) {
-                if !assigns_plain_field(body, &comp, boxes) {
+                if !assigns_plain_field(body, &comp, boxes)
+                    && !hands_to_plain_writer(body, &comp, &plain_helpers)
+                {
                     continue;
                 }
             }
