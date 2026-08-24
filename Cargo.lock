@@ -283,6 +283,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-gate"
+version = "0.1.0"
+
+[[package]]
 name = "aurora-interp"
 version = "0.1.0"
 dependencies = [

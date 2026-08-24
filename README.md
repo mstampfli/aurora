@@ -146,9 +146,15 @@ renderer feature.
 
 ```sh
 cargo build --release --workspace                       # the toolchain (Cranelift takes a moment the first time)
-cargo gate -j 4                                         # the gate. About two minutes
-cargo fmt --check                                       # also part of the gate
+cargo gate -j 4                                         # the gate: fmt, clippy, audit, tests
 ```
+
+The gate is `crates/aurora-gate`, not an alias for `cargo test`. It runs
+`fmt --check`, `clippy --all-targets -D warnings`, `cargo audit` and the suite,
+in that order, and stops at the first one that fails. It used to be `cargo test`
+alone, and the tree carried a clippy failure, two `unsafe` builtins missing their
+`# Safety` section, and a GPU test that raced the driver into a SIGSEGV - all of
+it green, because none of it is something `cargo test` looks at.
 
 The gate needs `AURORA_TEST_FBX_DIR` pointing at a directory of `.fbx` files: the
 importer suites FAIL rather than skip without it, on purpose, because eight of

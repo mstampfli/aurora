@@ -17,7 +17,15 @@
 # follow. `-j` is deliberately NOT baked in: how many jobs a machine can afford
 # is a fact about the machine, and belongs with the caller that knows it.
 [alias]
-gate = ["test", "--workspace", "--profile", "release-test"]
+# `cargo gate` is a PROGRAM now, `crates/aurora-gate`, because an alias can only
+# stand for one subcommand and the gate is four: fmt, clippy, audit, test.
+#
+# While it was only `cargo test`, the tree carried a clippy failure for days, two
+# `unsafe` builtins missing the `# Safety` section this workspace promises, and a
+# GPU test that raced the driver into a SIGSEGV - all of it green, because none
+# of it is something `cargo test` looks at. The steps and the reason for each one
+# live in that crate's `STEPS`; change them there and every caller follows.
+gate = ["run", "--quiet", "-p", "aurora-gate", "--"]
 # The same profile for one crate's tests, so the inner loop measures what the
 # gate measures. `cargo t -p aurora-abi`.
 t = ["test", "--profile", "release-test"]

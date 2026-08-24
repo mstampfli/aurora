@@ -8,9 +8,13 @@ to work in them. Neither restates the other.
 ```sh
 cargo check -p aurora-typeck                              # the inner loop. Seconds.
 cargo t -j 4 -p aurora-abi                                # one crate's tests
-cargo gate -j 4                                           # THE GATE. About two minutes.
-cargo fmt --check                                         # part of the gate; run cargo fmt first
+cargo gate -j 4                                           # THE GATE: fmt, clippy, audit, tests
 ```
+
+`cargo gate` is `crates/aurora-gate`, a program rather than an alias, because an
+alias can only stand for one subcommand and the gate is four. It stops at the
+first failing step and names it. Run `cargo fmt --all` before it rather than
+after, or step one will simply tell you to.
 
 ### The suite needs the licensed pack art
 
