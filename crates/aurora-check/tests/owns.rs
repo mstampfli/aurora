@@ -638,3 +638,150 @@ fn two_systems_that_can_meet_are_still_two_posters() {
         "overlapping queries are still rivals, got {e:?}"
     );
 }
+
+#[test]
+fn a_carrier_spent_from_two_places_is_refused() {
+    // A MESSAGE HAS ONE READER. `take` empties the box, so `steal` and `move`
+    // cannot both have the shove: whichever runs second gets nothing and neither
+    // author can see the other.
+    //
+    // This is the mirror of the poster rule. Posting can be safe for many
+    // callers - an Impulse accumulates - but spending never is, for any carrier.
+    let e = errors(
+        "component Body { push: Impulse }
+         fn shove(d: f64) { for b in query<&mut Body> { b.push.add(d) } }
+         fn steal() { for b in query<&mut Body> { b.push.take() } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.push.take() }
+         }
+         fn main() { shove(1.0); steal() }",
+    );
+    assert!(
+        e.iter()
+            .any(|m| m.contains("spent by") && m.contains("push")),
+        "two consumers of one carrier must be refused, got {e:?}"
+    );
+}
+
+#[test]
+fn one_consumer_and_many_posters_is_exactly_the_design() {
+    // THE CONTROL THAT KEEPS THE CARRIERS USABLE. Many things post, one thing
+    // spends - that is what a mailbox IS. If this goes red the rule has widened
+    // into refusing the mechanism it protects.
+    let e = errors(
+        "component Body { push: Impulse }
+         fn shove(d: f64) { for b in query<&mut Body> { b.push.add(d) } }
+         fn nudge() { for b in query<&mut Body> { b.push.add(0.5) } }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.push.take() }
+         }
+         fn main() { shove(1.0); nudge() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn reading_a_carrier_is_not_spending_it() {
+    // `peek`, `pending` and `live` observe without emptying the box, which is
+    // why those methods exist: a projection may be told what the consumer is
+    // about to act on. Only the spending methods are exclusive.
+    let e = errors(
+        "component Body { push: Impulse, asks: Asks }
+         fn watch() -> f64 { for b in query<&mut Body> { return b.push.peek() } return 0.0 }
+         fn waiting() -> i64 { for b in query<&mut Body> { return b.asks.live(0) } return 0 }
+         system move(dt: Time) stage(FixedUpdate) owns(Body) {
+             for b in query<&mut Body> { b.push.take() }
+         }
+         fn main() { watch(); waiting() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn a_channel_may_run_from_the_tick_to_the_frame() {
+    // THE CONTROL THAT DECIDES THE RULE'S SHAPE, and the one an earlier version
+    // got wrong. Nothing declares a mailbox's DIRECTION. poly-souls posts
+    // `Player.impact` from the owning tick and spends it in the frame, to drive
+    // hitstop - the mirror of the documented frame-to-tick flow and perfectly
+    // correct.
+    //
+    // A rule that assumed the owner is always the consumer refused this as a
+    // foreign write. Exclusivity is the property that holds in both directions,
+    // so exclusivity is what is checked and WHO consumes is not this rule's
+    // business.
+    let e = errors(
+        "component Player { impact: Once<i64> }
+         fn take_impact() -> i64 {
+             for p in query<&mut Player> { if p.impact.pending() == 1 { return p.impact.take() } }
+             return 0
+         }
+         system player_tick(dt: Time) stage(FixedUpdate) owns(Player) {
+             for p in query<&mut Player> { p.impact.put(3) }
+         }
+         fn main() { take_impact() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn spending_through_a_helper_is_still_the_callers_spend() {
+    // A CHOKEPOINT HELPER IS NOT ONE CONSUMER. Two callers of one `drain` are
+    // two spends, and the second still gets nothing - the same argument the
+    // poster rule's `via` map rests on, which is why both scans are built from
+    // one function rather than two that can drift.
+    let e = errors(
+        "component Body { push: Impulse }
+         fn drain(b: &mut Body) -> f64 { b.push.take() }
+         fn one() { for b in query<&mut Body> { drain(b) } }
+         fn two() { for b in query<&mut Body> { drain(b) } }
+         fn main() { one(); two() }",
+    );
+    assert!(
+        e.iter().any(|m| m.contains("spent by")),
+        "two callers of one draining helper are two consumers, got {e:?}"
+    );
+}
+
+#[test]
+fn a_declared_placement_may_drain_what_it_places() {
+    // DISCARDING IS PART OF PLACING. A reset that establishes state and leaves
+    // the pending posts alone applies them on top of what it just set - measured
+    // in poly-souls as a full-heal followed, one tick later, by the blow that
+    // had just killed the body.
+    //
+    // So `@places(C)`, which already authorises writing C's plain state, also
+    // authorises clearing C's carriers. It stays a DECLARATION for the reason it
+    // was one to begin with: greppable and countable, and a fourth drainer in a
+    // diff is visible in review.
+    let e = errors(
+        "component Vitals { damage: Impulse }
+         @places(Vitals)
+         fn fill_to_full() { for v in query<&mut Vitals> { v.damage.take() } }
+         system vitals_tick(dt: Time) stage(FixedUpdate) owns(Vitals) {
+             for v in query<&mut Vitals> { v.damage.take() }
+         }
+         fn main() { fill_to_full() }",
+    );
+    assert!(e.is_empty(), "expected clean, got {e:?}");
+}
+
+#[test]
+fn a_placement_does_not_excuse_a_second_real_consumer() {
+    // THE CONTROL THAT STOPS THE EXEMPTION SWALLOWING THE RULE. The placement is
+    // set aside; the two ordinary consumers behind it are still two readers of
+    // one message, and the second still gets nothing.
+    let e = errors(
+        "component Vitals { damage: Impulse }
+         @places(Vitals)
+         fn fill_to_full() { for v in query<&mut Vitals> { v.damage.take() } }
+         fn audit() { for v in query<&mut Vitals> { v.damage.take() } }
+         system vitals_tick(dt: Time) stage(FixedUpdate) owns(Vitals) {
+             for v in query<&mut Vitals> { v.damage.take() }
+         }
+         fn main() { fill_to_full(); audit() }",
+    );
+    assert!(
+        e.iter().any(|m| m.contains("spent by")),
+        "two ordinary consumers behind a placement must still be refused, got {e:?}"
+    );
+}

@@ -49,10 +49,13 @@ use aurora_span::Span;
 /// Two systems declared `owns` for one component.
 pub const E_TWO_OWNERS: &str = "E0209";
 /// A last-wins carrier posted from more than one place - two writers wearing a
-/// method call. See `LAST_WINS` and `check_last_wins_posters`.
+/// method call. See `overwrites` and `check_last_wins_posters`.
 pub const E_TWO_POSTERS: &str = "E0411";
 /// Something that is not the owner writes an owned component.
 pub const E_FOREIGN_WRITE: &str = "E0213";
+/// A carrier spent from more than one place - a message with two consumers.
+/// See `CONSUMING` and `check_carrier_consumers`.
+pub const E_TWO_CONSUMERS: &str = "E0412";
 
 /// Every component field whose type is a MAILBOX - `Held`, `Impulse` or `Once`.
 ///
@@ -93,13 +96,12 @@ const CARRIERS: [&str; 4] = ["Held", "Impulse", "Once", "Asks"];
 /// may post to one and the exemption below is honest for all of them.
 const COMPOSING: [&str; 2] = ["Impulse", "Asks"];
 
-/// Carriers whose posts OVERWRITE: the second poster discards the first.
+/// Does a second poster of this carrier LOSE a contribution?
 ///
 /// `Held.set` is `self.v = v` and `Once.put` is the same with an armed flag. One
 /// poster is exactly what they are for - a level stated by one authority and
 /// read by every tick after. TWO is the defect `owns` exists to refuse, spelled
-/// with a method call instead of an assignment, and until now this exemption
-/// blessed it.
+/// with a method call instead of an assignment.
 ///
 /// There is no composition to give them. Two contributions add; two contradictory
 /// statements of a level do not merge - "the stick is at 0.7" and "the stick is
@@ -107,7 +109,52 @@ const COMPOSING: [&str; 2] = ["Impulse", "Asks"];
 /// and the check below exists to make the author pick one: there is really only
 /// one poster, or the contributions compose and it was an `Impulse`, or it is
 /// owned state and needs an owner.
-const LAST_WINS: [&str; 2] = ["Held", "Once"];
+///
+/// DERIVED, not a third list. This was `LAST_WINS = ["Held", "Once"]` sitting
+/// beside `CARRIERS` and `COMPOSING`, which is one fact written down twice: the
+/// two lists were free to disagree, and only `LAST_WINS` was ever consulted, so
+/// a carrier added to `CARRIERS` and to neither sublist was silently exempt from
+/// `E0411` - it could be posted from five places and the tree came back clean.
+/// The lists have already drifted once in the other direction, `Asks` being
+/// absent from `CARRIERS` long enough that every `i.asks.ask(..)` read as a
+/// writer.
+///
+/// Deriving it also fails CLOSED: an unclassified carrier gets the stricter
+/// rule, so forgetting to add one to `COMPOSING` produces a loud false positive
+/// rather than a silent acceptance of two writers.
+fn overwrites(name: &str) -> bool {
+    CARRIERS.contains(&name) && !COMPOSING.contains(&name)
+}
+
+/// The carrier methods that SPEND what is in the box rather than post to it.
+///
+/// The mailbox exemption rests on one sentence: posting is a message to the
+/// owner, not a second writer. `Impulse.add` accumulates, `Held.set` states a
+/// level, `Once.put` states it absolutely, `Asks.ask` banks a press - none of
+/// them can destroy what another poster put there.
+///
+/// These can. `Impulse.take` zeroes the value, `Once.take` disarms it and
+/// `Asks.take` spends a press. In anyone else's hands they are exactly the loss
+/// the carriers were invented to prevent: a stranger takes the impulse, the
+/// owner's next tick reads 0, and the shove the frame posted is gone with
+/// nothing said.
+///
+/// THE LINE IS THE PRELUDE'S OWN, not a judgement about harm. Every carrier
+/// method is documented as frame side or tick side, and the three `take`s are
+/// the only mutating ones labelled TICK - the owner reading its own mail.
+///
+/// `Asks.drop_ask` is deliberately absent, and it is the case that says why the
+/// line has to be drawn there. Withdrawing a press that was superseded rather
+/// than acted on is the POSTER retracting its own message, symmetric with `ask`
+/// and frame side like it. Reading it as consumption refuses `forget(k)` beside
+/// `want(k)`, which is a shape poly-souls actually has - and calling that a
+/// stolen message would be this rule inventing a defect rather than catching
+/// one.
+///
+/// Reads are absent for the plainer reason. `Held.get`, `Impulse.peek`,
+/// `Once.peek`, `Once.pending` and `Asks.live` observe without spending, and
+/// anyone may observe.
+const CONSUMING: [&str; 1] = ["take"];
 
 pub(crate) fn mailbox_fields(module: &Module) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -336,10 +383,11 @@ pub(crate) fn query_writes(body: &aurora_ast::Block) -> BTreeSet<String> {
 ///
 /// One function, asked by both passes - the direct scan and the through-a-helper
 /// scan - so the two cannot drift about what counts as a post.
-fn posted_fields(
+fn carrier_calls(
     body: &aurora_ast::Block,
     mine: &BTreeSet<String>,
     names: &BTreeSet<String>,
+    methods: &[&str],
 ) -> BTreeMap<String, usize> {
     use aurora_ast::visit::{walk_expr, Visitor};
     // COUNTED, not collected. A set of field names cannot tell one post from
@@ -349,6 +397,7 @@ fn posted_fields(
     struct Find<'a> {
         mine: &'a BTreeSet<String>,
         names: &'a BTreeSet<String>,
+        methods: &'a [&'a str],
         hit: BTreeMap<String, usize>,
     }
     impl<'ast> Visitor<'ast> for Find<'_> {
@@ -363,7 +412,7 @@ fn posted_fields(
                     field: aurora_ast::FieldAccess::Named(method),
                 } = &callee.kind
                 {
-                    if method.name == "set" || method.name == "put" {
+                    if self.methods.contains(&method.name.as_str()) {
                         if let aurora_ast::ExprKind::Field {
                             base,
                             field: aurora_ast::FieldAccess::Named(id),
@@ -387,6 +436,7 @@ fn posted_fields(
     let mut f = Find {
         mine,
         names,
+        methods,
         hit: BTreeMap::new(),
     };
     f.visit_block(body);
@@ -639,7 +689,11 @@ fn can_meet(a: &BTreeSet<String>, b: &BTreeSet<String>, spawns: &[BTreeSet<Strin
 /// author can see both lines and the later one is meant to win, which is exactly
 /// what `once_mailbox` specifies. Two posts from two functions are two posters,
 /// and neither author can see the other - that is the loss this rule is for.
-fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<String>> {
+fn carrier_actors(
+    module: &Module,
+    want: &dyn Fn(&str) -> bool,
+    methods: &[&str],
+) -> BTreeMap<(String, String), BTreeSet<String>> {
     let mut fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in &module.items {
         let ItemKind::Component(sd) = &item.kind else {
@@ -651,7 +705,7 @@ fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<Str
         for f in fs {
             if let aurora_ast::TypeKind::Path(p) = &f.ty.kind {
                 if let Some(last) = p.segments.last() {
-                    if LAST_WINS.contains(&last.ident.name.as_str()) {
+                    if want(&last.ident.name) {
                         fields
                             .entry(sd.name.name.clone())
                             .or_default()
@@ -703,7 +757,7 @@ fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<Str
             };
             let mut one = BTreeSet::new();
             one.insert(name.name.clone());
-            for (field, n) in posted_fields(body, &one, names) {
+            for (field, n) in carrier_calls(body, &one, names, methods) {
                 via.entry(f.name.name.clone())
                     .or_default()
                     .insert((comp.clone(), field, n));
@@ -738,7 +792,7 @@ fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<Str
             // two adjacent `put`s whose comment says "the LAST is the true one".
             // Counting sites refused that program. The defect is two functions
             // posting, neither able to see the other.
-            for (field, _n) in posted_fields(body, &mine, names) {
+            for (field, _n) in carrier_calls(body, &mine, names, methods) {
                 out.entry((comp.clone(), field))
                     .or_default()
                     .insert(who.to_string());
@@ -776,9 +830,27 @@ fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<Str
     out
 }
 
+/// The methods that POST to a last-wins carrier.
+const POSTING: [&str; 2] = ["set", "put"];
+
+/// Who posts to each last-wins carrier field.
+fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<String>> {
+    carrier_actors(module, &overwrites, &POSTING)
+}
+
+/// Who SPENDS each carrier field - every carrier, not just the last-wins ones.
+///
+/// An `Impulse` may be posted by any number of things and lose nothing, which is
+/// why the poster rule leaves it alone. Spending is the other end and it is
+/// exclusive for ALL of them: `take` empties the box, so the second caller in a
+/// tick gets nothing whatever the carrier is.
+fn carrier_consumers(module: &Module) -> BTreeMap<(String, String), BTreeSet<String>> {
+    carrier_actors(module, &|n| CARRIERS.contains(&n), &CONSUMING)
+}
+
 /// A LAST-WINS CARRIER WITH TWO POSTERS IS TWO WRITERS.
 ///
-/// See `LAST_WINS`. This counts SITES and cannot see whether two posts are
+/// See `overwrites`. This counts SITES and cannot see whether two posts are
 /// mutually exclusive within a tick - in poly-souls two of `GuardWish`'s posters
 /// are separated by a `continue`, which no scan of this kind can know. So it
 /// OVER-REPORTS by design, and a flag is an argument to be had rather than a
@@ -853,11 +925,107 @@ pub(crate) fn check_last_wins_posters(module: &Module, diags: &mut Vec<Diagnosti
     }
 }
 
+/// A CARRIER SPENT FROM TWO PLACES IS A MESSAGE WITH TWO CONSUMERS.
+///
+/// The mirror of `check_last_wins_posters`, and the half that was missing.
+/// Posting can be safe for many callers - an `Impulse` accumulates - but
+/// SPENDING never is: `take` empties the box, so whoever calls it second in a
+/// tick gets nothing. One of the two silently does not happen.
+///
+/// It says nothing about WHO consumes, deliberately. A mailbox is a channel and
+/// a channel has a direction, which nothing in the language declares: poly-souls
+/// runs `Player.impact` from the tick to the frame, and an earlier version of
+/// this rule that assumed frame-posts-tick-consumes refused it as a foreign
+/// write. Exclusivity is the property that holds in BOTH directions, so
+/// exclusivity is what is checked.
+///
+/// Like the poster rule this counts SITES and over-reports rather than proving a
+/// defect, for the same reason: the alternative was a compiler that blessed two
+/// consumers and said nothing.
+pub(crate) fn check_carrier_consumers(module: &Module, diags: &mut Vec<Diagnostic>) {
+    let spawns = spawn_sets(module);
+    let filters = poster_filters(module);
+    let places_of = placing_fns(module);
+    for ((comp, field), all) in carrier_consumers(module) {
+        // A DECLARED PLACEMENT MAY DRAIN. Discarding what is queued is part of
+        // PLACING, not a second reader of the message: a placement that left the
+        // pending posts alone would apply them on top of the state it just
+        // established. poly-souls has exactly that comment on `fill_to_full` -
+        // setting stored health while a posted hurt survives stands the body up
+        // and docks it again on the next drain, which is the blow that just
+        // killed it arriving a tick after the fight restarted.
+        //
+        // So the exemption `@places(C)` already grants for writing C's plain
+        // state extends to clearing C's carriers, and for the same reason it was
+        // a declaration in the first place: it is greppable and countable, and a
+        // fourth drainer appearing in a diff is visible in review.
+        let consumers: BTreeSet<String> = all
+            .iter()
+            .filter(|who| !places_of.get(*who).is_some_and(|cs| cs.contains(&comp)))
+            .cloned()
+            .collect();
+        if consumers.len() < 2 {
+            continue;
+        }
+        // THE PARTITION TEST, exactly as the poster rule applies it: two
+        // consumers are rivals only if one entity can satisfy both their
+        // queries. Two systems spending one field over disjoint populations
+        // spend different ROWS, which is not a race.
+        let names: Vec<&String> = consumers.iter().collect();
+        let mut rivals = false;
+        'pairs: for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                let (Some(fa), Some(fb)) = (
+                    filters.get(&(names[i].clone(), comp.clone())),
+                    filters.get(&(names[j].clone(), comp.clone())),
+                ) else {
+                    rivals = true;
+                    break 'pairs;
+                };
+                if fa
+                    .iter()
+                    .any(|a| fb.iter().any(|b| can_meet(a, b, &spawns)))
+                {
+                    rivals = true;
+                    break 'pairs;
+                }
+            }
+        }
+        if !rivals {
+            continue;
+        }
+        let who: Vec<&str> = consumers.iter().map(String::as_str).collect();
+        diags.push(
+            Diagnostic::error(format!(
+                "`{comp}.{field}` is spent by {} functions: {}",
+                consumers.len(),
+                who.join(", ")
+            ))
+            .with_code(E_TWO_CONSUMERS)
+            .note(
+                "a carrier is a message with ONE reader. `take` empties the box, so \
+                 whichever of these runs second gets nothing - and neither author can \
+                 see the other, which is the loss this refuses.",
+            )
+            .note(
+                "so one of three is true: there is really only one consumer and the \
+                 others are exclusive, or they should read it with `peek`/`live` and \
+                 leave the spending to one place, or this is not a message at all and \
+                 the value belongs in plain state with an owner.",
+            ),
+        );
+    }
+}
+
 pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
     // BEFORE the early return below, and not inside it. A last-wins field with
     // two posters is two writers whether or not anybody has declared an owner -
     // the defect is in the carrier's semantics, not in the declaration.
     check_last_wins_posters(module, diags);
+    // The other end of the same channel. Also before the early return: spending
+    // twice is a defect in the carrier's semantics whether or not anybody
+    // declared an owner.
+    check_carrier_consumers(module, diags);
 
     // component -> (owning system, the span that declared it)
     let mut owner: BTreeMap<String, (String, Span)> = BTreeMap::new();
@@ -929,6 +1097,16 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
             // POSTING TO A MAILBOX IS NOT WRITING THE COMPONENT. If every field
             // this body touches on `comp` is a `Held` or an `Impulse`, it handed
             // the owner an input by the route the prelude provides.
+            //
+            // SPENDING one is not an ownership question either, and trying to
+            // make it one was wrong. A mailbox is a CHANNEL, not part of the
+            // owned row, and a channel has its own discipline: one poster for a
+            // carrier that overwrites, one consumer for every carrier. That is
+            // `E0411` and `E0412`, and they hold whichever direction the channel
+            // runs - which matters, because poly-souls runs at least one the
+            // other way: `Player.impact` is posted by the tick and spent by the
+            // frame to drive hitstop. Reading a spend as a foreign write refused
+            // that, and it is not a defect.
             if let Some(boxes) = boxes_of.get(&comp) {
                 if !assigns_plain_field(body, &comp, boxes) {
                     continue;
@@ -969,6 +1147,45 @@ pub(crate) fn check_owners(module: &Module, diags: &mut Vec<Diagnostic>) {
             }
             ItemKind::System(s) => report(&s.name.name, &s.body, s.name.span, diags),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The classification is DERIVED, so the thing worth pinning is the answer
+    /// it gives for each carrier the prelude actually has.
+    ///
+    /// A carrier whose posts overwrite and that is wrongly listed as composing
+    /// is `E0411` switched off for it: it would be posted from five places and
+    /// the tree would come back clean.
+    #[test]
+    fn each_carrier_is_classified_the_way_its_prelude_type_behaves() {
+        // Held.set and Once.put replace the value: a second poster discards the
+        // first, so two of them is the defect the rule exists for.
+        assert!(overwrites("Held"));
+        assert!(overwrites("Once"));
+
+        // Impulse.add accumulates and Asks.ask starts a timer in its own slot:
+        // neither loses a contribution, so any number of posters is honest.
+        assert!(!overwrites("Impulse"));
+        assert!(!overwrites("Asks"));
+    }
+
+    /// Nothing that is not a carrier at all is classified either way, and the
+    /// composing exemption cannot name a type the mailbox scan never yields.
+    #[test]
+    fn only_carriers_are_classified() {
+        assert!(!overwrites("Motion"));
+        assert!(!overwrites(""));
+        for c in COMPOSING {
+            assert!(
+                CARRIERS.contains(&c),
+                "`{c}` is exempted as composing but is not in CARRIERS, so no \
+                 field is ever recognised as one"
+            );
         }
     }
 }
