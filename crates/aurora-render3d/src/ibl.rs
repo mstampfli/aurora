@@ -131,7 +131,7 @@ const SH_COEFFS: u32 = 9;
 /// to fill the machine, and the reduction that follows is nine fragments of
 /// 256 texel loads.
 const SH_ROWS: u32 = 256;
-const SH_BYTES: u64 = SH_COEFFS as u64 * 16;
+pub(crate) const SH_BYTES: u64 = SH_COEFFS as u64 * 16;
 
 /// Uniform slots are addressed with dynamic offsets, which wgpu requires to be
 /// 256-byte aligned.
@@ -164,10 +164,17 @@ pub(crate) struct Ibl {
     /// texture-to-buffer copy at the end of the bake, so nothing stalls on the
     /// CPU to read them.
     pub sh_buf: wgpu::Buffer,
-    /// Kept so the bake can be READ BACK and checked. A cube whose faces are
-    /// mapped wrongly still renders, and still looks like plausible lighting -
-    /// it just lights from the wrong direction, which no render-it-and-see test
-    /// can catch.
+    /// Kept for two reasons: it anchors the texture the views are taken from,
+    /// and it is what the tests READ BACK. A cube whose faces are mapped wrongly
+    /// still renders, and still looks like plausible lighting - it just lights
+    /// from the wrong direction, which no render-it-and-see test can catch.
+    ///
+    /// Only the second reason shows up as a USE, so a build without tests sees
+    /// an unread field. Held unconditionally rather than behind `cfg(test)`:
+    /// dropping a texture handle while views of it are still bound is a
+    /// resource-lifetime question, and the answer is not worth depending on to
+    /// save one field.
+    #[cfg_attr(not(test), allow(dead_code))]
     spec_tex: wgpu::Texture,
     spec_faces: Vec<(wgpu::TextureView, u32)>,
     sh_tex: wgpu::Texture,

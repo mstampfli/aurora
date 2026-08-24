@@ -67,7 +67,7 @@ fn main() {
         }
     };
 
-    let mut run =
+    let run =
         |label: &str, frames: u32, bloom: (f32, f32), animate_sky: bool, r: &mut Renderer3D| {
             r.set_bloom(bloom.0, bloom.1);
             // Warm-up: the first frame builds pipelines and bakes the environment,

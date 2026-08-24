@@ -15,15 +15,36 @@
 
 use aurora_render3d::{headless_device, render_offscreen_with_hud, Renderer3D};
 
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    match headless_device() {
+/// ONE device for the whole file, and one test at a time.
+///
+/// The first version created a device per CALL - up to three per test, four
+/// tests running in parallel - and the suite died with SIGSEGV inside the
+/// driver. It passed in isolation every time, which is what an unserialised
+/// device race looks like from the outside: fine until the machine is busy.
+///
+/// `aurora-render3d` already knew this. `gpu_guard` exists in the crate for
+/// exactly this reason, with the note that several drivers dislike concurrent
+/// device creation - but it is crate-private, so an integration test has to
+/// bring its own. Sharing one device also stops the file rebuilding the whole
+/// pipeline set a dozen times.
+fn gpu() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+    static GPU: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
+        std::sync::OnceLock::new();
+    GPU.get_or_init(|| match headless_device() {
         Some(d) => Some(d),
         None if std::env::var("AURORA_SKIP_GPU_TESTS").as_deref() == Ok("1") => None,
         None => panic!(
             "no GPU adapter, so this test would check NOTHING and still report ok.\n\
              Set AURORA_SKIP_GPU_TESTS=1 to say so on purpose."
         ),
-    }
+    })
+    .as_ref()
+}
+
+/// Serialise the tests: they share one device, and a readback is a full stall.
+fn guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Narkowicz's ACES fit - the same curve the resolve shader applies.
@@ -49,19 +70,19 @@ fn clear_to_byte(linear: f32) -> Option<u8> {
 
 /// As above, with an optional `(strength, threshold)` bloom setting.
 fn clear_to_byte_with(linear: f32, bloom: Option<(f32, f32)>) -> Option<u8> {
-    let (device, queue) = device()?;
+    let (device, queue) = gpu()?;
     let (w, h) = (32u32, 32u32);
     // A non-sRGB target, which is what the window picks and therefore the case
     // that must encode in the shader.
-    let mut r = Renderer3D::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
+    let mut r = Renderer3D::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, w, h, 1);
     match bloom {
         Some((strength, threshold)) => r.set_bloom(strength, threshold),
         None => r.set_bloom(0.0, 1.0),
     }
     let px = render_offscreen_with_hud(
         &mut r,
-        &device,
-        &queue,
+        device,
+        queue,
         w,
         h,
         [linear, linear, linear, 1.0],
@@ -79,6 +100,7 @@ fn clear_to_byte_with(linear: f32, bloom: Option<(f32, f32)>) -> Option<u8> {
 /// right up until it did not.
 #[test]
 fn bloom_brightens_when_on_and_is_absent_when_off() {
+    let _g = guard();
     let Some(off) = clear_to_byte_with(0.5, None) else {
         return;
     };
@@ -108,6 +130,7 @@ fn bloom_brightens_when_on_and_is_absent_when_off() {
 /// which one it saw.
 #[test]
 fn mid_grey_survives_the_round_trip_instead_of_going_dark() {
+    let _g = guard();
     let Some(got) = clear_to_byte(0.216) else {
         return;
     };
@@ -130,6 +153,7 @@ fn mid_grey_survives_the_round_trip_instead_of_going_dark() {
 /// be a different bug wearing the same clothes.
 #[test]
 fn black_stays_black_and_bright_saturates_white() {
+    let _g = guard();
     let Some(black) = clear_to_byte(0.0) else {
         return;
     };
@@ -149,6 +173,7 @@ fn black_stays_black_and_bright_saturates_white() {
 /// makes highlights carry detail instead of becoming one white blob.
 #[test]
 fn values_above_one_stay_distinguishable_instead_of_clipping_flat() {
+    let _g = guard();
     let Some(a) = clear_to_byte(1.2) else {
         return;
     };

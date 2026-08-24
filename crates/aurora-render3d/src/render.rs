@@ -581,7 +581,12 @@ impl Renderer3D {
                 // and never per draw.
                 // The nine irradiance coefficients, not a cube: irradiance is
                 // low-frequency by construction and nine numbers hold it.
-                uniform_entry(2, wgpu::ShaderStages::FRAGMENT, false, Some(144)),
+                uniform_entry(
+                    2,
+                    wgpu::ShaderStages::FRAGMENT,
+                    false,
+                    Some(crate::ibl::SH_BYTES),
+                ),
                 cube_entry(3),
                 samp_entry(4),
             ],
