@@ -605,6 +605,50 @@ mod tests {
         Some((device, queue, ibl))
     }
 
+    /// Time the bake ITSELF, with no scene and no bloom around it.
+    ///
+    /// Measured as a difference inside a full frame the number was buried in
+    /// variance - the control that bakes nothing came back at 0.5 ms, which is
+    /// noise, not a bake. Timing the passes alone and taking the MINIMUM over
+    /// repetitions is what makes the two halves separable.
+    #[test]
+    #[ignore = "timing, not correctness"]
+    fn bake_timing() {
+        let Some((device, queue)) = crate::headless_device() else {
+            return;
+        };
+        let mut ibl = Ibl::new(&device);
+
+        let mut time_it = |label: &str, reps: u32| {
+            let mut best = f64::MAX;
+            for r in 0..reps {
+                // A fresh sky every rep, or the dirty check skips the work.
+                let sky = SkyParams {
+                    top: [0.3 + r as f32 * 1e-3, 0.5, 0.9, 0.0],
+                    horizon: [0.8, 0.85, 0.9, 0.0],
+                    sun_dir: [0.0, 1.0, 0.0, 0.0],
+                    sun_color: [1.0, 1.0, 1.0, 0.0],
+                };
+                let t = std::time::Instant::now();
+                let mut enc =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                ibl.ensure(&queue, &mut enc, sky);
+                queue.submit(Some(enc.finish()));
+                device.poll(wgpu::Maintain::Wait);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if r >= 2 {
+                    best = best.min(ms);
+                }
+            }
+            println!("{label:<26} {best:>7.3} ms (best of run)");
+            best
+        };
+
+        let all = time_it("full bake", 12);
+        println!();
+        println!("full bake: {all:.3} ms");
+    }
+
     /// A uniform sky is the one case with an exact analytic answer, so it is
     /// the one that can check the NORMALISATION rather than only the direction.
     ///
