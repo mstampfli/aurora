@@ -3452,6 +3452,12 @@ fn push_query_frame(
     len
 }
 
+/// # Safety
+/// `ids` must point to `n` readable `i64` component ids and `excl` to `m`
+/// readable `i64` ids, both valid and aligned for the duration of the call.
+/// A count of zero or less is read as zero, and the pointer must STILL be
+/// aligned and non-null: a zero-length slice is not an excuse for a dangling
+/// one. Called on the thread that owns the world.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_query_begin(
     ids: *const i64,
@@ -3579,6 +3585,12 @@ pub unsafe extern "C" fn aurora_query_begin(
 /// NOT CACHED, for the same reason a restricted frame is not: the answer is per
 /// ENTITY, while the cache is keyed on (required, excluded), so a hit would hand
 /// one entity's row to a call asking about another.
+/// # Safety
+/// As `aurora_query_begin`: `ids` must point to `n` readable, aligned `i64`
+/// component ids and `excl` to `m` of the same, valid for the call, with a
+/// non-positive count read as zero and the pointer still required to be aligned
+/// and non-null. `ent` is checked rather than trusted - an id that names no live
+/// entity yields an empty frame. Called on the thread that owns the world.
 #[no_mangle]
 pub unsafe extern "C" fn aurora_query_begin_of(
     ids: *const i64,
