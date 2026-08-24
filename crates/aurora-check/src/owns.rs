@@ -384,7 +384,11 @@ fn posted_fields(
             walk_expr(self, e)
         }
     }
-    let mut f = Find { mine, names, hit: BTreeMap::new() };
+    let mut f = Find {
+        mine,
+        names,
+        hit: BTreeMap::new(),
+    };
     f.visit_block(body);
     f.hit
 }
@@ -439,7 +443,11 @@ fn calls_with(body: &aurora_ast::Block, helper: &str, mine: &BTreeSet<String>) -
             walk_expr(self, e)
         }
     }
-    let mut f = Find { helper, mine, hit: 0 };
+    let mut f = Find {
+        helper,
+        mine,
+        hit: 0,
+    };
     f.visit_block(body);
     f.hit
 }
@@ -521,7 +529,10 @@ fn spawn_sets(module: &Module) -> Vec<BTreeSet<String>> {
             walk_expr(self, e)
         }
     }
-    let mut f = Find { sets: Vec::new(), attached: BTreeSet::new() };
+    let mut f = Find {
+        sets: Vec::new(),
+        attached: BTreeSet::new(),
+    };
     for item in &module.items {
         match &item.kind {
             ItemKind::Fn(fd) => {
@@ -587,7 +598,11 @@ fn query_filters_binding(body: &aurora_ast::Block, comp: &str) -> Vec<BTreeSet<S
         }
     }
     let short = comp.rsplit("::").next().unwrap_or(comp);
-    let mut f = Find { comp, short, out: Vec::new() };
+    let mut f = Find {
+        comp,
+        short,
+        out: Vec::new(),
+    };
     f.visit_block(body);
     f.out
 }
@@ -599,18 +614,15 @@ fn query_filters_binding(body: &aurora_ast::Block, comp: &str) -> Vec<BTreeSet<S
 /// yes, because the check must keep flagging whenever it cannot prove otherwise.
 fn can_meet(a: &BTreeSet<String>, b: &BTreeSet<String>, spawns: &[BTreeSet<String>]) -> bool {
     let attached = ATTACHED.with(|s| s.borrow().clone());
-    let same = |x: &String, y: &String| {
-        x == y
-            || x.rsplit("::").next() == y.rsplit("::").next()
-    };
+    let same = |x: &String, y: &String| x == y || x.rsplit("::").next() == y.rsplit("::").next();
     for x in a {
         for y in b {
             if same(x, y) || attached.contains(x) || attached.contains(y) {
                 continue;
             }
-            let together = spawns.iter().any(|s| {
-                s.iter().any(|c| same(c, x)) && s.iter().any(|c| same(c, y))
-            });
+            let together = spawns
+                .iter()
+                .any(|s| s.iter().any(|c| same(c, x)) && s.iter().any(|c| same(c, y)));
             if !together {
                 // Two components that are never born together and never handed
                 // out later: no row carries both, so these queries partition.
@@ -671,7 +683,11 @@ fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<Str
             let aurora_ast::Param::Normal { name, ty, .. } = p else {
                 continue;
             };
-            let aurora_ast::TypeKind::Ref { mutable: true, inner } = &ty.kind else {
+            let aurora_ast::TypeKind::Ref {
+                mutable: true,
+                inner,
+            } = &ty.kind
+            else {
                 continue;
             };
             // The head of `&mut C`, read here rather than through `type_head` -
@@ -723,7 +739,9 @@ fn last_wins_posters(module: &Module) -> BTreeMap<(String, String), BTreeSet<Str
             // Counting sites refused that program. The defect is two functions
             // posting, neither able to see the other.
             for (field, _n) in posted_fields(body, &mine, names) {
-                out.entry((comp.clone(), field)).or_default().insert(who.to_string());
+                out.entry((comp.clone(), field))
+                    .or_default()
+                    .insert(who.to_string());
             }
             // AND POSTS MADE THROUGH A HELPER, attributed to the CALLER. The
             // caller is what varies - one helper called from three places is
@@ -785,17 +803,20 @@ pub(crate) fn check_last_wins_posters(module: &Module, diags: &mut Vec<Diagnosti
         let mut rivals = false;
         'pairs: for i in 0..names.len() {
             for j in (i + 1)..names.len() {
-                let (Some(fa), Some(fb)) =
-                    (filters.get(&(names[i].clone(), comp.clone())),
-                     filters.get(&(names[j].clone(), comp.clone())))
-                else {
+                let (Some(fa), Some(fb)) = (
+                    filters.get(&(names[i].clone(), comp.clone())),
+                    filters.get(&(names[j].clone(), comp.clone())),
+                ) else {
                     // No recorded filter for one of them - it posts through a
                     // helper or from outside a query, and nothing here proves
                     // they are apart.
                     rivals = true;
                     break 'pairs;
                 };
-                if fa.iter().any(|a| fb.iter().any(|b| can_meet(a, b, &spawns))) {
+                if fa
+                    .iter()
+                    .any(|a| fb.iter().any(|b| can_meet(a, b, &spawns)))
+                {
                     rivals = true;
                     break 'pairs;
                 }

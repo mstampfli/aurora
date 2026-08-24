@@ -2286,11 +2286,10 @@ fn rewrite_block(b: &mut Block, gen: &Gen, w: &mut Wanted, vars: &HashMap<String
                     // the initialiser only when there is nothing written down.
                     // Read after the initialiser is rewritten, so a specialized
                     // value is recorded under the name it now has.
-                    let named = l
-                        .ty
-                        .as_ref()
-                        .and_then(declared_type_name)
-                        .or_else(|| l.init.as_ref().and_then(|e| guess_type(e, gen, &scope)));
+                    let named =
+                        l.ty.as_ref()
+                            .and_then(declared_type_name)
+                            .or_else(|| l.init.as_ref().and_then(|e| guess_type(e, gen, &scope)));
                     match named {
                         Some(t) => {
                             scope.insert(name.name.clone(), t);
