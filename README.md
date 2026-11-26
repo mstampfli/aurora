@@ -1,5 +1,11 @@
 # Aurora
 
+> [!WARNING]
+> ## Aurora is not fully functional.
+>
+> It has numerous known bugs. Programs that should compile may not, and games built with it may
+> crash or misbehave. Use it to explore the language design, not for anything that has to work.
+
 A from-scratch language for game development. It compiles to native machine code
 (Cranelift JIT *and* standalone executables), treats ECS, graphics, and netcode as
 language and runtime features rather than libraries, lowers shaders to real WGSL
